@@ -759,7 +759,7 @@ private struct QuillWaveform: View, Animatable {
             switch self {
             case .open, .listening: return 1
             case .writing: return 0.62
-            case .folded: return 0.25
+            case .folded: return 0.45
             }
         }
     }
