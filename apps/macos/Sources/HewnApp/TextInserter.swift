@@ -428,6 +428,7 @@ enum TextInserter {
                 // The write itself may take a slow app longer. Giving up on it early would report an
                 // uncertain result for text that still lands, so go back to the system default.
                 AXUIElementSetMessagingTimeout(nowElement, 0)
+                timing?(.axWriteDispatch)
                 let writeStatus = AXUIElementSetAttributeValue(
                     nowElement,
                     kAXSelectedTextAttribute as CFString,
@@ -479,6 +480,7 @@ enum TextInserter {
                 }
                 // Target the verified PID directly so a racing focus change cannot deliver into another app.
                 guard !isCancelled() else { return .failedBeforeWrite(reason: "Dictation cancelled.") }
+                timing?(.unicodeDispatch)
                 down.postToPid(target.pid)
                 Thread.sleep(forTimeInterval: 0.002)
                 up.postToPid(target.pid)

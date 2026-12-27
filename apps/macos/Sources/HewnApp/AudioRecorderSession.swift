@@ -2591,7 +2591,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         let reported = record.engine.effectiveInputTransport()
         guard record.expectedDeviceID == nil, reported == .aggregate || reported == .unknown else { return reported }
         // The default can be missing for a moment while a route changes; keep the last one then.
-        if let current = backend.defaultInputDevice()?.transport {
+        if let current = backend.defaultInputDevice()?.transport, current != .unknown {
             record.defaultTransport = current
         }
         return record.defaultTransport

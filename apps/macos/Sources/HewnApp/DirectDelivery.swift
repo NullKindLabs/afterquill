@@ -1060,8 +1060,9 @@ enum DirectDeliveryEngine {
         if let role = check.role, nonTextRoles.contains(role), check.isEditable != true, !check.ignoresSelectedTextWrites {
             return "The focused control does not take text."
         }
-        // Electron's window or page says as little about the focused field as no element at all.
-        if !check.hasFocusedElement || isPlaceholder(role: check.role, isEditable: check.isEditable) {
+        // Electron's window/page or any non-editable non-web element says too little about whether
+        // a password field holds focus.
+        if !check.hasFocusedElement || !(isRoleEditable(check.role, isEditable: check.isEditable) || check.ignoresSelectedTextWrites) {
             if request.secureInputActive {
                 return "Secure keyboard entry is on, so a password field may be focused."
             }

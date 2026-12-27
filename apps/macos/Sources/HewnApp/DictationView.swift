@@ -161,6 +161,8 @@ struct DictationView: View {
                         hairline
                         settingsRow(microphoneRow(stacked: stacked))
                         hairline
+                        settingsRow(bluetoothMicrophoneRow)
+                        hairline
                         settingsRow(rewritesRow)
                         hairline
                         settingsRow(copyToClipboardRow)
@@ -205,7 +207,8 @@ struct DictationView: View {
             preferredUID: preferredMicrophoneUID,
             devices: microphoneSummaryItems,
             devicesLoaded: microphoneDiscovery.hasResult,
-            bluetoothDefaultMic: bluetoothDefaultMic
+            bluetoothDefaultMic: bluetoothDefaultMic,
+            avoidsBluetoothMicrophone: state.appSettings.avoidBluetoothMicrophone
         )
     }
 
@@ -320,6 +323,27 @@ struct DictationView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private var bluetoothMicrophoneRow: some View {
+        let row = BluetoothMicrophoneToggle.resolve(
+            isOn: state.appSettings.avoidBluetoothMicrophone,
+            preferredUID: preferredMicrophoneUID
+        )
+        return Toggle(isOn: Binding(
+            get: { state.appSettings.avoidBluetoothMicrophone },
+            set: { state.setAvoidBluetoothMicrophone($0) }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(BluetoothMicrophoneToggle.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(row.detail)
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(!row.isEnabled)
     }
 
     private func microphoneRow(stacked: Bool) -> some View {
