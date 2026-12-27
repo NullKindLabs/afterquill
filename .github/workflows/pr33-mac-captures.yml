@@ -13,6 +13,8 @@ concurrency:
   group: pr33-mac-captures-${{ github.ref }}
   cancel-in-progress: true
 
+# Retry trigger after run 52156041160 was cancelled while queued for a macOS runner.
+
 jobs:
   capture:
     name: Render actual RootView screenshots on macOS
