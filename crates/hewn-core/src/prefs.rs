@@ -276,7 +276,7 @@ pub struct AppSettings {
     /// Optional local rewrite before insertion. Off until a rewrite model is installed and chosen.
     pub rewrite_enabled: bool,
     /// Local dictation history (transcript text and source app, never audio).
-    /// Defaults on with seven-day retention for fresh macOS profiles; other platforms default
+    /// Defaults to seven-day retention on macOS when enabled. All platforms default
     /// off. Missing keys in existing persisted files decode as `false` to preserve legacy privacy.
     #[serde(default = "legacy_save_history_default")]
     pub save_history: bool,
@@ -306,7 +306,7 @@ pub struct AppSettings {
 }
 
 pub const CURRENT_APP_SETTINGS_SCHEMA: u32 = 1;
-pub const DEFAULT_SAVE_HISTORY: bool = cfg!(target_os = "macos");
+pub const DEFAULT_SAVE_HISTORY: bool = false;
 pub const DEFAULT_HISTORY_RETENTION: Option<HistoryRetention> = if cfg!(target_os = "macos") {
     Some(HistoryRetention::SevenDays)
 } else {
@@ -339,7 +339,7 @@ impl AppSettings {
             accent: AccentPreference::Graphite,
             onboarding_complete: false,
             rewrite_enabled: false,
-            save_history: is_macos,
+            save_history: DEFAULT_SAVE_HISTORY,
             history_retention: if is_macos {
                 Some(HistoryRetention::SevenDays)
             } else {
@@ -531,9 +531,9 @@ mod tests {
         let decoded: AppSettings = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded.history_retention, Some(HistoryRetention::KeepAll));
 
-        // Fresh macOS profile starts with history enabled and explicit seven-day retention.
+        // Fresh macOS profile starts with history disabled and explicit seven-day retention.
         let mac_defaults = AppSettings::default_for_macos(true);
-        assert!(mac_defaults.save_history);
+        assert!(!mac_defaults.save_history);
         assert_eq!(mac_defaults.history_retention, Some(HistoryRetention::SevenDays));
         assert_eq!(mac_defaults.effective_history_retention(), HistoryRetention::SevenDays);
     }
@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn app_settings_platform_defaults_for_history_and_clipboard() {
         assert!(!DEFAULT_COPY_DICTATION_TO_CLIPBOARD);
-        assert_eq!(DEFAULT_SAVE_HISTORY, cfg!(target_os = "macos"));
+        assert!(!DEFAULT_SAVE_HISTORY);
         assert_eq!(
             DEFAULT_HISTORY_RETENTION,
             if cfg!(target_os = "macos") {
@@ -750,13 +750,13 @@ mod tests {
         );
 
         let mac = AppSettings::default_for_macos(true);
-        assert!(mac.save_history);
+        assert!(!mac.save_history);
         assert_eq!(mac.history_retention, Some(HistoryRetention::SevenDays));
         assert_eq!(mac.effective_history_retention(), HistoryRetention::SevenDays);
         assert!(!mac.copy_dictation_to_clipboard);
         assert_eq!(mac.shortcut, "Option");
         let mac_wire = serde_json::to_string(&mac).unwrap();
-        assert!(mac_wire.contains("\"saveHistory\":true"), "{mac_wire}");
+        assert!(mac_wire.contains("\"saveHistory\":false"), "{mac_wire}");
         assert!(mac_wire.contains("\"historyRetention\":\"sevenDays\""), "{mac_wire}");
         assert!(mac_wire.contains("\"copyDictationToClipboard\":false"), "{mac_wire}");
 

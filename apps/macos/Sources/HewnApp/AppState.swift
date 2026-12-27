@@ -165,6 +165,14 @@ final class AppState: ObservableObject {
     private var sessionCueGate = SessionCueGate()
     private var sessionGate = CaptureSessionGate()
     private let hotkey = HotkeyMonitor()
+    private var deliveryCancelled = OSAllocatedUnfairLock(initialState: false)
+
+    private func beginDelivery() -> OSAllocatedUnfairLock<Bool> {
+        deliveryCancelled.withLock { $0 = true }
+        deliveryCancelled = OSAllocatedUnfairLock(initialState: false)
+        return deliveryCancelled
+    }
+
     private let processingActive = OSAllocatedUnfairLock(initialState: false)
     private(set) var capturedTarget: CapturedTarget?
     let promptModels = PromptModels()
@@ -1426,6 +1434,7 @@ final class AppState: ObservableObject {
                     self.activeSession?.stage = .inserting
                     let capture = latencyEnabled ? DeliveryTimingCapture() : nil
                     let timing = makeDeliveryTimingHandler(capture)
+                    let cancelled = self.beginDelivery()
                     let delivery = await Task.detached { () -> (DeliveryReceipt, DeliveryTimingCapture?) in
                         let result = TextInserter.deliverDetailed(
                             text: text,
@@ -1433,6 +1442,7 @@ final class AppState: ObservableObject {
                             bridge: bridge,
                             allowAutoPaste: false,
                             copyToClipboard: copyToClipboard,
+                            isCancelled: { cancelled.withLock { $0 } },
                             timing: timing
                         )
                         capture?.mark(.completed)
@@ -1469,6 +1479,7 @@ final class AppState: ObservableObject {
                     self.activeSession?.stage = .inserting
                     let capture = latencyEnabled ? DeliveryTimingCapture() : nil
                     let timing = makeDeliveryTimingHandler(capture)
+                    let cancelled = self.beginDelivery()
                     let delivery = await Task.detached { () -> (DeliveryReceipt, DeliveryTimingCapture?) in
                         let result = TextInserter.deliverDetailed(
                             text: text,
@@ -1476,6 +1487,7 @@ final class AppState: ObservableObject {
                             bridge: bridge,
                             allowAutoPaste: true,
                             copyToClipboard: copyToClipboard,
+                            isCancelled: { cancelled.withLock { $0 } },
                             timing: timing
                         )
                         capture?.mark(.completed)
@@ -1515,6 +1527,7 @@ final class AppState: ObservableObject {
         if let expectedGestureId, sessionGate.activeGestureID != expectedGestureId {
             return
         }
+        deliveryCancelled.withLock { $0 = true }
         let stage = activeSession?.stage
         let wasActive = sessionGate.activeRecorderSessionID != nil
             || recorder.isRecording()
@@ -2057,13 +2070,15 @@ final class AppState: ObservableObject {
             await TextInserter.reactivate(target)
             guard let self, self.currentSessionId == sessionId,
                   self.activeSession?.stage == .inserting else { return }
+            let cancelled = self.beginDelivery()
             let receipt = await Task.detached {
                 let result = TextInserter.deliverDetailed(
                     text: text,
                     target: target,
                     bridge: bridge,
                     allowAutoPaste: true,
-                    copyToClipboard: copyToClipboard
+                    copyToClipboard: copyToClipboard,
+                    isCancelled: { cancelled.withLock { $0 } }
                 )
                 return DeliveryReceipt(from: result)
             }.value

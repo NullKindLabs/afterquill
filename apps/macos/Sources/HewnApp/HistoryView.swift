@@ -86,7 +86,7 @@ struct HistoryView: View {
                     Label(needsChoice ? "Choose whether to save local history" : "Dictation history is off", systemImage: "clock.arrow.circlepath")
                         .font(.system(size: 14, weight: .semibold))
                     Text(needsChoice
-                         ? "This profile predates default-on local history and had no saved history choice. History stays off until you choose. Turning it on keeps transcript text and source app for seven days by default."
+                         ? "This profile has no saved history choice. History stays off until you choose. Turning it on keeps transcript text and source app for seven days by default."
                          : "Turn it on to keep a searchable local record of completed dictations. New setups keep history for seven days by default; you can choose Keep all, delete individual entries, or clear everything.")
                         .font(.system(size: 12.5))
                         .quietInk()

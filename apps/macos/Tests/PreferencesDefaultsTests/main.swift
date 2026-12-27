@@ -40,7 +40,7 @@ do {
     // Toggling promptButton leaves AppSettings choices untouched.
     let settings = AppSettings.default
     defaults.set(true, forKey: PromptButtonPreference.enabledKey)
-    expect(settings.saveHistory == true, "prompt toggle does not alter saveHistory")
+    expect(settings.saveHistory == false, "prompt toggle does not alter saveHistory")
     expect(settings.historyRetention == .sevenDays, "prompt toggle does not alter historyRetention")
     expect(settings.copyDictationToClipboard == false, "prompt toggle does not alter copyDictationToClipboard")
 }
@@ -49,7 +49,7 @@ do {
 
 do {
     let fresh = AppSettings.default
-    expect(fresh.saveHistory == true, "fresh macOS AppSettings defaults saveHistory to true")
+    expect(fresh.saveHistory == false, "fresh macOS AppSettings defaults saveHistory to false")
     expect(fresh.historyRetention == .sevenDays, "fresh macOS AppSettings defaults historyRetention to sevenDays")
     expect(fresh.effectiveHistoryRetention == .sevenDays, "fresh macOS effective retention is sevenDays")
 

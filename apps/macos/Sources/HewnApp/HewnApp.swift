@@ -263,12 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mainWindowDelegateProxy = existingProxy
             return
         }
-        let original: (any NSWindowDelegate)?
-        if let existing = window.delegate, !(existing is AppDelegate) {
-            original = existing
-        } else {
-            original = nil
-        }
+        let original = window.delegate
         let proxy = MainWindowDelegateProxy(forwarding: original) { [weak self] sender in
             guard let self else { return true }
             return self.handleWindowShouldClose(sender)

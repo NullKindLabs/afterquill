@@ -688,7 +688,6 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
         sessionController.audio(from: offset)
     }
 
-    /// Writes a segment of 16 kHz mono Float32 samples as a private 0600 temporary WAV file.
     typealias SampleBuffer = CaptureSampleBuffer
 
     func sampleSlice(in range: Range<Int>) -> AudioChunkSlice? {

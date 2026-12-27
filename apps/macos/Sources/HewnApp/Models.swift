@@ -373,7 +373,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         theme: .dark,
         onboardingComplete: false,
         rewriteEnabled: false,
-        saveHistory: true,
+        saveHistory: false,
         shortcut: "Option",
         accent: .graphite,
         historyRetention: .sevenDays,
@@ -435,8 +435,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         theme = try container.decodeIfPresent(ThemePreference.self, forKey: .theme) ?? .dark
         onboardingComplete = try container.decodeIfPresent(Bool.self, forKey: .onboardingComplete) ?? false
         rewriteEnabled = try container.decodeIfPresent(Bool.self, forKey: .rewriteEnabled) ?? false
-        // Preserve legacy opt-out when existing records omit saveHistory (fresh profiles receive
-        // default-on values from Rust). Explicit JSON null throws, matching Rust serde.
+        // Missing preferences keep history off. Explicit null throws, matching Rust serde.
         if container.contains(.saveHistory) {
             saveHistory = try container.decode(Bool.self, forKey: .saveHistory)
         } else {

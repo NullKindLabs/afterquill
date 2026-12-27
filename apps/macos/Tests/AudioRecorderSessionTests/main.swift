@@ -185,7 +185,7 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
         var startError: Error?
         var startHook: (@Sendable (FakeAudioEngine) -> Void)?
         var stopHook: (@Sendable (FakeAudioEngine) -> Void)?
-        var autoEmitBufferOnStart: (UnsafeBufferPointer<Float>, AudioStreamSpec)?
+        var autoEmitBufferOnStart: ([Float], AudioStreamSpec)?
         var isCountedActive = false
     }
 
@@ -200,7 +200,7 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
         startError: Error? = nil,
         startHook: (@Sendable (FakeAudioEngine) -> Void)? = nil,
         stopHook: (@Sendable (FakeAudioEngine) -> Void)? = nil,
-        autoEmitBufferOnStart: (UnsafeBufferPointer<Float>, AudioStreamSpec)? = nil
+        autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil
     ) {
         self.backend = backend
         self.engineNumber = engineNumber
@@ -328,7 +328,7 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
     }
 
     func start() throws {
-        let (hook, err, autoBuffer) = state.withLock { s -> ((@Sendable (FakeAudioEngine) -> Void)?, Error?, (UnsafeBufferPointer<Float>, AudioStreamSpec)?) in
+        let (hook, err, autoBuffer) = state.withLock { s -> ((@Sendable (FakeAudioEngine) -> Void)?, Error?, ([Float], AudioStreamSpec)?) in
             s.metrics.startCalls += 1
             return (s.startHook, s.startError, s.autoEmitBufferOnStart)
         }
@@ -392,7 +392,7 @@ private final class FakeAudioBackend: AudioCaptureBackend, @unchecked Sendable {
         var startError: Error? = nil
         var startHook: (@Sendable (FakeAudioEngine) -> Void)? = nil
         var stopHook: (@Sendable (FakeAudioEngine) -> Void)? = nil
-        var autoEmitBufferOnStart: (UnsafeBufferPointer<Float>, AudioStreamSpec)? = nil
+        var autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil
     }
 
     private struct BackendState: Sendable {
