@@ -319,6 +319,125 @@ do {
     expect(stopDropThrew, "writeRecording(in:droppingFirst:) throws code 2 when idle")
 }
 
+// 16. PCM16 WAV encoder matches reference byte-for-byte across edge floats, empty slices,
+// nonzero slice offsets, varied waveforms, and sample rates.
+do {
+    func referenceEncodePCM16Wav(samples: ArraySlice<Float>, sampleRate: Int) -> Data {
+        let numSamples = samples.count
+        let dataSize = UInt32(numSamples * 2)
+        let fileSize = UInt32(36) + dataSize
+        var data = Data(capacity: Int(44 + dataSize))
+
+        func appendASCII(_ s: String) {
+            data.append(contentsOf: s.utf8)
+        }
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        appendASCII("RIFF")
+        appendU32(fileSize)
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendU32(16)
+        appendU16(1)
+        appendU16(1)
+        appendU32(UInt32(sampleRate))
+        appendU32(UInt32(sampleRate * 2))
+        appendU16(2)
+        appendU16(16)
+        appendASCII("data")
+        appendU32(dataSize)
+
+        for s in samples {
+            let clamped = max(-1.0, min(1.0, s))
+            let i16 = Int16(clamped * 32767.0).littleEndian
+            withUnsafeBytes(of: i16) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    let edgeSamples: [Float] = [
+        0.0, -0.0, 1.0, -1.0, 1.00001, -1.00001, 2.0, -2.0, 1000.0, -1000.0,
+        .infinity, -.infinity, .nan, -.nan,
+        0.5, -0.5, 0.25, -0.25, 0.1234567, -0.1234567,
+        0.99999, -0.99999, 1.0 / 32767.0, -1.0 / 32767.0,
+        1.5 / 32767.0, -1.5 / 32767.0, 32766.9 / 32767.0, -32766.9 / 32767.0,
+        .leastNormalMagnitude, -.leastNormalMagnitude, .leastNonzeroMagnitude, -.leastNonzeroMagnitude
+    ]
+    var padded = [Float](repeating: 0.77, count: 17)
+    padded.append(contentsOf: edgeSamples)
+    padded.append(contentsOf: [Float](repeating: -0.77, count: 19))
+
+    let emptySlice: ArraySlice<Float> = []
+    let emptyData = AudioRecorder.encodePCM16Wav(samples: emptySlice, sampleRate: 16_000)
+    expect(emptyData.count == 44, "Empty WAV must contain exact 44-byte header")
+    expect(emptyData == referenceEncodePCM16Wav(samples: emptySlice, sampleRate: 16_000), "Empty WAV matches reference")
+    expect(
+        AudioRecorder.encodePCM16Wav(samples: padded[17..<17], sampleRate: 16_000)
+            == referenceEncodePCM16Wav(samples: padded[17..<17], sampleRate: 16_000),
+        "Empty nonzero-offset slice matches reference"
+    )
+
+    let edgeWav = AudioRecorder.encodePCM16Wav(samples: edgeSamples[...], sampleRate: 16_000)
+    expect(edgeWav == referenceEncodePCM16Wav(samples: edgeSamples[...], sampleRate: 16_000), "Edge floats match reference")
+    expect(Int16(bitPattern: readLE16(edgeWav, at: 44 + 12 * 2)) == 32_767, "NaN clamps to +32767 matching original min/max order")
+    expect(Int16(bitPattern: readLE16(edgeWav, at: 44 + 14 * 2)) == 16_383, "+0.5 truncates toward zero to 16383")
+    expect(Int16(bitPattern: readLE16(edgeWav, at: 44 + 15 * 2)) == -16_383, "-0.5 truncates toward zero to -16383")
+
+    let offsetEdgeSlice = padded[17..<(17 + edgeSamples.count)]
+    expect(
+        AudioRecorder.encodePCM16Wav(samples: offsetEdgeSlice, sampleRate: 16_000)
+            == referenceEncodePCM16Wav(samples: offsetEdgeSlice, sampleRate: 16_000),
+        "Odd-offset edge slice matches reference"
+    )
+
+    for sr in [8_000, 16_000, 44_100, 48_000] {
+        expect(
+            AudioRecorder.encodePCM16Wav(samples: edgeSamples[...], sampleRate: sr)
+                == referenceEncodePCM16Wav(samples: edgeSamples[...], sampleRate: sr),
+            "Sample rate \(sr) header and payload match reference"
+        )
+    }
+
+    var synthetic: [Float] = []
+    synthetic.reserveCapacity(12_000)
+    appendTone(to: &synthetic, seconds: 0.25, amplitude: 0.8, freq: 440)
+    appendSilence(to: &synthetic, seconds: 0.10, noise: 0.02)
+    appendSilence(to: &synthetic, seconds: 0.15, noise: 1.5)
+    synthetic.append(contentsOf: [Float](repeating: 0.3333333, count: 500))
+    synthetic.append(contentsOf: (0..<500).map { $0 % 2 == 0 ? Float(1.0) : Float(-1.0) })
+    synthetic.append(contentsOf: [0.0, 1.2, -1.2, 0.0, -0.0, 0.75, -0.75])
+
+    for slice in [synthetic[...], synthetic[1...2], synthetic[123..<7_654], synthetic[4_001...]] {
+        expect(
+            AudioRecorder.encodePCM16Wav(samples: slice, sampleRate: 16_000)
+                == referenceEncodePCM16Wav(samples: slice, sampleRate: 16_000),
+            "Synthetic slice [\(slice.startIndex)..<\(slice.endIndex)] matches reference"
+        )
+    }
+
+    let recorder = AudioRecorder()
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("afterquill-wav-tests-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let drop = 333
+    let url = try recorder.writeRecording(synthetic, in: tmpDir, droppingFirst: drop)
+    var st = stat()
+    expect(url.path.withCString { stat($0, &st) } == 0, "writeRecording WAV exists")
+    expect((st.st_mode & 0o777) == 0o600, "writeRecording WAV keeps 0600 permissions")
+    let diskData = try Data(contentsOf: url)
+    expect(
+        diskData == referenceEncodePCM16Wav(samples: synthetic[drop...], sampleRate: 16_000),
+        "writeRecording(droppingFirst:) on-disk bytes match reference"
+    )
+}
+
 print("RecordingSegmentsTests: \(Tally.passed) passed, \(Tally.failed) failed")
 if Tally.failed > 0 {
     exit(1)

@@ -826,43 +826,57 @@ final class AudioRecorder: @unchecked Sendable {
         a.isInterleaved == b.isInterleaved
     }
 
-    private static func encodePCM16Wav(samples: ArraySlice<Float>, sampleRate: Int) -> Data {
+    static func encodePCM16Wav(samples: ArraySlice<Float>, sampleRate: Int) -> Data {
         let numSamples = samples.count
+        precondition(sampleRate > 0 && sampleRate <= Int(UInt32.max / 2), "Invalid WAV sample rate")
+        precondition(numSamples <= Int((UInt32.max - 36) / 2), "WAV sample count exceeds RIFF size limit")
+
         let dataSize = UInt32(numSamples * 2)
         let fileSize = UInt32(36) + dataSize
-        var data = Data(capacity: Int(44 + dataSize))
+        let totalBytes = 44 + Int(dataSize)
+        guard let raw = malloc(totalBytes) else {
+            preconditionFailure("Failed to allocate WAV buffer")
+        }
+        let base = raw.bindMemory(to: UInt8.self, capacity: totalBytes)
 
-        func appendASCII(_ s: String) {
-            data.append(contentsOf: s.utf8)
+        @inline(__always) func putU32(_ offset: Int, _ value: UInt32) {
+            base[offset] = UInt8(truncatingIfNeeded: value)
+            base[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+            base[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+            base[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
         }
-        func appendU32(_ v: UInt32) {
-            var le = v.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-        func appendU16(_ v: UInt16) {
-            var le = v.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        @inline(__always) func putU16(_ offset: Int, _ value: UInt16) {
+            base[offset] = UInt8(truncatingIfNeeded: value)
+            base[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
         }
 
-        appendASCII("RIFF")
-        appendU32(fileSize)
-        appendASCII("WAVE")
-        appendASCII("fmt ")
-        appendU32(16)
-        appendU16(1) // PCM
-        appendU16(1) // mono
-        appendU32(UInt32(sampleRate))
-        appendU32(UInt32(sampleRate * 2))
-        appendU16(2) // block align
-        appendU16(16) // bits per sample
-        appendASCII("data")
-        appendU32(dataSize)
+        // Write header and PCM16 samples as explicit little-endian bytes to stay alignment-safe
+        // and endian-independent while avoiding per-sample Data.append calls.
+        base[0] = 0x52; base[1] = 0x49; base[2] = 0x46; base[3] = 0x46 // "RIFF"
+        putU32(4, fileSize)
+        base[8] = 0x57; base[9] = 0x41; base[10] = 0x56; base[11] = 0x45 // "WAVE"
+        base[12] = 0x66; base[13] = 0x6D; base[14] = 0x74; base[15] = 0x20 // "fmt "
+        putU32(16, 16)
+        putU16(20, 1) // PCM
+        putU16(22, 1) // mono
+        putU32(24, UInt32(sampleRate))
+        putU32(28, UInt32(sampleRate * 2))
+        putU16(32, 2) // block align
+        putU16(34, 16) // bits per sample
+        base[36] = 0x64; base[37] = 0x61; base[38] = 0x74; base[39] = 0x61 // "data"
+        putU32(40, dataSize)
 
-        for s in samples {
-            let clamped = max(-1.0, min(1.0, s))
-            let i16 = Int16(clamped * 32767.0).littleEndian
-            withUnsafeBytes(of: i16) { data.append(contentsOf: $0) }
+        samples.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else { return }
+            var out = base + 44
+            for i in 0..<src.count {
+                let clamped = max(-1.0, min(1.0, srcBase[i]))
+                let bits = UInt16(bitPattern: Int16(clamped * 32767.0))
+                out[0] = UInt8(truncatingIfNeeded: bits)
+                out[1] = UInt8(truncatingIfNeeded: bits >> 8)
+                out += 2
+            }
         }
-        return data
+        return Data(bytesNoCopy: raw, count: totalBytes, deallocator: .free)
     }
 }
