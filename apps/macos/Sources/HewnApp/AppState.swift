@@ -101,6 +101,10 @@ final class AppState: ObservableObject {
         parakeetInUse(models: installedModels, settings: appSettings) ?? whisperModel(in: installedModels)
     }
 
+    var speechStatus: SpeechModelStatus {
+        speechModelStatus(models: installedModels, settings: appSettings, preferences: preferences)
+    }
+
     /// Whether the speech model writes only English. The saved languages stay as they are, for the
     /// return to Whisper.
     var isEnglishOnly: Bool { speechModelInstalled?.isParakeet == true }
@@ -678,7 +682,7 @@ final class AppState: ObservableObject {
 
     // MARK: - Models
 
-    func downloadModel(_ modelId: String) {
+    func downloadModel(_ modelId: String, thenUseParakeet: Bool = false) {
         guard let bridge, !isBusyModelOp else { return }
         isBusyModelOp = true
         activeDownloads[modelId] = DownloadProgressEvent(
@@ -701,6 +705,17 @@ final class AppState: ObservableObject {
             guard let self else { return }
             switch result {
             case .success(let updated):
+                let useParakeet = useParakeetAfterInstall(
+                    before: self.installedModels,
+                    after: updated,
+                    settings: self.appSettings,
+                    thenUseParakeet: thenUseParakeet
+                )
+                if let useParakeet {
+                    var next = self.appSettings
+                    next.useParakeet = useParakeet
+                    self.saveAppSettings(next)
+                }
                 self.installedModels = updated
                 self.activeDownloads.removeValue(forKey: modelId)
                 self.isBusyModelOp = false
@@ -738,6 +753,16 @@ final class AppState: ObservableObject {
             guard let self else { return }
             switch result {
             case .success(let updated):
+                let useParakeet = useParakeetAfterInstall(
+                    before: self.installedModels,
+                    after: updated,
+                    settings: self.appSettings
+                )
+                if let useParakeet {
+                    var next = self.appSettings
+                    next.useParakeet = useParakeet
+                    self.saveAppSettings(next)
+                }
                 self.installedModels = updated
                 self.isBusyModelOp = false
                 bridge.releaseSpeechHelper()

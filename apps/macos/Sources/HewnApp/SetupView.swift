@@ -289,32 +289,14 @@ struct SetupView: View {
     // MARK: - Local models
 
     private var modelsStep: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 20) {
             stepHeading(
                 "Local models",
-                detail: "Speech, translation and rewrites run on this Mac. You only need the speech model marked Required. Nothing downloads until you click Download."
+                detail: "Speech, translation and rewrites run on this Mac. You need one speech model to start. Nothing downloads until you click Download."
             )
 
-            rule
-
-            if let models = state.catalog?.models {
-                ForEach(models) { entry in
-                    let installed = state.installedModels.first(where: { $0.id == entry.id })
-                    let progress = state.activeDownloads[entry.id]
-                    ModelCardView(
-                        entry: entry,
-                        installed: installed,
-                        progress: progress,
-                        busy: state.isBusyModelOp,
-                        workerAvailable: entry.kind == "speech" ? state.workerStatus.whisperAvailable : state.workerStatus.llamaAvailable,
-                        onDownload: { state.downloadModel(entry.id) },
-                        onCancel: { state.cancelDownload() },
-                        onImport: entry.isDefault == true ? { state.importModelPrompt(kind: entry.kind) } : nil,
-                        onVerify: { state.verifyModel(entry.id) },
-                        onRollback: { state.rollbackModel(entry.id) },
-                        onRemove: { state.removeModel(entry.id) }
-                    )
-                }
+            if state.catalog?.models.isEmpty == false || !state.installedModels.isEmpty {
+                LocalModelsSections(state: state)
             } else {
                 Text("Model catalog unavailable.")
                     .quietInk()

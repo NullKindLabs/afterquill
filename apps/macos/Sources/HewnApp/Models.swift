@@ -35,6 +35,15 @@ enum SpokenLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Mirrors `SpokenLanguage::prefers_large_speech_model` in hewn-core.
+    /// scripts/language-parity.test.mjs keeps the two lists equal.
+    var prefersLargeSpeechModel: Bool {
+        switch self {
+        case .hi, .ta, .kn, .bn, .te, .ml, .mr, .gu, .pa, .ur, .ne: return true
+        default: return false
+        }
+    }
+
     /// The large speech model fixes Kannada, but not the other experimental languages.
     /// Mirrors `SpokenLanguage::large_speech_is_reliable` in hewn-core.
     func isExperimental(withLargeModel large: Bool) -> Bool {
@@ -480,6 +489,116 @@ func whisperModel(in models: [InstalledModel]) -> InstalledModel? {
 func parakeetInUse(models: [InstalledModel], settings: AppSettings) -> InstalledModel? {
     guard settings.useParakeet || whisperModel(in: models) == nil else { return nil }
     return models.first { $0.isParakeet }
+}
+
+enum SpeechEngine: Equatable, Sendable {
+    case parakeet
+    case whisper
+}
+
+struct SpeechModelStatus: Equatable, Sendable {
+    var engine: SpeechEngine?
+    var parakeet: InstalledModel?
+    var small: InstalledModel?
+    var large: InstalledModel?
+    var importedWhisper: InstalledModel?
+    var activeWhisperId: String?
+
+    var hasWhisper: Bool { small != nil || large != nil || importedWhisper != nil }
+
+    var summary: String {
+        switch engine {
+        case nil:
+            return "Download a speech model to start dictating."
+        case .parakeet:
+            return "Dictating with **Parakeet**, in English only."
+        case .whisper:
+            if small != nil && large != nil {
+                return "Dictating with **Whisper**. It picks Small or Large to suit your language."
+            }
+            if small != nil {
+                return "Dictating with **Whisper Small**, in most languages."
+            }
+            if large != nil && importedWhisper == nil {
+                return "Dictating with **Whisper Large**, in every language."
+            }
+            if let imported = importedWhisper {
+                if large != nil {
+                    return "Dictating with **Whisper**. It picks \(imported.displayName) or Large to suit your language."
+                }
+                return "Dictating with **\(imported.displayName)**."
+            }
+            return "Download a speech model to start dictating."
+        }
+    }
+}
+
+/// Mirror `select_speech_model` in models.rs so the UI shows the model that answers first.
+func speechModelStatus(
+    models: [InstalledModel],
+    settings: AppSettings,
+    preferences: GlobalPreferences
+) -> SpeechModelStatus {
+    let speech = models.filter { $0.kind == "speech" }
+    let parakeet = speech.first { $0.isParakeet }
+    let small = speech.first { $0.id == defaultSpeechModelId && !$0.isParakeet }
+    let large = speech.first { $0.id == largeSpeechModelId && !$0.isParakeet }
+    let importedWhisper = speech.first {
+        !$0.isParakeet && $0.id != defaultSpeechModelId && $0.id != largeSpeechModelId
+    }
+
+    let engine: SpeechEngine?
+    let activeWhisperId: String?
+    if parakeetInUse(models: models, settings: settings) != nil {
+        engine = .parakeet
+        activeWhisperId = nil
+    } else if let activeWhisper = whisperModel(in: models) {
+        engine = .whisper
+        let task: SpeechTask = effectiveOutputMode(for: preferences) == .translateToEnglish ? .translateToEnglish : .transcribe
+        let supportsTranslation = activeWhisper.id == defaultSpeechModelId || activeWhisper.id == largeSpeechModelId
+        let cannotTranslate = task == .translateToEnglish && !supportsTranslation
+        if let large, preferences.spokenLanguage.prefersLargeSpeechModel || cannotTranslate {
+            activeWhisperId = large.id
+        } else {
+            activeWhisperId = activeWhisper.id
+        }
+    } else {
+        engine = nil
+        activeWhisperId = nil
+    }
+
+    return SpeechModelStatus(
+        engine: engine,
+        parakeet: parakeet,
+        small: small,
+        large: large,
+        importedWhisper: importedWhisper,
+        activeWhisperId: activeWhisperId
+    )
+}
+
+/// Keeps dictation on the engine it was using before a download or import, unless the user asked to switch.
+/// Returns the new `useParakeet` value to save, or `nil` when `settings.useParakeet` can stay as is.
+func useParakeetAfterInstall(
+    before: [InstalledModel],
+    after: [InstalledModel],
+    settings: AppSettings,
+    thenUseParakeet: Bool = false
+) -> Bool? {
+    if thenUseParakeet {
+        guard after.contains(where: { $0.isParakeet }), !settings.useParakeet else { return nil }
+        return true
+    }
+    let parakeetBefore = parakeetInUse(models: before, settings: settings) != nil
+    let parakeetAfter = parakeetInUse(models: after, settings: settings) != nil
+    if parakeetBefore && !parakeetAfter {
+        return true
+    }
+    let whisperBefore = !parakeetBefore && whisperModel(in: before) != nil
+    if whisperBefore && parakeetAfter {
+        return false
+    }
+    return nil
 }
 
 struct BootstrapPayload: Codable, Sendable {

@@ -1252,6 +1252,122 @@ do {
     expect(parakeetInUse(models: [small], settings: chosen) == nil, "without its file, the choice of Parakeet has no effect")
     expect(whisperModel(in: [parakeet, large, small]) == small, "Whisper Small comes first")
     expect(whisperModel(in: [parakeet, large]) == large, "Parakeet is never taken for Whisper")
+
+    func imported(_ id: String, displayName: String) -> InstalledModel {
+        InstalledModel(id: id, kind: "speech", displayName: displayName, modelVersion: "1", runtime: "whisper-cli",
+                       promptTemplate: nil, installedAtUnix: 1, verifiedAtUnix: nil, files: [], licenseName: "",
+                       contextTokens: nil, downloadSizeBytes: 1, sourceUrl: nil)
+    }
+    func prefs(_ language: SpokenLanguage, mode: OutputMode = .plain) -> GlobalPreferences {
+        GlobalPreferences(schemaVersion: 1, spokenLanguage: language, hiScript: .native, knScript: .native, outputMode: mode)
+    }
+
+    let mine = imported("imported-whisper-1", displayName: "My Whisper")
+
+    // Summaries and status fields.
+    let empty = speechModelStatus(models: [], settings: .default, preferences: prefs(.auto))
+    expect(empty.engine == nil && !empty.hasWhisper && empty.activeWhisperId == nil, "no speech model has nil engine")
+    expect(empty.summary == "Download a speech model to start dictating.", "empty summary")
+
+    let parakeetOnly = speechModelStatus(models: [parakeet], settings: .default, preferences: prefs(.hi))
+    expect(parakeetOnly.engine == .parakeet && !parakeetOnly.hasWhisper && parakeetOnly.activeWhisperId == nil, "Parakeet only status")
+    expect(parakeetOnly.summary == "Dictating with **Parakeet**, in English only.", "Parakeet only summary")
+
+    let parakeetChosen = speechModelStatus(models: [parakeet, small, large], settings: chosen, preferences: prefs(.kn))
+    expect(parakeetChosen.engine == .parakeet && parakeetChosen.hasWhisper && parakeetChosen.activeWhisperId == nil, "chosen Parakeet overrides Whisper")
+    expect(parakeetChosen.summary == "Dictating with **Parakeet**, in English only.", "chosen Parakeet summary")
+
+    let both = speechModelStatus(models: [small, large], settings: .default, preferences: prefs(.auto))
+    expect(both.engine == .whisper && both.hasWhisper && both.small == small && both.large == large, "Small + Large status")
+    expect(both.summary == "Dictating with **Whisper**. It picks Small or Large to suit your language.", "Small + Large summary")
+
+    let onlyLarge = speechModelStatus(models: [large], settings: .default, preferences: prefs(.en))
+    expect(onlyLarge.engine == .whisper && onlyLarge.hasWhisper, "only Large status")
+    expect(onlyLarge.summary == "Dictating with **Whisper Large**, in every language.", "only Large summary")
+
+    let onlySmall = speechModelStatus(models: [small], settings: .default, preferences: prefs(.hi))
+    expect(onlySmall.engine == .whisper && onlySmall.hasWhisper, "only Small status")
+    expect(onlySmall.summary == "Dictating with **Whisper Small**, in most languages.", "only Small summary")
+
+    let onlyImported = speechModelStatus(models: [mine], settings: .default, preferences: prefs(.en))
+    expect(onlyImported.engine == .whisper && onlyImported.hasWhisper && onlyImported.importedWhisper == mine, "only imported status")
+    expect(onlyImported.summary == "Dictating with **My Whisper**.", "only imported summary")
+
+    // activeWhisperId matches backend select_speech_model across languages and model sets.
+    let expectedWithBoth: [(SpokenLanguage, String)] = [
+        (.auto, defaultSpeechModelId),
+        (.en, defaultSpeechModelId),
+        (.hi, largeSpeechModelId),
+        (.kn, largeSpeechModelId),
+        (.ta, largeSpeechModelId),
+    ]
+    for (lang, expectedId) in expectedWithBoth {
+        expect(
+            speechModelStatus(models: [small, large], settings: .default, preferences: prefs(lang)).activeWhisperId == expectedId,
+            "Small+Large routes \(lang) to \(expectedId)"
+        )
+        expect(
+            speechModelStatus(models: [small], settings: .default, preferences: prefs(lang)).activeWhisperId == defaultSpeechModelId,
+            "only Small routes \(lang) to Small"
+        )
+        expect(
+            speechModelStatus(models: [large], settings: .default, preferences: prefs(lang)).activeWhisperId == largeSpeechModelId,
+            "only Large routes \(lang) to Large"
+        )
+        expect(
+            speechModelStatus(models: [mine], settings: .default, preferences: prefs(lang)).activeWhisperId == mine.id,
+            "only imported routes \(lang) to imported"
+        )
+    }
+    expect(
+        speechModelStatus(models: [mine, large], settings: .default, preferences: prefs(.en, mode: .plain)).activeWhisperId == mine.id,
+        "imported + Large keeps imported for English plain"
+    )
+    expect(
+        speechModelStatus(models: [mine, large], settings: .default, preferences: prefs(.fr, mode: .translateToEnglish)).activeWhisperId == largeSpeechModelId,
+        "imported + Large switches to Large for English translation"
+    )
+    expect(
+        speechModelStatus(models: [mine, large], settings: .default, preferences: prefs(.auto, mode: .plain)).summary
+            == "Dictating with **Whisper**. It picks My Whisper or Large to suit your language.",
+        "imported + Large summary"
+    )
+    expect(
+        speechModelStatus(models: [small, large], settings: .default, preferences: prefs(.fr, mode: .translateToEnglish)).activeWhisperId == defaultSpeechModelId,
+        "Small + Large keeps Small for French translation"
+    )
+    expect(
+        speechModelStatus(models: [small, large], settings: .default, preferences: prefs(.ta, mode: .translateToEnglish)).activeWhisperId == largeSpeechModelId,
+        "Small + Large uses Large for Tamil translation"
+    )
+
+    // No silent engine switches on download or import.
+    expect(useParakeetAfterInstall(before: [parakeet], after: [parakeet, small], settings: .default) == true,
+           "downloading Whisper keeps Parakeet when it was the only model")
+    expect(useParakeetAfterInstall(before: [parakeet], after: [parakeet, large], settings: .default) == true,
+           "downloading Whisper Large keeps Parakeet when it was the only model")
+    expect(useParakeetAfterInstall(before: [parakeet], after: [parakeet, mine], settings: .default) == true,
+           "importing Whisper keeps Parakeet when it was the only model")
+    expect(useParakeetAfterInstall(before: [parakeet], after: [parakeet, small], settings: chosen) == nil,
+           "downloading Whisper leaves useParakeet true untouched")
+    expect(useParakeetAfterInstall(before: [small], after: [small, parakeet], settings: chosen) == false,
+           "plain Parakeet install does not switch Whisper user with stale useParakeet")
+    expect(useParakeetAfterInstall(before: [small], after: [small, parakeet], settings: .default) == nil,
+           "plain Parakeet install leaves Whisper user on Whisper")
+    expect(useParakeetAfterInstall(before: [small], after: [small, parakeet], settings: .default, thenUseParakeet: true) == true,
+           "thenUseParakeet switches to Parakeet after install")
+    expect(useParakeetAfterInstall(before: [small], after: [small, parakeet], settings: chosen, thenUseParakeet: true) == nil,
+           "thenUseParakeet with useParakeet already true leaves it on")
+    expect(useParakeetAfterInstall(before: [small], after: [small], settings: .default, thenUseParakeet: true) == nil,
+           "thenUseParakeet does nothing without an installed Parakeet model")
+    expect(useParakeetAfterInstall(before: [], after: [parakeet], settings: .default) == nil,
+           "first Parakeet install needs no flag change")
+    expect(useParakeetAfterInstall(before: [], after: [small], settings: .default) == nil,
+           "first Whisper install needs no flag change")
+    expect(useParakeetAfterInstall(before: [small], after: [small, large], settings: .default) == nil,
+           "adding Whisper Large keeps Whisper")
+    expect(useParakeetAfterInstall(before: [parakeet], after: [parakeet], settings: .default) == nil,
+           "reinstalling Parakeet keeps Parakeet")
 }
 
 // Language guidance: point at the model that helps, and stay silent when nothing needs saying.

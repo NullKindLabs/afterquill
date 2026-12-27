@@ -18,17 +18,17 @@ struct DictationView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let layout = HomeLayout(paneWidth: proxy.size.width)
+            let layout = HomeLayout(paneWidth: proxy.size.width, paneHeight: proxy.size.height)
             let readiness = readinessItems
 
             ScrollView {
                 Group {
                     if layout.wide {
-                        HStack(alignment: .top, spacing: 36) {
+                        HStack(alignment: .top, spacing: HomeLayout.gap) {
                             primary(layout)
                             controls(layout, readiness)
                                 .padding(22)
-                                .frame(width: 360)
+                                .frame(width: HomeLayout.panelWidth)
                                 .background {
                                     if solidSurfaces {
                                         RoundedRectangle(cornerRadius: 20).fill(Color(nsColor: .controlBackgroundColor))
@@ -37,7 +37,7 @@ struct DictationView: View {
                                     }
                                 }
                                 .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Color.primary.opacity(0.13)))
-                                .padding(.top, 54)
+                                .padding(.top, layout.panelTopOffset)
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 22) {
@@ -48,7 +48,7 @@ struct DictationView: View {
                     }
                 }
                 .frame(width: layout.totalWidth, alignment: .leading)
-                .padding(.top, layout.wide ? max(68, min(196, (proxy.size.height - 420) * 0.38)) : 54)
+                .padding(.top, layout.topPadding)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
                 .background(GeometryReader { content in
@@ -71,8 +71,9 @@ struct DictationView: View {
             }
             .overlay(alignment: .top) {
                 navigation
-                    .frame(width: layout.totalWidth, height: 46)
+                    .padding(.horizontal, layout.navMargin)
                     .frame(maxWidth: .infinity)
+                    .frame(height: 46)
                     .background {
                         if scrolled {
                             if solidSurfaces { Color(nsColor: .windowBackgroundColor) }
@@ -91,7 +92,7 @@ struct DictationView: View {
             actionRow.padding(.top, 20)
             notice
         }
-        .frame(width: layout.contentWidth, alignment: .leading)
+        .frame(width: layout.contentWidth)
     }
 
     private func controls(_ layout: HomeLayout, _ readiness: ReadinessSummary) -> some View {
@@ -135,7 +136,7 @@ struct DictationView: View {
                 state.effectiveReduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.82),
                 value: pose
             )
-            .frame(width: layout.contentWidth * 0.92, height: layout.heroHeight)
+            .frame(width: layout.quillWidth, height: layout.quillHeight)
             .shadow(color: accent.theme.ink(colorScheme == .dark).opacity(0.15), radius: 15)
             .accessibilityHidden(true)
 
@@ -204,8 +205,9 @@ struct DictationView: View {
                 .font(.system(size: 13))
                 .lineSpacing(2)
                 .quietInk()
+                .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 420, alignment: .leading)
+                .frame(maxWidth: 420)
         }
     }
 
@@ -329,8 +331,6 @@ struct DictationView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
-            .frame(maxWidth: 540, alignment: .leading)
-            Spacer(minLength: 10)
             action()
                 .controlSize(.small)
                 .fixedSize()
@@ -343,6 +343,7 @@ struct DictationView: View {
                 .padding(.vertical, 2)
                 .accessibilityHidden(true)
         }
+        .frame(maxWidth: HomeLayout.maxNoticeWidth)
         .padding(.top, 18)
     }
 
@@ -697,21 +698,52 @@ private struct HomeScrollKey: PreferenceKey {
 }
 
 private struct HomeLayout {
+    static let quillAspect: CGFloat = 2.5
+    static let gap: CGFloat = 56
+    static let panelWidth: CGFloat = 360
+    static let maxPrimaryWidth: CGFloat = 600
+    static let maxGroupWidth: CGFloat = maxPrimaryWidth + gap + panelWidth
+    // Wide begins once the primary column has at least 544 pt beside the panel and gap.
+    static let wideBreakpoint: CGFloat = 960
+    static let maxNoticeWidth: CGFloat = 520
+    static let nominalPanelHeight: CGFloat = 196
+
+    let navMargin: CGFloat
     let totalWidth: CGFloat
     let wide: Bool
     let contentWidth: CGFloat
     let isCompact: Bool
-    let heroHeight: CGFloat
+    let quillWidth: CGFloat
+    let quillHeight: CGFloat
     let headlineSize: CGFloat
+    let topPadding: CGFloat
+    let panelTopOffset: CGFloat
 
-    init(paneWidth: CGFloat) {
+    init(paneWidth: CGFloat, paneHeight: CGFloat) {
         let margin: CGFloat = paneWidth < 680 ? 26 : 44
-        totalWidth = min(1280, max(280, paneWidth - margin * 2))
-        wide = totalWidth >= 980
-        contentWidth = totalWidth - (wide ? 396 : 0)
+        navMargin = paneWidth < 680 ? 26 : 32
+        let available = max(280, paneWidth - margin * 2)
+        wide = available >= Self.wideBreakpoint
+        totalWidth = wide
+            ? min(Self.maxGroupWidth, available)
+            : min(760, available)
+        contentWidth = wide ? totalWidth - Self.gap - Self.panelWidth : totalWidth
         isCompact = contentWidth < 600
-        heroHeight = min(196, max(142, contentWidth * 0.225))
-        headlineSize = min(44, max(28, contentWidth * 0.05))
+        let maxQuillWidth: CGFloat = wide ? 520 : 460
+        quillWidth = min(maxQuillWidth, contentWidth * 0.88)
+        quillHeight = quillWidth / Self.quillAspect
+        headlineSize = min(44, max(28, contentWidth * 0.068))
+
+        // Fixed nominal heights keep the quill, headline, and button stationary
+        // when notices appear or disclosures expand.
+        let headlineHeight = ceil(headlineSize * 1.18)
+        let nominalPrimaryHeight = quillHeight + 16 + headlineHeight + 20 + 44 + 14 + 26
+        panelTopOffset = max(0, (nominalPrimaryHeight - Self.nominalPanelHeight) / 2)
+        if wide {
+            topPadding = max(64, paneHeight * 0.46 - nominalPrimaryHeight / 2)
+        } else {
+            topPadding = 54
+        }
     }
 }
 
@@ -727,7 +759,7 @@ private struct QuillWaveform: View, Animatable {
             switch self {
             case .open, .listening: return 1
             case .writing: return 0.62
-            case .folded: return 0.25
+            case .folded: return 0.45
             }
         }
     }
