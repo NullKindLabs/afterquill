@@ -149,6 +149,7 @@ final class AppState: ObservableObject {
     private var historyRevisionGate = HistoryRevisionGate()
     private var lastReportedRecording: Bool?
     private var permissionTimer: Timer?
+    private var permissionRefresh: PermissionRefreshController?
     private var toastTask: Task<Void, Never>?
     private var appearanceObserver: NSObjectProtocol?
     private var motionObserver: NSObjectProtocol?
@@ -177,6 +178,12 @@ final class AppState: ObservableObject {
             }
         }
         self.bridge = initBridge
+        self.permissionRefresh = PermissionRefreshController(
+            query: { Permissions.current() },
+            onApply: { [weak self] next, retryShortcut in
+                self?.applyPermissions(next, retryShortcut: retryShortcut)
+            }
+        )
         recorder.setPreferredDeviceUID(UserDefaults.standard.string(forKey: AudioInputDevices.defaultsKey))
 
         wireCallbacks()
@@ -189,6 +196,7 @@ final class AppState: ObservableObject {
         promptPanel.dismiss()
         permissionTimer?.invalidate()
         permissionTimer = nil
+        permissionRefresh?.stop()
         stopCaptureWatchdog()
         toastTask?.cancel()
         hotkey.stop()
@@ -339,7 +347,7 @@ final class AppState: ObservableObject {
 
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshPermissions()
+                self?.permissionRefresh?.requestPeriodicRefresh()
             }
         }
 
@@ -391,19 +399,29 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The timer only reacts to changes. An explicit re-check also retries a shortcut that failed
-    /// to start while its permission was already granted.
+    /// The timer queries off the main thread and only reacts to changes. An explicit re-check runs
+    /// immediately and also retries a shortcut that failed to start while its permission was
+    /// already granted.
     func refreshPermissions(retryShortcut: Bool = false) {
-        let next = Permissions.current()
-        let changed = next != permissions
-        if changed { permissions = next }
-        if !next.inputMonitoring {
-            if hotkeyActive {
-                hotkey.stop()
-                hotkeyActive = false
-            }
-        } else if !hotkeyActive && (changed || retryShortcut) {
+        permissionRefresh?.refreshNow(retryShortcut: retryShortcut)
+    }
+
+    private func applyPermissions(_ next: PermissionStatus, retryShortcut: Bool) {
+        let previous = permissions
+        if next != previous { permissions = next }
+        switch PermissionRefreshGate.hotkeyAction(
+            previous: previous,
+            next: next,
+            hotkeyActive: hotkeyActive,
+            retryShortcut: retryShortcut
+        ) {
+        case .stop:
+            hotkey.stop()
+            hotkeyActive = false
+        case .start:
             startHotkeyIfPossible()
+        case .none:
+            break
         }
     }
 

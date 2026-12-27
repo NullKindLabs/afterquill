@@ -44,3 +44,12 @@ if [[ "$(uname -s)" == Darwin ]]; then
     "$APP_DIR/Tests/DraftFieldTests/main.swift" -o "$OUT_DIR/DraftFieldTests"
   "$OUT_DIR/DraftFieldTests"
 fi
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  swiftc -O -swift-version 6 \
+    "$APP_DIR/Sources/HewnApp/Models.swift" \
+    "$APP_DIR/Sources/HewnApp/PermissionRefresh.swift" \
+    "$APP_DIR/Tests/PermissionRefreshTests/main.swift" \
+    -o "$OUT_DIR/PermissionRefreshTests"
+  "$OUT_DIR/PermissionRefreshTests"
+fi
