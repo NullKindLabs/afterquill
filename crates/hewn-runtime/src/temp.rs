@@ -64,6 +64,18 @@ pub fn write_private(
     extension: Option<&str>,
     bytes: &[u8],
 ) -> io::Result<(TempGuard, PathBuf)> {
+    write_private_with(dir, prefix, extension, |file| file.write_all(bytes))
+}
+
+/// Create a new private file (mode 0600 on Unix), invoke `write` to populate it, flush it, and
+/// return a guard that deletes it. `create_new(true)` prevents following a pre-existing symlink
+/// at the temporary path.
+pub(crate) fn write_private_with(
+    dir: &Path,
+    prefix: &str,
+    extension: Option<&str>,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<(TempGuard, PathBuf)> {
     fs::create_dir_all(dir)?;
     let path = unique_temp_path(dir, prefix, extension);
     let mut options = OpenOptions::new();
@@ -75,7 +87,7 @@ pub fn write_private(
     }
     let mut file = options.open(&path)?;
     let guard = TempGuard::new(path.clone());
-    file.write_all(bytes)?;
+    write(&mut file)?;
     file.flush()?;
     #[cfg(unix)]
     {
