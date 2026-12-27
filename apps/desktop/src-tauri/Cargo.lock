@@ -1506,7 +1506,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.24",
  "ureq",
  "windows-sys 0.59.0",

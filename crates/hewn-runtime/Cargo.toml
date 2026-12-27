@@ -9,7 +9,6 @@ description = "Afterquill local runtime: model store, download service, worker s
 hewn-core = { path = "../hewn-core" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

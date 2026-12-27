@@ -242,7 +242,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "ureq",
  "windows-sys 0.59.0",
