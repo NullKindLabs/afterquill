@@ -143,6 +143,28 @@ enum TextInserter {
         return false
     }
 
+    /// Chromium web content fields return `.success` for `AXSelectedText` writes but never apply
+    /// them. `ChromeAXNodeId` alone is also present on Chrome's native text fields (address bar and
+    /// similar) whose AX write works; `AXStartTextMarker` is only exposed by web content nodes.
+    static func ignoresSelectedTextWrites(_ element: AXUIElement) -> Bool {
+        var nodeId: CFTypeRef?
+        var startTextMarker: CFTypeRef?
+        let hasNodeId = AXUIElementCopyAttributeValue(
+            element,
+            "ChromeAXNodeId" as CFString,
+            &nodeId
+        ) == .success
+        let hasStartTextMarker = hasNodeId && AXUIElementCopyAttributeValue(
+            element,
+            "AXStartTextMarker" as CFString,
+            &startTextMarker
+        ) == .success
+        return DirectDeliveryEngine.isChromiumWebContent(
+            hasChromeAXNodeId: hasNodeId,
+            hasStartTextMarker: hasStartTextMarker
+        )
+    }
+
     /// Safely delivers text once using the portable `DirectDeliveryEngine`:
     /// - Keeps existing `DeliveryReceipt` callers buildable during integration while defaulting
     ///   `copyToClipboard` to `false` (no pasteboard writes, no Command-V).
@@ -288,14 +310,9 @@ enum TextInserter {
                 let currentRange = nowRange.map {
                     UTF16Selection(location: $0.location, length: $0.length)
                 }
-                let baseline: String?
-                if !currentIsSecure && elementMatch == .same && rangeMatch == .same {
-                    verifiedElement = nowElement
-                    baseline = readValue(nowElement)
-                } else {
-                    verifiedElement = nil
-                    baseline = nil
-                }
+                // The caret moves while typing in chunks, so readback needs only the same field.
+                verifiedElement = !currentIsSecure && elementMatch == .same ? nowElement : nil
+                let baseline = rangeMatch == .same ? verifiedElement.flatMap { readValue($0) } : nil
 
                 return LiveFieldCheck(
                     accessibilityTrusted: accessibilityTrusted,
@@ -309,7 +326,8 @@ enum TextInserter {
                     elementTokenMatch: elementMatch,
                     rangeMatch: rangeMatch,
                     currentRange: currentRange,
-                    baselineText: baseline
+                    baselineText: baseline,
+                    ignoresSelectedTextWrites: ignoresSelectedTextWrites(nowElement)
                 )
             },
             expectedText: { baseline, selection, inserted in

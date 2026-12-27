@@ -405,7 +405,7 @@ struct DictationView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Copy dictation to clipboard")
                     .font(.system(size: 13.5, weight: .semibold))
-                Text("Off by default. When on, the final inserted text is left available on your clipboard for pasting elsewhere. Manual Copy in Dictation, Review, and History always works regardless of this switch.")
+                Text("Off by default. When on, the final inserted text is left available on your clipboard for pasting elsewhere. It also lets Afterquill paste long or multi-line text into browser and Electron fields. Manual Copy in Dictation, Review, and History always works regardless of this switch.")
                     .font(.system(size: 12))
                     .quietInk()
                     .fixedSize(horizontal: false, vertical: true)
