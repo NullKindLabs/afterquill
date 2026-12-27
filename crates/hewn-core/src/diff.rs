@@ -1,7 +1,9 @@
 //! Rewrite review: token diff, protected-value change detection, script-violation checks and
 //! deterministic assembly of accepted hunks. Rewrites always require an explicit commit.
 
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -108,7 +110,7 @@ pub struct ScriptViolation {
     pub rewrite_range: [usize; 2],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FlagKind {
     Changed,
@@ -808,8 +810,121 @@ fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-fn flag_key(flag: &HunkFlag) -> (FlagKind, Option<ValueCategory>, String) {
-    (flag.kind, flag.category, flag.detail.clone())
+type FlagKey<'a> = (FlagKind, Option<ValueCategory>, &'a str);
+
+const FLAG_INDEX_THRESHOLD: usize = 8;
+
+fn flag_key(flag: &HunkFlag) -> FlagKey<'_> {
+    (flag.kind, flag.category, &flag.detail)
+}
+
+fn hash_flag_key(hash_state: &RandomState, key: FlagKey<'_>) -> u64 {
+    let mut hasher = hash_state.build_hasher();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+struct FlagIndex {
+    by_hash: HashMap<u64, usize>,
+    collisions: Vec<usize>,
+}
+
+impl FlagIndex {
+    fn from_flags(hash_state: &RandomState, flags: &[HunkFlag]) -> Self {
+        let mut index = Self {
+            by_hash: HashMap::with_capacity(flags.len()),
+            collisions: Vec::new(),
+        };
+        for (idx, existing) in flags.iter().enumerate() {
+            let key = flag_key(existing);
+            let hash = hash_flag_key(hash_state, key);
+            let _ = index.contains_or_insert_hashed(flags, key, hash, idx);
+        }
+        index
+    }
+
+    fn contains_or_insert_hashed(
+        &mut self,
+        flags: &[HunkFlag],
+        key: FlagKey<'_>,
+        hash: u64,
+        next_idx: usize,
+    ) -> bool {
+        match self.by_hash.entry(hash) {
+            Entry::Vacant(slot) => {
+                slot.insert(next_idx);
+                false
+            }
+            Entry::Occupied(slot) => {
+                if flag_key(&flags[*slot.get()]) == key {
+                    return true;
+                }
+                if self.collisions.iter().any(|&i| flag_key(&flags[i]) == key) {
+                    return true;
+                }
+                self.collisions.push(next_idx);
+                false
+            }
+        }
+    }
+}
+
+struct FlagDedup {
+    num_hunks: usize,
+    state: Option<(RandomState, Vec<Option<FlagIndex>>)>,
+}
+
+impl FlagDedup {
+    fn new(num_hunks: usize) -> Self {
+        Self {
+            num_hunks,
+            state: None,
+        }
+    }
+
+    fn push_unique(
+        &mut self,
+        hunk_idx: usize,
+        hunk: &mut DiffHunk,
+        flag: &HunkFlag,
+        query_hash: &mut Option<u64>,
+    ) -> bool {
+        if hunk.flags.is_empty() {
+            hunk.flags.push(flag.clone());
+            return true;
+        }
+        let key = flag_key(flag);
+        if hunk.flags.len() < FLAG_INDEX_THRESHOLD {
+            if hunk.flags.iter().any(|f| flag_key(f) == key) {
+                return false;
+            }
+            hunk.flags.push(flag.clone());
+            return true;
+        }
+        let (hash_state, indexes) = self
+            .state
+            .get_or_insert_with(|| (RandomState::new(), (0..self.num_hunks).map(|_| None).collect()));
+        let index = indexes[hunk_idx]
+            .get_or_insert_with(|| FlagIndex::from_flags(hash_state, &hunk.flags));
+        let hash = *query_hash.get_or_insert_with(|| hash_flag_key(hash_state, key));
+        if index.contains_or_insert_hashed(&hunk.flags, key, hash, hunk.flags.len()) {
+            return false;
+        }
+        hunk.flags.push(flag.clone());
+        true
+    }
+
+    fn push_unconditional(&mut self, hunk_idx: usize, hunk: &mut DiffHunk, flag: HunkFlag) {
+        let idx = hunk.flags.len();
+        hunk.flags.push(flag);
+        if let Some((hash_state, indexes)) = self.state.as_mut() {
+            if let Some(index) = indexes[hunk_idx].as_mut() {
+                let key = flag_key(&hunk.flags[idx]);
+                let hash = hash_flag_key(hash_state, key);
+                let _ = index.contains_or_insert_hashed(&hunk.flags, key, hash, idx);
+            }
+        }
+    }
 }
 
 /// Token-diff rendered draft against rewrite, then annotate sensitive hunks.
@@ -918,6 +1033,8 @@ pub fn validate_rewrite(
         preferences,
     );
 
+    let mut flag_dedup = FlagDedup::new(hunks.len());
+
     // Attach protected-value flags to overlapping hunks.
     for change in &protected_changes {
         let flag = HunkFlag {
@@ -929,9 +1046,10 @@ pub fn validate_rewrite(
             category: Some(change.category),
             detail: change.detail(),
         };
+        let mut query_hash = None;
         let rendered_r = change.rendered_range.map(|r| (r[0], r[1]));
         let rewrite_r = change.rewrite_range.map(|r| (r[0], r[1]));
-        for hunk in hunks.iter_mut() {
+        for (hunk_idx, hunk) in hunks.iter_mut().enumerate() {
             let hr = (hunk.rendered_start, hunk.rendered_end);
             let hw = (hunk.rewrite_start, hunk.rewrite_end);
             let hit_rendered = rendered_r.is_some_and(|r| overlaps(hr, r) || overlaps(r, hr) && r.0 == r.1);
@@ -943,9 +1061,7 @@ pub fn validate_rewrite(
                 ProtectedChangeKind::Added => hit_rewrite,
             };
             if attach {
-                if !hunk.flags.iter().any(|f| flag_key(f) == flag_key(&flag)) {
-                    hunk.flags.push(flag.clone());
-                }
+                flag_dedup.push_unique(hunk_idx, hunk, &flag, &mut query_hash);
             }
         }
     }
@@ -958,14 +1074,14 @@ pub fn validate_rewrite(
             category: None,
             detail: violation.message.clone(),
         };
+        let mut query_hash = None;
         let vr = (violation.rewrite_range[0], violation.rewrite_range[1]);
         let mut attached = false;
         if vr.0 != vr.1 {
-            for hunk in hunks.iter_mut() {
+            for (hunk_idx, hunk) in hunks.iter_mut().enumerate() {
                 let hw = (hunk.rewrite_start, hunk.rewrite_end);
                 if hw.0 != hw.1 && overlaps(hw, vr) {
-                    if !hunk.flags.iter().any(|f| flag_key(f) == flag_key(&flag)) {
-                        hunk.flags.push(flag.clone());
+                    if flag_dedup.push_unique(hunk_idx, hunk, &flag, &mut query_hash) {
                         attached = true;
                     }
                 }
@@ -978,16 +1094,14 @@ pub fn validate_rewrite(
                 is_kannada_letter
             };
             let mut attached_any = false;
-            for hunk in hunks.iter_mut() {
+            for (hunk_idx, hunk) in hunks.iter_mut().enumerate() {
                 if hunk.rendered_text.chars().any(is_target) {
-                    if !hunk.flags.iter().any(|f| flag_key(f) == flag_key(&flag)) {
-                        hunk.flags.push(flag.clone());
-                    }
+                    flag_dedup.push_unique(hunk_idx, hunk, &flag, &mut query_hash);
                     attached_any = true;
                 }
             }
             if !attached_any {
-                hunks[0].flags.push(flag);
+                flag_dedup.push_unconditional(0, &mut hunks[0], flag);
             }
         }
     }
@@ -1283,5 +1397,233 @@ mod tests {
         assert!(review.hunks.iter().all(|h| !h.sensitive && h.flags.is_empty()));
         assert!(review.protected_changes.is_empty());
         assert!(review.script_violations.is_empty());
+    }
+
+    fn make_flag(kind: FlagKind, category: Option<ValueCategory>, detail: &str) -> HunkFlag {
+        HunkFlag {
+            kind,
+            category,
+            detail: detail.to_string(),
+        }
+    }
+
+    fn empty_hunk(id: usize) -> DiffHunk {
+        DiffHunk {
+            id,
+            rendered_start: 0,
+            rendered_end: 0,
+            rewrite_start: 0,
+            rewrite_end: 0,
+            rendered_text: String::new(),
+            rewrite_text: String::new(),
+            flags: Vec::new(),
+            sensitive: false,
+        }
+    }
+
+    #[test]
+    fn flag_index_handles_collisions_and_duplicate_backfill() {
+        let mut flags = vec![
+            make_flag(FlagKind::Changed, Some(ValueCategory::Number), "dup"),
+            make_flag(FlagKind::Changed, Some(ValueCategory::Number), "dup"),
+            make_flag(FlagKind::Added, Some(ValueCategory::Number), "dup"),
+            make_flag(FlagKind::Changed, Some(ValueCategory::Identifier), "dup"),
+            make_flag(FlagKind::ScriptViolation, None, "msg-a"),
+            make_flag(FlagKind::ScriptViolation, None, "msg-b"),
+            make_flag(FlagKind::ScriptViolation, None, "msg-c"),
+            make_flag(FlagKind::ScriptViolation, None, "msg-d"),
+        ];
+        let hash_state = RandomState::new();
+        let mut index = FlagIndex::from_flags(&hash_state, &flags);
+
+        // Existing entries (including different kind/category with the same detail) dedup accurately.
+        assert!(index.contains_or_insert_hashed(
+            &flags,
+            (FlagKind::Changed, Some(ValueCategory::Number), "dup"),
+            hash_flag_key(&hash_state, (FlagKind::Changed, Some(ValueCategory::Number), "dup")),
+            flags.len(),
+        ));
+        assert!(index.contains_or_insert_hashed(
+            &flags,
+            (FlagKind::Added, Some(ValueCategory::Number), "dup"),
+            hash_flag_key(&hash_state, (FlagKind::Added, Some(ValueCategory::Number), "dup")),
+            flags.len(),
+        ));
+        assert!(!index.contains_or_insert_hashed(
+            &flags,
+            (FlagKind::Dropped, Some(ValueCategory::Number), "dup"),
+            hash_flag_key(&hash_state, (FlagKind::Dropped, Some(ValueCategory::Number), "dup")),
+            flags.len(),
+        ));
+        flags.push(make_flag(FlagKind::Dropped, Some(ValueCategory::Number), "dup"));
+
+        // Force three distinct keys onto one colliding hash value.
+        let forced_hash = 0xdead_beef_cafe_babe_u64;
+        for detail in ["collide-1", "collide-2", "collide-3"] {
+            let f = make_flag(FlagKind::ScriptViolation, None, detail);
+            let idx = flags.len();
+            assert!(!index.contains_or_insert_hashed(&flags, flag_key(&f), forced_hash, idx));
+            flags.push(f);
+        }
+        for detail in ["collide-1", "collide-2", "collide-3"] {
+            let f = make_flag(FlagKind::ScriptViolation, None, detail);
+            assert!(index.contains_or_insert_hashed(&flags, flag_key(&f), forced_hash, flags.len()));
+        }
+        let absent = make_flag(FlagKind::ScriptViolation, None, "collide-4");
+        assert!(!index.contains_or_insert_hashed(&flags, flag_key(&absent), forced_hash, flags.len()));
+    }
+
+    #[test]
+    fn flag_dedup_tracks_threshold_and_unconditional_pushes() {
+        let mut hunk = empty_hunk(0);
+        let mut dedup = FlagDedup::new(1);
+
+        // Push up to FLAG_INDEX_THRESHOLD with one duplicate skipped before indexing.
+        for i in 0..FLAG_INDEX_THRESHOLD {
+            let f = make_flag(FlagKind::Changed, Some(ValueCategory::Number), &format!("n-{i}"));
+            let mut q = None;
+            assert!(dedup.push_unique(0, &mut hunk, &f, &mut q));
+            assert!(!dedup.push_unique(0, &mut hunk, &f, &mut q));
+        }
+        assert_eq!(hunk.flags.len(), FLAG_INDEX_THRESHOLD);
+
+        // Push a duplicate unconditionally before the index is built, then cross threshold.
+        let pre_uncond = make_flag(FlagKind::ScriptViolation, None, "pre-uncond");
+        dedup.push_unconditional(0, &mut hunk, pre_uncond.clone());
+        let mut q = None;
+        assert!(!dedup.push_unique(0, &mut hunk, &pre_uncond, &mut q));
+
+        // Now the index exists; push_unconditional with a brand-new key must be visible to push_unique.
+        let post_uncond = make_flag(FlagKind::ScriptViolation, None, "post-uncond");
+        dedup.push_unconditional(0, &mut hunk, post_uncond.clone());
+        let mut q = None;
+        assert!(!dedup.push_unique(0, &mut hunk, &post_uncond, &mut q));
+
+        // Calling push_unconditional with an existing key still preserves the duplicate entry.
+        let before = hunk.flags.len();
+        dedup.push_unconditional(0, &mut hunk, post_uncond.clone());
+        assert_eq!(hunk.flags.len(), before + 1);
+    }
+
+    #[test]
+    fn flag_dedup_preserves_order_and_script_violation_duplicate_semantics() {
+        // 1. Duplicate partial-drop fallback marks attached_any=true even on dedup skip,
+        // so hunks[0] (without Devanagari) stays unflagged.
+        let nat_prefs = prefs(ScriptPreference::Native, ScriptPreference::Native);
+        let fallback_review = validate_rewrite(
+            "foo bar नमस्ते नमस्ते दोस्त",
+            "bar दोस्त",
+            &nat_prefs,
+            &[],
+        );
+        assert_eq!(fallback_review.hunks.len(), 2);
+        assert!(fallback_review.hunks[0].flags.is_empty(), "{:?}", fallback_review.hunks[0].flags);
+        assert_eq!(fallback_review.hunks[1].flags.len(), 1, "{:?}", fallback_review.hunks[1].flags);
+        assert_eq!(fallback_review.hunks[1].flags[0].kind, FlagKind::ScriptViolation);
+
+        // 2. Duplicate Romanized script-run violations keep exact unconditional fallback duplicates
+        // past FLAG_INDEX_THRESHOLD: first attaches on overlap, remaining fall through to hunks[0].
+        let rom_prefs = prefs(ScriptPreference::Romanized, ScriptPreference::Romanized);
+        let mut rewrite = String::from("prefix");
+        for _ in 0..20 {
+            rewrite.push_str(" नमस्ते");
+        }
+        let rom_review = validate_rewrite("other", &rewrite, &rom_prefs, &[]);
+        assert_eq!(rom_review.hunks.len(), 1);
+        assert_eq!(rom_review.script_violations.len(), 40);
+        assert_eq!(rom_review.hunks[0].flags.len(), 40);
+        assert!(rom_review.hunks[0].flags.iter().all(|f| {
+            f.kind == FlagKind::ScriptViolation
+                && f.category.is_none()
+                && f.detail == rom_review.script_violations[0].message
+        }));
+
+        // 3. Large distinct partial drop matches exact linear-scan dedup order and contents.
+        const SUF: &[&str] = &["क", "ख", "ग", "घ", "च", "छ", "ज", "झ", "ट", "ठ"];
+        let mut rendered_words = Vec::new();
+        let mut rewrite_words = Vec::new();
+        for i in 0..30 {
+            let w = format!("समीक्षा{}{}", SUF[i % SUF.len()], SUF[(i / SUF.len()) % SUF.len()]);
+            rendered_words.push(w.clone());
+            if i % 2 == 0 {
+                rewrite_words.push(format!("eng{i}"));
+            } else {
+                rewrite_words.push(w);
+            }
+        }
+        let rendered = rendered_words.join(" ");
+        let rewrite = rewrite_words.join(" ");
+        let review = validate_rewrite(&rendered, &rewrite, &nat_prefs, &[]);
+        let mut expected_flags: Vec<Vec<HunkFlag>> = vec![Vec::new(); review.hunks.len()];
+        for change in &review.protected_changes {
+            let flag = HunkFlag {
+                kind: match change.kind {
+                    ProtectedChangeKind::Changed => FlagKind::Changed,
+                    ProtectedChangeKind::Added => FlagKind::Added,
+                    ProtectedChangeKind::Dropped => FlagKind::Dropped,
+                },
+                category: Some(change.category),
+                detail: change.detail(),
+            };
+            let rr = change.rendered_range.map(|r| (r[0], r[1]));
+            let rw = change.rewrite_range.map(|r| (r[0], r[1]));
+            for (i, hunk) in review.hunks.iter().enumerate() {
+                let hr = (hunk.rendered_start, hunk.rendered_end);
+                let hw = (hunk.rewrite_start, hunk.rewrite_end);
+                let hit_r = rr.is_some_and(|r| overlaps(hr, r) || overlaps(r, hr) && r.0 == r.1);
+                let hit_w = rw.is_some_and(|r| overlaps(hw, r) || overlaps(r, hw) && r.0 == r.1);
+                let attach = match change.kind {
+                    ProtectedChangeKind::Changed => hit_r || hit_w,
+                    ProtectedChangeKind::Dropped => hit_r,
+                    ProtectedChangeKind::Added => hit_w,
+                };
+                if attach && !expected_flags[i].iter().any(|f| flag_key(f) == flag_key(&flag)) {
+                    expected_flags[i].push(flag.clone());
+                }
+            }
+        }
+        for violation in &review.script_violations {
+            let flag = HunkFlag {
+                kind: FlagKind::ScriptViolation,
+                category: None,
+                detail: violation.message.clone(),
+            };
+            let vr = (violation.rewrite_range[0], violation.rewrite_range[1]);
+            let mut attached = false;
+            if vr.0 != vr.1 {
+                for (i, hunk) in review.hunks.iter().enumerate() {
+                    let hw = (hunk.rewrite_start, hunk.rewrite_end);
+                    if hw.0 != hw.1 && overlaps(hw, vr)
+                        && !expected_flags[i].iter().any(|f| flag_key(f) == flag_key(&flag))
+                    {
+                        expected_flags[i].push(flag.clone());
+                        attached = true;
+                    }
+                }
+            }
+            if !attached && !review.hunks.is_empty() {
+                let is_target: fn(char) -> bool = if violation.script == "devanagari" {
+                    is_devanagari_letter
+                } else {
+                    is_kannada_letter
+                };
+                let mut attached_any = false;
+                for (i, hunk) in review.hunks.iter().enumerate() {
+                    if hunk.rendered_text.chars().any(is_target) {
+                        if !expected_flags[i].iter().any(|f| flag_key(f) == flag_key(&flag)) {
+                            expected_flags[i].push(flag.clone());
+                        }
+                        attached_any = true;
+                    }
+                }
+                if !attached_any {
+                    expected_flags[0].push(flag);
+                }
+            }
+        }
+        let actual_flags: Vec<&Vec<HunkFlag>> = review.hunks.iter().map(|h| &h.flags).collect();
+        let expected_refs: Vec<&Vec<HunkFlag>> = expected_flags.iter().collect();
+        assert_eq!(actual_flags, expected_refs);
+        assert!(review.hunks[0].flags.len() > FLAG_INDEX_THRESHOLD);
     }
 }
