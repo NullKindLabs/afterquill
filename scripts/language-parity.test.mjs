@@ -48,6 +48,22 @@ test("Swift, TypeScript and Rust agree on which languages must open in Review", 
   assert.deepEqual([...desktop.matchAll(/"(\w+)"/g)].map(([, code]) => code), rustCodes);
 });
 
+test("Swift and Rust agree on which languages prefer the large speech model", () => {
+  const rust = read("crates/hewn-core/src/lang.rs");
+  const unreliable = extract(rust, /fn speech_is_reliable[\s\S]*?match self \{\s*([^=]+)=> false/);
+  const unreliableCodes = [...unreliable.matchAll(/\w+/g)].map(([code]) => code.toLowerCase());
+  const extra = extract(rust,
+    /fn prefers_large_speech_model[^{]+\{\s*matches!\(self,\s*([^)]+)\)\s*\|\|\s*!self\.speech_is_reliable\(false\)/);
+  const extraCodes = [...extra.matchAll(/SpokenLanguage::(\w+)/g)].map(([, code]) => code.toLowerCase());
+  assert.ok(extraCodes.length > 0 && unreliableCodes.length > 0);
+  const rustCodes = [...new Set([...extraCodes, ...unreliableCodes])].sort();
+
+  const swift = extract(read("apps/macos/Sources/HewnApp/Models.swift"),
+    /var prefersLargeSpeechModel: Bool\s*\{[\s\S]*?case ([^:]+): return true/);
+  const swiftCodes = [...new Set([...swift.matchAll(/\.(\w+)/g)].map(([, code]) => code))].sort();
+  assert.deepEqual(swiftCodes, rustCodes);
+});
+
 test("Swift and Rust agree on the special models and what the large one fixes", () => {
   const swift = read("apps/macos/Sources/HewnApp/Models.swift");
   const rust = read("crates/hewn-runtime/src/models.rs");
