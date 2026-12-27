@@ -22,7 +22,12 @@ test("the helper build applies the memory patch after the encoding patch and fai
   assert.ok(enc !== -1 && mem !== -1 && enc < mem);
 
   const patch = read("scripts/worker-helper/reduce-inference-memory.cmake");
-  assert.equal(patch.match(/^ {4}hewn_mem_replace_once\(code$/gm)?.length, 10);
+  assert.equal(patch.match(/^ {4}hewn_mem_replace_once\(code$/gm)?.length, 1);
   assert.match(patch, /message\(FATAL_ERROR "whisper\.cpp changed/);
-  assert.match(patch, /#ifdef GGML_USE_METAL/);
+  assert.match(cmake, /if\(APPLE AND CMAKE_SYSTEM_PROCESSOR/);
+  assert.match(patch, /kv_max_prompt \+ kv_n_max\*n_decoders/);
+  assert.doesNotMatch(patch, /logits_out|tensor->data/);
+  const replacement = patch.slice(patch.indexOf("[==[                // Afterquill:"));
+  assert.match(replacement, /state->kv_self.buffer = nullptr/);
+  assert.doesNotMatch(replacement, /whisper_free_state/);
 });

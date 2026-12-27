@@ -35,8 +35,10 @@ set(TARGET hewn-whisper-helper)
 include(${CMAKE_CURRENT_SOURCE_DIR}/reuse-detected-encoding.cmake)
 hewn_reuse_detected_encoding(whisper)
 
-include(${CMAKE_CURRENT_SOURCE_DIR}/reduce-inference-memory.cmake)
-hewn_reduce_inference_memory(whisper)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    include(${CMAKE_CURRENT_SOURCE_DIR}/reduce-inference-memory.cmake)
+    hewn_reduce_inference_memory(whisper)
+endif()
 
 add_executable(${TARGET} hewn-whisper-helper.cpp)
 
