@@ -112,25 +112,25 @@ cmake --build "$BUILD_ROOT/build-llama" --target llama-completion -j 4 > "$BUILD
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp "$BUILD_ROOT/build-whisper/bin/whisper-cli" "$OUT/whisper-cli"
-cp "$BUILD_ROOT/build-whisper/bin/hewn-whisper-helper" "$OUT/hewn-whisper-helper"
+cp "$BUILD_ROOT/build-whisper/bin/hewn-whisper-helper" "$OUT/Afterquill Whisper Helper"
 cp "$BUILD_ROOT/build-llama/bin/llama-completion" "$OUT/llama-completion"
-chmod 755 "$OUT/whisper-cli" "$OUT/hewn-whisper-helper" "$OUT/llama-completion"
+chmod 755 "$OUT/whisper-cli" "$OUT/Afterquill Whisper Helper" "$OUT/llama-completion"
 
 # Ad-hoc sign the standalone worker Mach-Os; Tauri re-signs the enclosing app bundle.
 codesign --force --sign - "$OUT/whisper-cli" >/dev/null 2>&1
-codesign --force --sign - "$OUT/hewn-whisper-helper" >/dev/null 2>&1
+codesign --force --sign - "$OUT/Afterquill Whisper Helper" >/dev/null 2>&1
 codesign --force --sign - "$OUT/llama-completion" >/dev/null 2>&1
 
 {
   echo "Bundled static workers for Afterquill (relocated; no Homebrew dylibs or dynamic backends):"
   echo "- whisper-cli from whisper.cpp v1.9.6 (commit $WHISPER_COMMIT), MIT"
   echo "  https://github.com/ggml-org/whisper.cpp"
-  echo "- hewn-whisper-helper prototype from the same pinned whisper.cpp source, MIT"
+  echo "- Afterquill Whisper Helper from the same pinned whisper.cpp source, MIT"
   echo "- llama-completion from llama.cpp b12977 (commit $LLAMA_COMMIT), MIT"
   echo "  https://github.com/ggml-org/llama.cpp"
   echo "- ggml built statically with GGML_BACKEND_DL=OFF, GGML_ACCELERATE=ON, GGML_OPENMP=OFF."
   echo "  whisper-cli: GGML_METAL=ON with embedded Metal library (warm runs ~0.6 s; first run compiles shaders once)."
-  echo "  hewn-whisper-helper: same static whisper/ggml build and decode settings; enabled by default."
+  echo "  Afterquill Whisper Helper: same static whisper/ggml build and decode settings; enabled by default."
   echo "  llama-completion: GGML_METAL=OFF CPU-only so the optional rewrite never pays cold shader compilation."
   echo
   echo "whisper.cpp and llama.cpp are MIT licensed. See upstream LICENSE files."
@@ -139,7 +139,7 @@ codesign --force --sign - "$OUT/llama-completion" >/dev/null 2>&1
 
 # Verify relocation: only system libraries/frameworks may be linked, and no LC_RPATH or
 # non-system dependency is allowed.
-for bin in "$OUT/whisper-cli" "$OUT/hewn-whisper-helper" "$OUT/llama-completion"; do
+for bin in "$OUT/whisper-cli" "$OUT/Afterquill Whisper Helper" "$OUT/llama-completion"; do
   bad="$(otool -L "$bin" | awk 'NR>1 {print $1}' | grep -vE '^(/System/|/usr/lib/)' || true)"
   if [[ -n "$bad" ]]; then
     echo "Non-system dependency in $bin:" >&2
@@ -162,5 +162,5 @@ done
 echo "Bundled self-contained workers at $OUT"
 ls -lh "$OUT"
 otool -L "$OUT/whisper-cli" | sed -n '1,8p'
-otool -L "$OUT/hewn-whisper-helper" | sed -n '1,8p'
+otool -L "$OUT/Afterquill Whisper Helper" | sed -n '1,8p'
 otool -L "$OUT/llama-completion" | sed -n '1,8p'

@@ -5,8 +5,10 @@ import SwiftUI
 struct HewnMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    static let mainWindowID = "main"
+
     var body: some Scene {
-        WindowGroup("Afterquill") {
+        Window("Afterquill", id: Self.mainWindowID) {
             RootView(state: delegate.state)
                 .frame(minWidth: 820, minHeight: 580)
         }
@@ -56,7 +58,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMainWindow()
+        if showMainWindow() {
+            return false
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.configureMainWindow()
+        }
         return true
     }
 
@@ -76,8 +83,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         overlayController?.updateAppearance(appearance)
     }
 
+    private func findMainWindow() -> NSWindow? {
+        if let mainWindow {
+            return mainWindow
+        }
+        return NSApp.windows.first(where: {
+            !($0 is NSPanel) && $0.identifier?.rawValue == HewnMacApp.mainWindowID
+        }) ?? NSApp.windows.first(where: {
+            !($0 is NSPanel) && $0.level == .normal && $0.styleMask.contains(.titled)
+        })
+    }
+
     private func configureMainWindow() {
-        guard let window = NSApp.windows.first(where: { !($0 is NSPanel) }) else { return }
+        guard mainWindow == nil, let window = findMainWindow() else { return }
+        configureMainWindowIfNeeded(window, center: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func configureMainWindowIfNeeded(_ window: NSWindow, center: Bool) {
+        guard mainWindow !== window else { return }
         mainWindow = window
         window.delegate = self
         window.isOpaque = false
@@ -87,15 +111,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = true
         window.appearance = state.effectiveNSAppearance
-        window.center()
-        window.makeKeyAndOrderFront(nil)
+        if center {
+            window.center()
+        }
     }
 
-    private func showMainWindow() {
-        if let window = mainWindow ?? NSApp.windows.first(where: { !($0 is NSPanel) }) {
-            window.makeKeyAndOrderFront(nil)
+    @discardableResult
+    private func showMainWindow() -> Bool {
+        guard let window = findMainWindow() else {
+            NSApp.activate(ignoringOtherApps: true)
+            return false
         }
+        configureMainWindowIfNeeded(window, center: false)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        return true
     }
 
     private func setupTrayIcon() {
