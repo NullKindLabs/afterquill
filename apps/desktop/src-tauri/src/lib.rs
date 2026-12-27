@@ -47,9 +47,10 @@ use hewn_runtime::download::{
 };
 use hewn_runtime::latency::{append_latency_record, clear_latency_log, LatencyRecord};
 use hewn_runtime::models::{
-    active_model_for, check_entry_compatibility, import_model, list_installed, load_installed,
-    model_files_present, remove_model, rollback_model, speech_model_for, supports_english_translation, verify_model,
-    InstalledModel, ENGLISH_TRANSLATION_MODEL_ID,
+    active_model_for, check_entry_compatibility, dictation_model, dictation_preferences, import_model, is_parakeet,
+    list_installed, load_installed, model_files_present, parakeet_in_use, remove_model, rollback_model, speech_model_for,
+    supports_english_translation, use_parakeet_after_install, verify_model, InstalledModel, ModelError,
+    ENGLISH_TRANSLATION_MODEL_ID,
 };
 use hewn_runtime::paths::HewnPaths;
 use hewn_runtime::speech_helper::{
@@ -328,6 +329,9 @@ pub struct SessionView {
     /// What was said, when `original_asr` is a translation made from that text.
     #[serde(default)]
     pub source_text: Option<String>,
+    /// Parakeet was in use for this dictation, so it is English with no scripts to choose.
+    #[serde(default)]
+    pub english_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -465,6 +469,8 @@ pub struct SettingsPatch {
     pub warm_speech_helper: Option<bool>,
     #[serde(default)]
     pub latency_diagnostics: Option<bool>,
+    #[serde(default)]
+    pub use_parakeet: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -823,8 +829,84 @@ fn rewrite_ready(state: &AppState) -> Option<InstalledModel> {
     active_model_for(&state.paths, ModelKind::Rewrite).filter(|m| model_files_present(&state.paths, m))
 }
 
-fn speech_ready(state: &AppState, language: SpokenLanguage, task: SpeechTask) -> Option<InstalledModel> {
-    speech_model_for(&state.paths, language, task).filter(|m| model_files_present(&state.paths, m))
+/// The model for one dictation. Whisper also does English when Parakeet cannot run, because its
+/// files are damaged or the speech helper is missing.
+fn speech_ready(
+    paths: &HewnPaths,
+    settings: &AppSettings,
+    language: SpokenLanguage,
+    task: SpeechTask,
+    whisper_cli: bool,
+    helper: bool,
+) -> Option<InstalledModel> {
+    let present = |m: &InstalledModel| model_files_present(paths, m);
+    let chosen = dictation_model(paths, settings, language, task).filter(present);
+    if chosen.as_ref().is_some_and(|m| missing_speech_worker(m, whisper_cli, helper).is_none()) {
+        return chosen;
+    }
+    // Without whisper-cli too, the error must be about the model that the user chose.
+    let whisper = speech_model_for(paths, language, task).filter(present).filter(|_| whisper_cli);
+    whisper.or(chosen).or_else(|| speech_model_for(paths, language, task).filter(present))
+}
+
+/// Why `model` cannot run, if its worker is missing. Parakeet runs only in the speech helper;
+/// Whisper needs whisper-cli, also as the fallback for the helper.
+fn missing_speech_worker(model: &InstalledModel, whisper_cli: bool, helper: bool) -> Option<&'static str> {
+    if is_parakeet(model) {
+        (!helper).then_some("Parakeet runs only in the local speech helper (hewn-whisper-helper), which is not available inside this app bundle. Reinstall Afterquill.")
+    } else {
+        (!whisper_cli).then_some("The local whisper.cpp worker (whisper-cli) is not available inside this app bundle, so dictation cannot run. Reinstall Afterquill.")
+    }
+}
+
+/// The preferences that dictation uses in this app: always English and Plain with Parakeet.
+fn resolve_for_dictation(state: &AppState, app_id: Option<&str>) -> ResolvedPreferences {
+    let (resolved, settings) = {
+        let inner = state.lock();
+        (resolve_preferences(&inner.prefs, &inner.overrides, app_id), inner.settings.clone())
+    };
+    dictation_preferences(&state.paths, &settings, resolved)
+}
+
+fn check_parakeet_choice(paths: &HewnPaths, helper: bool) -> Result<(), String> {
+    if !list_installed(paths).iter().any(|m| is_parakeet(m) && model_files_present(paths, m)) {
+        return Err("Download or import a Parakeet model in Local models before choosing it.".into());
+    }
+    if !helper {
+        return Err("Parakeet runs only in the local speech helper, which is not available. Reinstall Afterquill; the speech model was not changed.".into());
+    }
+    Ok(())
+}
+
+/// Verifies a model after its download or import. The model is installed by then, so a new one
+/// must not change the engine, also when the check fails.
+fn finish_install(state: &AppState, model_id: &str, is_new: bool) -> Result<InstalledModel, ModelError> {
+    let kept = if is_new { keep_speech_engine(state, model_id) } else { Ok(()) };
+    let model = verify_model(&state.paths, model_id)?;
+    kept.map(|()| model)
+}
+
+fn is_installed(paths: &HewnPaths, model_id: &str) -> bool {
+    load_installed(paths, model_id).is_ok()
+}
+
+/// After the first install of a model, dictation stays on the engine that was in use. Uses the
+/// settings and the other models of this moment: a download can take many minutes. When the choice
+/// cannot be saved, it still applies until Afterquill quits.
+fn keep_speech_engine(state: &AppState, new_model_id: &str) -> Result<(), ModelError> {
+    let after = list_installed(&state.paths);
+    let before: Vec<InstalledModel> = after.iter().filter(|m| m.id != new_model_id).cloned().collect();
+    let mut inner = state.lock();
+    if let Some(use_parakeet) = use_parakeet_after_install(&before, &after, &inner.settings) {
+        inner.settings.use_parakeet = use_parakeet;
+        save_app_settings(&state.paths, &inner.settings).map_err(|e| {
+            ModelError::Io(format!(
+                "the model is installed, but the choice to keep dictating with {} could not be saved, so check Local models after a restart: {e}",
+                if use_parakeet { "Parakeet" } else { "Whisper" }
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn lock_history(state: &AppState) -> Result<MutexGuard<'_, ()>, String> {
@@ -851,6 +933,9 @@ fn update_app_settings(
         if discover_desktop_llama().is_none() {
             return Err("The local llama.cpp completion worker is not available, so rewrite previews stay off. Dictation-only still works.".into());
         }
+    }
+    if patch.use_parakeet == Some(true) {
+        check_parakeet_choice(&state.paths, discover_desktop_worker(HELPER_BIN).is_some())?;
     }
     let history_touches = patch.save_history.is_some() || patch.history_retention.is_some();
     let _history_guard = if history_touches {
@@ -898,6 +983,11 @@ fn update_app_settings(
         }
         if let Some(v) = patch.latency_diagnostics {
             settings.latency_diagnostics = v;
+        }
+        if let Some(v) = patch.use_parakeet {
+            // The other model is not needed any more. The next dictation loads the new one.
+            release_helper |= settings.use_parakeet != v;
+            settings.use_parakeet = v;
         }
         if history_touches && !settings.save_history && prev_save {
             delete_history(&state.paths).map_err(|e| e.to_string())?;
@@ -1045,13 +1135,15 @@ fn export_glossary(state: State<'_, Arc<AppState>>) -> String {
 fn models_view(state: &AppState) -> ModelsView {
     let (catalog, catalog_error) = match embedded_catalog() {
         Ok(mut c) => {
-            // Do not offer a model that is only for another system, such as Parakeet for macOS.
+            // Do not offer a model that is only for another system, such as one without a build for this one.
             c.catalog.models.retain(|m| m.platforms.iter().any(|p| p == std::env::consts::OS));
             (Some(c), None)
         }
         Err(e) => (None, Some(e.to_string())),
     };
-    let installed = list_installed(&state.paths);
+    let mut installed = list_installed(&state.paths);
+    // The UI takes the first Parakeet model, so a damaged one must come last, as in parakeet_in_use.
+    installed.sort_by_key(|m| !model_files_present(&state.paths, m));
     let previous_model_ids = installed
         .iter()
         .filter(|m| {
@@ -1137,11 +1229,15 @@ async fn import_model_cmd(
 ) -> Result<ModelsView, String> {
     let s = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let before = list_installed(&s.paths);
         let model = import_model(&s.paths, std::path::Path::new(&path), kind, name.as_deref())
             .map_err(|e| e.to_string())?;
+        // The same file can be there already. Then the engine must not change.
+        let is_new = !before.iter().any(|m| m.id == model.id);
         // Verify the copied blob (hash) in the same blocking task, not on the UI thread.
-        verify_model(&s.paths, &model.id).map_err(|e| e.to_string())?;
+        let finished = finish_install(&s, &model.id, is_new);
         s.speech_helper.release();
+        finished.map_err(|e| e.to_string())?;
         Ok(models_view(&s))
     })
     .await
@@ -1304,8 +1400,9 @@ async fn start_download(
                 s_progress.lock().download = Some(view.clone());
                 let _ = app_progress.emit(EVENT_DOWNLOAD, view);
             };
+            let replaces = is_installed(&s_progress.paths, &entry_for_task.id);
             let fetched = fetch_catalog_model(&s_progress.paths, &entry_for_task, sequence, &service, &job_progress, &mut progress, &cancel)?;
-            verify_model(&s_progress.paths, &fetched.id)
+            finish_install(&s_progress, &fetched.id, !replaces)
         })
         .await;
         let (final_view, verified_ok) = match result {
@@ -2260,6 +2357,7 @@ fn empty_view(id: String, generation: u64, source: SessionSource) -> SessionView
         detection_unknown: false,
         task: None,
         source_text: None,
+        english_only: false,
     }
 }
 
@@ -2471,22 +2569,20 @@ fn begin_dictation(app: &AppHandle, state: &Arc<AppState>, mode: TriggerMode) ->
     *state.recorded_history_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
     let source = SessionSource::Microphone;
-    let whisper = discover_desktop_worker(WHISPER_BIN);
     let perms = permission_status();
 
     // Resolve preferences once at shortcut press using the destination app, never our own window.
     let captured = capture_platform_target();
-    let (app_id, app_name, resolved) = {
-        let inner = state.lock();
-        let (app_id, app_name) = match &captured {
-            Some(t) => (Some(t.info.app_id.clone()), t.info.app_name.clone()),
-            None => (None, None),
-        };
-        let resolved = resolve_preferences(&inner.prefs, &inner.overrides, app_id.as_deref());
-        (app_id, app_name, resolved)
+    let (app_id, app_name) = match &captured {
+        Some(t) => (Some(t.info.app_id.clone()), t.info.app_name.clone()),
+        None => (None, None),
     };
+    let resolved = resolve_for_dictation(state, app_id.as_deref());
     let (output_mode, task) = speech_task_for_prefs(&resolved);
-    let speech = speech_ready(state, resolved.spoken_language, task);
+    let settings = state.lock().settings.clone();
+    let whisper_cli = discover_desktop_worker(WHISPER_BIN).is_some();
+    let helper = discover_desktop_worker(HELPER_BIN).is_some();
+    let speech = speech_ready(&state.paths, &settings, resolved.spoken_language, task, whisper_cli, helper);
 
     let Some(speech_model) = speech else {
         let view = install_error_session(
@@ -2523,7 +2619,7 @@ fn begin_dictation(app: &AppHandle, state: &Arc<AppState>, mode: TriggerMode) ->
             Some(resolved),
         );
     }
-    if whisper.is_none() {
+    if let Some(reason) = missing_speech_worker(&speech_model, whisper_cli, helper) {
         return install_error_session(
             app,
             state,
@@ -2532,7 +2628,7 @@ fn begin_dictation(app: &AppHandle, state: &Arc<AppState>, mode: TriggerMode) ->
             source,
             SessionErrorInfo {
                 code: "missingSpeechWorker".into(),
-                message: "The local whisper.cpp worker (whisper-cli) is not available inside this app bundle, so dictation cannot run. Reinstall Afterquill; nothing was recorded.".into(),
+                message: format!("{reason} Nothing was recorded."),
                 next_action: NextAction::OpenModels,
                 retryable: true,
             },
@@ -2593,6 +2689,7 @@ fn begin_dictation(app: &AppHandle, state: &Arc<AppState>, mode: TriggerMode) ->
     view.app_name = app_name;
     view.target_captured = captured.is_some();
     view.preferences = Some(resolved);
+    view.english_only = parakeet_in_use(&state.paths, &settings).is_some();
     view.trigger_mode = Some(mode);
     view.task = Some(task);
     let active = ActiveSession {
@@ -2709,10 +2806,9 @@ fn stop_recording_and_transcribe_at(app: AppHandle, state: Arc<AppState>, releas
         return;
     }
 
-    let (language, warm_helper_enabled, latency_enabled) = {
+    let (language, settings) = {
         let mut inner = state.lock();
-        let warm = inner.settings.warm_speech_helper;
-        let latency = inner.settings.latency_diagnostics;
+        let settings = inner.settings.clone();
         let Some(session) = inner
             .session
             .as_mut()
@@ -2731,26 +2827,31 @@ fn stop_recording_and_transcribe_at(app: AppHandle, state: Arc<AppState>, releas
         let view = session.view.clone();
         drop(inner);
         emit_session(&app, &view);
-        (language, warm, latency)
+        (language, settings)
     };
+    let latency_enabled = settings.latency_diagnostics;
     state.pipeline_busy.store(true, Ordering::SeqCst);
     schedule_escape_reconcile(&app, &state);
 
-    let Some(model) = speech_ready(&state, language, task) else {
+    let whisper = discover_desktop_worker(WHISPER_BIN);
+    let helper = discover_desktop_worker(HELPER_BIN);
+    let Some(model) = speech_ready(&state.paths, &settings, language, task, whisper.is_some(), helper.is_some()) else {
         state.pipeline_busy.store(false, Ordering::SeqCst);
         fail_active_session(&app, &state, &id, generation, "missingSpeechModel", "The speech model is no longer available. Open Local models to reinstall it; the audio was not sent anywhere.".into(), NextAction::OpenModels, true, None);
         return;
     };
-    let Some(whisper) = discover_desktop_worker(WHISPER_BIN) else {
+    if let Some(reason) = missing_speech_worker(&model, whisper.is_some(), helper.is_some()) {
         state.pipeline_busy.store(false, Ordering::SeqCst);
-        fail_active_session(&app, &state, &id, generation, "missingSpeechWorker", "The local whisper-cli worker is not available. Reinstall Afterquill; the audio was not sent anywhere.".into(), NextAction::OpenModels, true, None);
+        fail_active_session(&app, &state, &id, generation, "missingSpeechWorker", format!("{reason} The audio was not sent anywhere."), NextAction::OpenModels, true, None);
         return;
-    };
-    let helper_bin = if warm_helper_enabled {
-        discover_desktop_worker(HELPER_BIN)
-    } else {
-        None
-    };
+    }
+    // Only the helper can run Parakeet, so it runs even when it must not stay loaded.
+    let warm = settings.warm_speech_helper;
+    let release_after = is_parakeet(&model) && !warm;
+    // Damaged files or no helper: the latency diagnostics must show that Parakeet did not run.
+    let skipped_parakeet = !is_parakeet(&model)
+        && dictation_model(&state.paths, &settings, language, task).is_some_and(|m| is_parakeet(&m));
+    let helper_bin = helper.filter(|_| warm || release_after);
     let trigger_label = match mode {
         TriggerMode::Hold => "hold",
         TriggerMode::HandsFree => "hands-free",
@@ -2782,7 +2883,13 @@ fn stop_recording_and_transcribe_at(app: AppHandle, state: Arc<AppState>, releas
                 cancel: &cancel_worker,
                 ahead: false,
             };
-            let outcome = transcribe_dictation(&workers, model, &wav_path, language, task);
+            let mut outcome = transcribe_dictation(&workers, model, &wav_path, language, task);
+            if let Ok(output) = &mut outcome {
+                output.timings.fallback_from_helper |= skipped_parakeet;
+            }
+            if release_after {
+                s_inner.speech_helper.release_in_background();
+            }
             let worker_call_ms = worker_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
             (outcome, Some(wav_done_ms), Some(worker_call_ms), Some(release_at))
         })
@@ -3466,6 +3573,7 @@ fn render_text(
 ) -> RenderResult {
     let inner = state.lock();
     let ov = overrides.unwrap_or_default();
+    // Not a dictation: the saved languages apply here also while Parakeet is in use.
     let mut prefs = resolve_preferences(&inner.prefs, &inner.overrides, ov.app_id.as_deref());
     if let Some(v) = ov.spoken_language {
         prefs.spoken_language = v;
@@ -4675,6 +4783,154 @@ mod tests {
         let merged = merge_stored_override_output_mode(legacy_values, Some(&existing));
         assert_eq!(merged.output_mode, Some(OutputMode::Hinglish));
         assert_eq!(merged.spoken_language, Some(SpokenLanguage::En));
+    }
+
+    fn speech_state(name: &str) -> Arc<AppState> {
+        let root = std::env::temp_dir().join(format!("afterquill-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        build_state(HewnPaths::new(&root)).unwrap()
+    }
+
+    /// A small file with the header of a Whisper (51,865 words) or a Parakeet (8,192) model.
+    fn copy_fake_speech_model(state: &AppState, vocabulary: u32) -> InstalledModel {
+        let mut bytes = b"lmgg".to_vec();
+        bytes.extend_from_slice(&vocabulary.to_le_bytes());
+        bytes.resize(1024 * 1024 + 16, 0);
+        let file = state.paths.root.join(format!("{vocabulary}.bin"));
+        std::fs::write(&file, bytes).unwrap();
+        import_model(&state.paths, &file, ModelKind::Speech, None).unwrap()
+    }
+
+    fn import_fake_speech_model(state: &AppState, vocabulary: u32) -> InstalledModel {
+        let model = copy_fake_speech_model(state, vocabulary);
+        finish_install(state, &model.id, true).unwrap()
+    }
+
+    #[test]
+    fn parakeet_makes_dictation_english_and_whisper_brings_the_languages_back() {
+        let state = speech_state("parakeet");
+        let whisper = import_fake_speech_model(&state, 51_865);
+        let app = "notepad.exe";
+        {
+            let mut inner = state.lock();
+            inner.prefs.spoken_language = SpokenLanguage::Hi;
+            inner.prefs.output_mode = Some(OutputMode::TranslateToEnglish);
+            inner.overrides.insert(app.into(), AppOverride {
+                app_id: app.into(),
+                app_name: None,
+                values: PreferenceOverride { spoken_language: Some(SpokenLanguage::Kn), ..Default::default() },
+            });
+        }
+        assert!(check_parakeet_choice(&state.paths, true).unwrap_err().contains("Download or import"));
+        let parakeet = import_fake_speech_model(&state, 8_192);
+        assert_eq!(resolve_for_dictation(&state, Some(app)).spoken_language, SpokenLanguage::Kn, "an install does not switch");
+        assert!(check_parakeet_choice(&state.paths, false).unwrap_err().contains("speech helper"));
+        check_parakeet_choice(&state.paths, true).unwrap();
+
+        state.lock().settings.use_parakeet = true;
+        for app in [None, Some(app)] {
+            let prefs = resolve_for_dictation(&state, app);
+            assert_eq!(prefs.spoken_language, SpokenLanguage::En);
+            assert_eq!(speech_task_for_prefs(&prefs), (OutputMode::Plain, SpeechTask::Transcribe));
+        }
+        let settings = state.lock().settings.clone();
+        let ready = |language, task| speech_ready(&state.paths, &settings, language, task, true, true).unwrap().id;
+        assert_eq!(ready(SpokenLanguage::En, SpeechTask::Transcribe), parakeet.id);
+        assert_eq!(ready(SpokenLanguage::Hi, SpeechTask::Transcribe), whisper.id);
+        assert_eq!(ready(SpokenLanguage::En, SpeechTask::TranslateToEnglish), whisper.id);
+
+        // The saved records did not change, so they apply again with Whisper.
+        state.lock().settings.use_parakeet = false;
+        assert_eq!(speech_task_for_prefs(&resolve_for_dictation(&state, None)).1, SpeechTask::TranslateToEnglish);
+        assert_eq!(resolve_for_dictation(&state, Some(app)).spoken_language, SpokenLanguage::Kn);
+
+        // Whisper does the English dictation when the file of Parakeet is damaged.
+        std::fs::write(parakeet.primary_path(&state.paths).unwrap(), b"cut").unwrap();
+        assert_eq!(ready(SpokenLanguage::En, SpeechTask::Transcribe), whisper.id);
+        assert!(check_parakeet_choice(&state.paths, true).is_err());
+        let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn installing_whisper_keeps_parakeet_when_it_was_the_only_model() {
+        let state = speech_state("parakeet-first");
+        import_fake_speech_model(&state, 8_192);
+        assert!(!state.lock().settings.use_parakeet);
+        assert_eq!(resolve_for_dictation(&state, None).spoken_language, SpokenLanguage::En);
+        import_fake_speech_model(&state, 51_865);
+        assert!(state.lock().settings.use_parakeet);
+        assert!(load_app_settings(&state.paths).unwrap().use_parakeet);
+        let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn a_failed_check_of_a_new_model_does_not_change_the_engine() {
+        let state = speech_state("failed-check");
+        import_fake_speech_model(&state, 8_192);
+        let whisper = copy_fake_speech_model(&state, 51_865);
+        std::fs::write(whisper.primary_path(&state.paths).unwrap(), b"cut").unwrap();
+        assert!(finish_install(&state, &whisper.id, true).is_err());
+        assert!(state.lock().settings.use_parakeet);
+        assert!(load_app_settings(&state.paths).unwrap().use_parakeet);
+        let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn an_engine_that_cannot_be_saved_is_reported_and_still_applies() {
+        let state = speech_state("engine-not-saved");
+        import_fake_speech_model(&state, 8_192);
+        // A directory in the place of the settings file makes the save fail.
+        let settings_file = state.paths.app_settings_file();
+        let _ = std::fs::remove_file(&settings_file);
+        std::fs::create_dir_all(settings_file.join("in-the-way")).unwrap();
+        let whisper = copy_fake_speech_model(&state, 51_865);
+        let error = finish_install(&state, &whisper.id, true).unwrap_err().to_string();
+        assert!(error.contains("Parakeet could not be saved"), "{error}");
+        assert!(state.lock().settings.use_parakeet);
+        let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn whisper_does_the_dictation_when_the_helper_is_missing() {
+        let state = speech_state("no-helper");
+        let parakeet = import_fake_speech_model(&state, 8_192);
+        let settings = || state.lock().settings.clone();
+        let ready = |whisper_cli, helper| {
+            speech_ready(&state.paths, &settings(), SpokenLanguage::En, SpeechTask::Transcribe, whisper_cli, helper).unwrap()
+        };
+        // Parakeet is the only model: stop, and do not talk about Whisper.
+        assert_eq!(ready(true, false).id, parakeet.id);
+        let reason = missing_speech_worker(&ready(true, false), true, false).unwrap();
+        assert!(reason.contains("Reinstall Afterquill") && !reason.contains("Whisper in Local models"), "{reason}");
+
+        let whisper = import_fake_speech_model(&state, 51_865);
+        assert!(settings().use_parakeet);
+        assert_eq!(ready(true, true).id, parakeet.id);
+        assert_eq!(ready(true, false).id, whisper.id);
+        // Nothing can run: the error is about the chosen model.
+        assert_eq!(ready(false, false).id, parakeet.id);
+        std::fs::write(whisper.primary_path(&state.paths).unwrap(), b"cut").unwrap();
+        assert_eq!(ready(true, false).id, parakeet.id);
+        let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn each_speech_model_asks_for_its_own_worker() {
+        let state = speech_state("speech-worker");
+        let whisper = import_fake_speech_model(&state, 51_865);
+        let parakeet = import_fake_speech_model(&state, 8_192);
+        assert_eq!(missing_speech_worker(&parakeet, false, true), None);
+        assert!(missing_speech_worker(&parakeet, true, false).unwrap().contains("hewn-whisper-helper"));
+        assert_eq!(missing_speech_worker(&whisper, true, false), None);
+        assert!(missing_speech_worker(&whisper, false, true).unwrap().contains("whisper-cli"));
+        let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn settings_patch_reads_the_parakeet_choice() {
+        let patch = |json: &str| serde_json::from_str::<SettingsPatch>(json).unwrap().use_parakeet;
+        assert_eq!(patch(r#"{"useParakeet":true}"#), Some(true));
+        assert_eq!(patch(r#"{"theme":"dark"}"#), None);
     }
 
     #[test]

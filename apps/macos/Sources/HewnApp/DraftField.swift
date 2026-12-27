@@ -241,7 +241,7 @@ struct DraftField {
         var copiedForPaste: (success: Bool, changeCount: Int)?
         defer { if !attempted && matches(all) { _ = select(prior) } }
         guard !Task.isCancelled, matches(all) else { return .failed }
-        if io.isSelectedTextSettable(element) {
+        if io.isSelectedTextSettable(element) && !io.ignoresSelectedTextWrites(element) {
             guard io.setSelectedText(element, replacement) else {
                 return .unconfirmed(mayBePartial: true)
             }
@@ -251,8 +251,17 @@ struct DraftField {
                 return .unsupportedWithoutCopy
             }
             var cumulativeUTF16 = 0
+            var previousRange = all
             for (index, chunk) in chunks.enumerated() {
                 if index > 0 {
+                    // Chromium reports caret moves late. Wait only while the caret has not moved.
+                    for _ in 0..<40 {
+                        guard !Task.isCancelled, sameField(),
+                              case .value(let range) = io.selectedRange(element),
+                              range.location == previousRange.location,
+                              range.length == previousRange.length else { break }
+                        try? await Task.sleep(for: .milliseconds(25))
+                    }
                     guard !Task.isCancelled,
                           sameField(),
                           !TextInserter.isSecureElement(element),
@@ -265,6 +274,7 @@ struct DraftField {
                 guard io.typeUnicodeChunk(chunk, targetPid) else {
                     return index > 0 ? .unconfirmed(mayBePartial: true) : .unsupportedWithoutCopy
                 }
+                previousRange = CFRange(location: cumulativeUTF16, length: index == 0 ? all.length : 0)
                 cumulativeUTF16 += chunk.utf16.count
                 attempted = true
             }
@@ -287,7 +297,7 @@ struct DraftField {
             attempted = true
         }
         guard attempted else { return .failed }
-        for _ in 0..<15 {
+        for _ in 0..<40 {
             guard !Task.isCancelled,
                   sameField(),
                   !TextInserter.isSecureElement(element),
@@ -709,6 +719,9 @@ struct DraftField {
                 kAXSelectedTextAttribute as CFString,
                 &writable
             ) == .success && writable.boolValue
+        }
+        var ignoresSelectedTextWrites: (AXUIElement) -> Bool = {
+            TextInserter.ignoresSelectedTextWrites($0)
         }
         var setSelectedText: (AXUIElement, String) -> Bool = { element, newText in
             AXUIElementSetAttributeValue(

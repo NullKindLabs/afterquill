@@ -17,6 +17,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#ifdef _MSC_VER
+#include <codecvt>
+#endif
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +28,9 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#ifdef _MSC_VER
+#include <locale>
+#endif
 #include <memory>
 #include <mutex>
 #include <string>
@@ -71,10 +77,21 @@ uint32_t read_u32_le(const unsigned char * p) {
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// Paths arrive as UTF-8. MSVC would read a narrow path in the ANSI code page, so a user name such as
+// "José" would fail. whisper.cpp and parakeet.cpp open their model files in the same way.
+std::ifstream open_binary(const std::string & path) {
+#ifdef _MSC_VER
+    std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
+    return std::ifstream(converter.from_bytes(path), std::ios::binary);
+#else
+    return std::ifstream(path, std::ios::binary);
+#endif
+}
+
 // Afterquill always writes private 16 kHz mono 16-bit PCM WAV files. Read only that exact format so
 // the helper uses identical audio samples to whisper-cli's 16 kHz mono input path.
 bool read_hewn_wav(const std::string & path, std::vector<float> & samples, const char *& code) {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file = open_binary(path);
     if (!file) {
         code = "audio_unreadable";
         return false;
@@ -286,7 +303,7 @@ struct RunningRequest {
 // Whisper has 51864 tokens or more, Parakeet has 8192 or fewer.
 // Keep in step with is_parakeet_bin in crates/hewn-runtime/src/gguf.rs.
 bool is_parakeet_file(const std::string & path) {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file = open_binary(path);
     unsigned char header[8];
     if (!file.read(reinterpret_cast<char *>(header), sizeof(header))) {
         return false;

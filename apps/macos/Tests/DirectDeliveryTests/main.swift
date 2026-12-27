@@ -109,6 +109,27 @@ final class FakeField {
     var dropAXValueMutation = false
     var partialAXValueOverride: String? = nil
     var dropCommandVMutation = false
+    var ignoresSelectedTextWrites = false
+    /// Values returned by the first readbacks, before the real field text.
+    var readbackOverrides: [String] = []
+    /// Sleeps that must pass before Accessibility shows an edit (Chromium batches its updates).
+    var axLagSleeps = 0
+    private var staleSnapshot: (text: String, selection: UTF16Selection?)?
+    private var staleUntilSleep = 0
+
+    /// What Accessibility reports, which can be older than the real field contents.
+    private var visible: (text: String, selection: UTF16Selection?) {
+        if let staleSnapshot, sleepCount < staleUntilSleep { return staleSnapshot }
+        return (text, selection)
+    }
+
+    private func beginLag() {
+        guard axLagSleeps > 0 else { return }
+        staleSnapshot = visible
+        staleUntilSleep = sleepCount + axLagSleeps
+    }
+
+    func clearLag() { staleSnapshot = nil }
 
     private(set) var axWriteCount = 0
     private(set) var unicodeChunksReceived: [String] = []
@@ -240,8 +261,9 @@ final class FakeField {
                     role: role,
                     elementTokenMatch: elementTokenMatch,
                     rangeMatch: rangeMatch,
-                    currentRange: selection,
-                    baselineText: exposeBaselineText ? text : nil
+                    currentRange: visible.selection,
+                    baselineText: exposeBaselineText ? visible.text : nil,
+                    ignoresSelectedTextWrites: ignoresSelectedTextWrites
                 )
             },
             expectedText: { baseline, sel, inserted in
@@ -281,7 +303,12 @@ final class FakeField {
                 if let forced = unicodeResult {
                     return forced
                 }
+                // The live adapter types only while Accessibility reports the expected caret.
+                guard visible.selection == expectedSelection else {
+                    return .failedBeforeWrite(reason: "Caret position changed before typing.")
+                }
                 events.append(.unicodeDispatch)
+                beginLag()
                 // Group contiguous chunks into one undo step only when single chunk.
                 let startUndoGroup = (idx == 0)
                 guard applyReplacement(chunk, recordUndo: startUndoGroup) else {
@@ -294,7 +321,8 @@ final class FakeField {
                 readValueCount += 1
                 if isSecure { readValueWhileSecure = true }
                 guard !isSecure else { return nil }
-                return exposeBaselineText ? text : nil
+                if !readbackOverrides.isEmpty { return readbackOverrides.removeFirst() }
+                return exposeBaselineText ? visible.text : nil
             },
             currentClipboardChangeCount: {
                 pasteboard.changeCount
@@ -307,6 +335,7 @@ final class FakeField {
             },
             postCommandV: { [self] in
                 commandVCount += 1
+                beginLag()
                 if !dropCommandVMutation, case .plainText(let pbText) = pasteboard.payload {
                     _ = applyReplacement(pbText, recordUndo: true)
                 }
@@ -720,7 +749,7 @@ do {
     field.dropAXValueMutation = true
     let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
     let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
-    expect(res.outcome == .unconfirmed && !res.draftMayBePartial, "unchanged readback after AX .success -> unconfirmed")
+    expect(res.outcome == .unconfirmed && !res.draftMayBePartial, "unchanged readback after AX .success outside Chromium -> unconfirmed")
     expect(field.axWriteCount == 1 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0 && pb.writeCount == 0, "unchanged AX .success never falls back or copies")
 }
 
@@ -732,6 +761,182 @@ do {
     expect(res.outcome == .unconfirmed && res.insertionMethod == .axSelectedText, "unreadable baseline -> honest unconfirmed")
     expect(pb.writeCount == 0 && field.commandVCount == 0, "unreadable baseline never copies or sends Command-V")
     assertNoClipboardPromise(res, "unreadable baseline copy off")
+}
+
+// MARK: - 6b. Chromium/Electron fields: AX selected-text writes are accepted but never applied
+
+// Only Chromium web content exposes both markers; Chrome's native fields don't drop the AX write.
+expect(DirectDeliveryEngine.isChromiumWebContent(hasChromeAXNodeId: true, hasStartTextMarker: true),
+       "both Chromium web markers -> skip AX selected-text write")
+for (hasNodeId, hasStartMarker) in [(true, false), (false, true), (false, false)] {
+    expect(!DirectDeliveryEngine.isChromiumWebContent(hasChromeAXNodeId: hasNodeId, hasStartTextMarker: hasStartMarker),
+           "Chrome marker combination (\(hasNodeId), \(hasStartMarker)) -> keep direct AX write")
+}
+
+/// A web field that would drop an AX write and shows edits in Accessibility late.
+func webField(axLagSleeps: Int = 7) -> FakeField {
+    let field = FakeField.styledFixture()
+    field.ignoresSelectedTextWrites = true
+    field.dropAXValueMutation = true
+    field.axLagSleeps = axLagSleeps
+    return field
+}
+
+let webShort = "blue seven"
+let webChunked = "blue seven green, then 🙂🚀 cafe\u{0301} नमस्ते and a few more words"
+let webLong = String(repeating: "blue seven green nine ", count: 70)
+let webMultiline = "first line\nsecond line"
+expect((DirectDeliveryEngine.unicodeChunks(for: webChunked)?.count ?? 0) >= 4, "web chunked fixture spans several chunks")
+
+for (label, text) in [("short", webShort), ("chunked", webChunked)] {
+    let name = "web \(label), copy off"
+    let field = webField()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    let res = deliver(text, into: field, pasteboard: pb, copyToClipboard: false, initialClipboardChangeCount: 10)
+    expect(res.outcome == .inserted && res.insertionMethod == .unicodeKeyboard, "\(name): typed and confirmed", "\(res)")
+    expect(field.text == "left \(text) right", "\(name): selection replaced exactly once", field.text)
+    expect(field.axWriteCount == 0, "\(name): zero AX setter calls")
+    expect(!res.detail.contains("Check the field") && !res.manualPasteRequired && !res.draftMayBePartial, "\(name): no misleading warning", res.detail)
+    expect(pb.writeCount == 0 && pb.changeCount == 10 && field.commandVCount == 0, "\(name): clipboard untouched and zero Command-V")
+    assertNoClipboardPromise(res, name)
+}
+
+for (label, text) in [("long", webLong), ("multiline", webMultiline)] {
+    let name = "web \(label), copy off"
+    let field = webField()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    let res = deliver(text, into: field, pasteboard: pb, copyToClipboard: false, initialClipboardChangeCount: 10)
+    expect(res.outcome == .manualOnly && res.manualPasteRequired && res.recoverableDraftAvailable, "\(name): ready to copy", "\(res)")
+    expect(res.headline == "Not inserted — ready to copy" && res.detail.contains("Copy dictation to clipboard"), "\(name): names the setting that enables pasting", res.detail)
+    expect(field.text == "left OLD right" && field.axWriteCount == 0 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0, "\(name): field untouched")
+    expect(pb.writeCount == 0 && pb.changeCount == 10, "\(name): clipboard never written")
+    assertNoClipboardPromise(res, name)
+}
+
+for (label, text) in [("short", webShort), ("chunked", webChunked), ("long", webLong), ("multiline", webMultiline)] {
+    let name = "web \(label), copy on"
+    let field = webField()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    let res = deliver(text, into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.outcome == .inserted && res.insertionMethod == .commandV && res.copiedToClipboard, "\(name): pasted and confirmed", "\(res)")
+    expect(field.text == "left \(text) right", "\(name): selection replaced exactly once")
+    expect(pb.writeCount == 1 && field.commandVCount == 1, "\(name): one clipboard write and one Command-V")
+    expect(field.axWriteCount == 0 && field.unicodeChunksReceived.isEmpty, "\(name): zero AX setter calls and zero typing")
+}
+
+do {
+    // Chromium updates Accessibility late (350 ms+ on cold pages); paste confirmation must wait.
+    let field = webField(axLagSleeps: 16)
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    let res = deliver(webShort, into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.outcome == .inserted && res.insertionMethod == .commandV && res.copiedToClipboard,
+           "web paste with 400ms AX lag: still confirmed", "\(res)")
+    expect(field.text == "left \(webShort) right" && pb.writeCount == 1 && field.commandVCount == 1,
+           "web paste with 400ms AX lag: inserted once")
+}
+
+do {
+    // A newer user copy rules out pasting, but short text can still be typed.
+    let field = webField()
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = deliver(webShort, into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.inserted && res.insertionMethod == .unicodeKeyboard && res.clipboardStatus == .overwrittenByUser, "web short + newer user copy: typed instead of pasted", "\(res)")
+    expect(pb.writeCount == 0 && pb.payload == .plainText("NEWER-USER-COPY") && field.commandVCount == 0, "web short + newer user copy: clipboard kept")
+
+    let longField = webField()
+    let longRes = deliver(webMultiline, into: longField, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(longRes.outcome == .manualOnly && pb.writeCount == 0 && longField.commandVCount == 0 && longField.text == "left OLD right", "web multiline + newer user copy: nothing pasted", "\(longRes)")
+}
+
+do {
+    let field = webField()
+    field.dropCommandVMutation = true
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(webShort, into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .unconfirmed && res.insertionMethod == .commandV, "web ignored Command-V: unconfirmed", "\(res)")
+    expect(field.commandVCount == 1 && pb.writeCount == 1 && field.unicodeChunksReceived.isEmpty && field.axWriteCount == 0, "web ignored Command-V: no retry by any method")
+}
+
+// The target changes while the clipboard settles, right before Command-V.
+let webPasteStops: [(String, (FakeField, FakePasteboard) -> Void)] = [
+    ("app switched", { f, _ in f.frontmostPid = 999 }),
+    ("field switched", { f, _ in f.elementTokenMatch = .different }),
+    ("caret moved", { f, _ in f.rangeMatch = .different }),
+    ("became secure", { f, _ in f.isSecure = true }),
+    ("clipboard replaced", { _, pb in pb.simulateExternalCopy("USER-COPY") }),
+]
+for (label, change) in webPasteStops {
+    let field = webField()
+    field.onBeforeSleep = { f, pb, count in if count == 1 { change(f, pb) } }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(webShort, into: field, pasteboard: pb, copyToClipboard: true)
+    expect(!res.inserted && field.text == "left OLD right" && field.commandVCount == 0 && field.unicodeChunksReceived.isEmpty && pb.writeCount == 1,
+           "web paste stop (\(label)): nothing inserted", "\(res)")
+}
+
+// The target changes while waiting for the caret after the first typed chunk.
+let webTypingStops: [(String, (FakeField) -> Void)] = [
+    ("app switched", { $0.frontmostPid = 999 }),
+    ("field switched", { $0.elementTokenMatch = .different }),
+    ("became secure", { $0.isSecure = true }),
+    ("caret jumped", { $0.axLagSleeps = 0; $0.clearLag(); $0.selection = UTF16Selection(location: 0, length: 0) }),
+    ("caret unreadable", { $0.axLagSleeps = 0; $0.clearLag(); $0.selection = nil }),
+]
+for (label, change) in webTypingStops {
+    let field = webField()
+    field.onBeforeSleep = { f, _, count in if count == 3 { change(f) } }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(webChunked, into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial, "web typing stop (\(label)): unconfirmed partial", "\(res)")
+    expect(field.unicodeChunksReceived.count == 1 && field.sleepCount == 3 && pb.writeCount == 0 && field.commandVCount == 0,
+           "web typing stop (\(label)): stops at once after chunk 0", "\(field.sleepCount)")
+}
+
+do {
+    let field = webField(axLagSleeps: 1_000)
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(webChunked, into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial && res.detail.contains("did not advance"), "web caret never advances: unconfirmed partial", "\(res)")
+    expect(field.unicodeChunksReceived.count == 1 && field.sleepCount == 40 && pb.writeCount == 0 && field.commandVCount == 0, "web caret never advances: bounded wait, one chunk")
+}
+
+for copy in [false, true] {
+    let field = webField()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    var env = field.makeEnvironment(pasteboard: pb)
+    env.isCancelled = { field.sleepCount >= 1 }
+    let res = DirectDeliveryEngine.deliver(
+        request: DirectDeliveryRequest(text: webChunked, target: makeTarget(), allowAutoInsert: true, copyToClipboard: copy),
+        env: env
+    )
+    expect(!res.inserted && field.unicodeChunksReceived.count == (copy ? 0 : 1) && field.commandVCount == 0 && field.sleepCount == 1,
+           "web cancel, copy \(copy ? "on" : "off"): stops at once", "\(res)")
+}
+
+do {
+    // The caret is current but the text lags, so readback first shows only the start of the text.
+    let field = webField(axLagSleeps: 0)
+    field.readbackOverrides = ["left blue seven green, right", "left blue seven green, then right"]
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven green, then more", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && res.insertionMethod == .unicodeKeyboard, "typed text read back in part, then in full: confirmed", "\(res)")
+
+    let wrong = webField(axLagSleeps: 0)
+    wrong.readbackOverrides = ["left blue SEVEN right"]
+    let wrongRes = deliver("blue seven green, then more", into: wrong, pasteboard: pb, copyToClipboard: false)
+    expect(wrongRes.outcome == .unconfirmed && wrongRes.draftMayBePartial && wrong.readValueCount == 1, "unexpected text after typing: stops at once", "\(wrongRes)")
+
+    let stuck = webField(axLagSleeps: 0)
+    stuck.readbackOverrides = Array(repeating: "left blue seven right", count: 100)
+    let stuckRes = deliver("blue seven green, then more", into: stuck, pasteboard: pb, copyToClipboard: false)
+    expect(stuckRes.outcome == .unconfirmed && stuckRes.draftMayBePartial, "typed text stays incomplete: reported as partial", "\(stuckRes)")
+
+    // Partial progress is only expected from typing, never from one atomic paste.
+    let pasted = webField(axLagSleeps: 0)
+    pasted.readbackOverrides = ["left blue right"]
+    let pastedRes = deliver(webShort, into: pasted, pasteboard: pb, copyToClipboard: true)
+    expect(pastedRes.outcome == .unconfirmed && pastedRes.draftMayBePartial && pasted.commandVCount == 1, "partial paste readback: unconfirmed, no retry", "\(pastedRes)")
 }
 
 // MARK: - 7. Newer user copy during transcription + copying ON semantics

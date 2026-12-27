@@ -138,8 +138,9 @@ Choose **Auto** or one of **22 spoken languages** in **Settings → Languages**,
 
 | Model ID | Size | License | Role |
 | --- | --- | --- | --- |
-| **`whisper-small-q5_1`** | `190.1 MB` | MIT | **Required** default speech model (fast path for English & most languages) |
+| **`whisper-small-q5_1`** | `190.1 MB` | MIT | Default speech model; required unless you use only Parakeet (fast path for English & most languages) |
 | **`whisper-large-v3-q5_0`** | `1.08 GB` | MIT | Optional — used automatically for Kannada, Hindi, Tamil, and Beta languages |
+| **`parakeet-tdt-0.6b-v3-q8_0`** | `668.8 MB` | CC BY 4.0 | Optional speech model, **English only** — turns off language settings while in use |
 | **`gemma-4-e2b-it-q4_0`** | `2.84 GB` | Apache-2.0 | Optional local translation (~4.6 GB RAM while active) |
 | **`smollm2-360m-instruct-q4km`** | `270.6 MB` | Apache-2.0 | Optional experimental rewrite model (always opens in Review) |
 
@@ -236,6 +237,7 @@ python3 scripts/benchmark-dictation-latency.py \
 
 ### Warm speech helper & latency diagnostics
 - **Afterquill Whisper Helper** (`hewn-whisper-helper` on Windows and Linux, enabled by default) runs as a separate OS-network-denied child built from the same pinned `whisper.cpp` source, using private pipes (no listening port), fresh per-request `whisper_state`, no idle expiry by default on macOS (90 s on Windows/Linux), release on memory pressure, model change or quit, and a one-time fallback to `whisper-cli` within the original timeout budget. On macOS, Settings › Dictation also offers 30-second, 90-second and 5-minute idle timers that pause during recording. Cancellation and isolation refusals never fall back or retry.
+- **Parakeet** runs only in this helper, because `whisper-cli` cannot read it. With the warm helper turned off, the helper starts for each Parakeet dictation and stops right after it. If a Parakeet run fails, an installed Whisper model does that dictation, except after a cancel, a sandbox refusal or a recording without speech. If the helper is missing or the Parakeet files are damaged, an installed Whisper model does it from the start, still in English; without one, the dictation stops with an error.
 - **Save local latency diagnostics** (Settings › Privacy, off by default) writes numeric-only JSON lines to `logs/latency.jsonl`: release-to-WAV, worker call, model load, inference, render, dispatch, confirmation, and fixed outcome labels — never audio, transcripts, app names, or paths.
 
 ### Download & sandbox boundary
@@ -250,7 +252,7 @@ python3 scripts/benchmark-dictation-latency.py \
 
 ### Known limits & verification status
 - See [`docs/VERIFICATION.md`](docs/VERIFICATION.md) and [`docs/CROSS_PLATFORM.md`](docs/CROSS_PLATFORM.md) for the full parity matrix and measured numbers.
-- **Not yet tested:** real speakers (synthetic voices only so far), optional large/translation models on Windows/Linux, 8 GB Macs, clean-install testing of Windows/Linux packages on physical hardware, and a full warm-helper benchmark sweep.
+- **Not yet tested:** real speakers (synthetic voices only so far), optional large, Parakeet and translation models on Windows/Linux, 8 GB Macs, clean-install testing of Windows/Linux packages on physical hardware, and a full warm-helper benchmark sweep.
 - **Linux Wayland:** Afterquill copies the transcript to the clipboard for manual paste.
 - **Light/Dark on macOS:** The Appearance mode toggle was removed from Settings › Appearance; existing users keep their saved mode and new installs default to dark.
 - **macOS `v0.1.0-alpha.12` note:** Windows and Linux packages carry forward the unchanged `v0.1.0-alpha.10` binaries (only macOS code changed in `alpha.11` and `alpha.12`).
@@ -258,6 +260,7 @@ python3 scripts/benchmark-dictation-latency.py \
 ### Catalog details (SHA-256 prefixes)
 - `whisper-small-q5_1` — `ggml-small-q5_1.bin` (`190,085,487` B, `ae85e4a9…0411bb`)
 - `whisper-large-v3-q5_0` — `ggml-large-v3-q5_0.bin` (`1,081,140,203` B, `d75795ec…d98ad1`)
+- `parakeet-tdt-0.6b-v3-q8_0` — `ggml-parakeet-tdt-0.6b-v3-q8_0.bin` (`668,757,119` B, `4d64e9e9…fd600e`)
 - `gemma-4-e2b-it-q4_0` — `gemma-4-E2B-it-Q4_0.gguf` (`2,841,481,184` B, `8e30dff3…7e6a52`)
 - `smollm2-360m-instruct-q4km` — `SmolLM2-360M-Instruct-Q4_K_M.gguf` (`270,590,880` B, `2fa3f013…bac9c2`)
 - Catalog still lists the original five language packs (`en`, `es`, `fr`, `hi`, `kn`); Hindi/Kannada mixed-script modes remain marked experimental until speech-pilot gates pass.

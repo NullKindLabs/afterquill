@@ -162,7 +162,7 @@
         "recommendedRamBytes": 1500000000,
         "requiredStorageBytes": 260000000,
         "runtime": "whisper-cli",
-        "statusNote": "Required for dictation. Checked with synthetic voices only, not with real speakers."
+        "statusNote": "Default speech model for dictation in 22 languages. Checked with synthetic voices only, not with real speakers."
       },
       {
         "allowedHosts": [
@@ -376,7 +376,7 @@
           "arm64",
           "x86_64"
         ],
-        "description": "Optional speech model for English. It is about two to three times faster than Whisper Small. While you use it, Afterquill writes only English.",
+        "description": "Optional English-only speech model. While you use it, Afterquill writes only English.",
         "displayName": "Parakeet TDT 0.6B v3 (English, q8_0)",
         "downloadSizeBytes": 668757119,
         "experimental": false,
@@ -403,7 +403,9 @@
         "minAppVersion": "0.1.0",
         "modelVersion": "parakeet-tdt-0.6b-v3-q8_0",
         "platforms": [
-          "macos"
+          "macos",
+          "windows",
+          "linux"
         ],
         "provenance": {
           "publisher": "ggml-org/parakeet-GGUF",
@@ -413,11 +415,11 @@
         "recommendedRamBytes": 2000000000,
         "requiredStorageBytes": 750000000,
         "runtime": "parakeet",
-        "statusNote": "Optional. Only for English, checked with synthetic voices. Choose it under Speech model for dictation."
+        "statusNote": "Optional. Only for English, checked with synthetic voices. Choose it in Local models."
       }
     ],
     "schemaVersion": 1,
-    "sequence": 3
+    "sequence": 5
   },
-  "signature": "AT9rgCcpfqhOs8K2X0CW0ehKw8+Ka0ijBQO3o7i6LiSPCg0/T+JnXn/wzgTnkvfQPnI9MWFv+k+hjXW6gOZaAw=="
+  "signature": "etjas6HfIKO/ozsE/yQxevaKxFPrb/qqvqrW9rFFoKe2CeYXSI9rMRwXEA6ecOcXGl+o0BKHHJpc3pX9u7zDBA=="
 }

@@ -261,7 +261,9 @@ function MainApp() {
           if (disposed) return;
           setBoot((prev) => (prev ? { ...prev, download } : prev));
           if (download.phase === "installed" || download.phase === "failed" || download.phase === "cancelled") {
-            void refreshModels();
+            // The backend can also change the setting for the speech model, to keep the one in use.
+            // It does that before the last check, so also when the download fails.
+            void refreshBootstrap().catch(() => refreshModels());
             if (download.phase === "installed") {
               showToast({ headline: "Local model installed and verified", detail: download.message ?? undefined, tone: "success" });
             } else if (download.phase === "failed") {
@@ -308,7 +310,7 @@ function MainApp() {
       disposed = true;
       unlisteners.forEach((un) => un());
     };
-  }, [refreshModels, showToast]);
+  }, [refreshBootstrap, refreshModels, showToast]);
 
   useEffect(() => {
     let stopped = false;

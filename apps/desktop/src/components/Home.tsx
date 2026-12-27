@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ToastMessage } from "../App";
 import { errorMessage, invoke, isTauriRuntime } from "../lib/bridge";
-import { mainSpeechModel, formatBytes, languageLabel, outputModeLabel, SPOKEN_LANGUAGE_COUNT } from "../lib/format";
+import { activePreferences, activeSpeechModel, formatBytes, isParakeet, languageLabel, outputModeLabel, parakeetInUse, speechWorkerName, speechWorkerReady, SPOKEN_LANGUAGE_COUNT } from "../lib/format";
 import { deviceLabel, effectiveOutputMode, isMacOS, isWayland, pasteShortcut, settingsAppName } from "../lib/platform";
 import type { Bootstrap, SessionView, SettingsSection } from "../lib/types";
 
@@ -39,17 +39,19 @@ export default function Home(props: HomeProps) {
   const keyLabel = boot.shortcut.display || (mac ? "⌥ Option" : "Ctrl+Shift+Space");
   const session: SessionView | null = boot.session ?? null;
   const installed = boot.models.installed;
-  const speech = mainSpeechModel(installed);
+  const speech = activeSpeechModel(installed, settings, boot.preferences, boot.models.workers);
+  const englishOnly = Boolean(parakeetInUse(installed, settings));
   const rewrite = installed.find((m) => m.kind === "rewrite");
-  const whisperReady = boot.models.workers.whisperAvailable;
+  const speechReady = Boolean(speech && speechWorkerReady(speech, boot.models.workers));
   const llamaReady = boot.models.workers.llamaAvailable;
-  const speechReady = Boolean(speech) && whisperReady;
   const rewriteOn = settings.rewriteEnabled && Boolean(rewrite) && llamaReady;
   const recording = session?.stage === "recording" && session.source === "microphone";
   const handsFree = recording && session?.triggerMode === "handsFree";
   const busyTranscribing = session?.stage === "transcribing" && session.source === "microphone";
+  // Typed text uses the saved preferences, also while Parakeet makes all dictation English.
   const prefs = boot.preferences;
-  const activeMode = effectiveOutputMode(prefs);
+  const dictationPrefs = activePreferences(prefs, englishOnly);
+  const activeMode = effectiveOutputMode(dictationPrefs);
 
   const refreshPermissions = async () => {
     try {
@@ -167,11 +169,11 @@ export default function Home(props: HomeProps) {
           ? "Restricted"
           : "Unavailable";
 
-  const speechValue = speech && whisperReady ? speech.displayName : speech ? "Worker missing" : "Not installed";
-  const speechDetail = speech && whisperReady
-    ? `Installed on ${dev} · ${formatBytes(speech.downloadSizeBytes)} · one model serves all ${SPOKEN_LANGUAGE_COUNT} languages.`
+  const speechValue = speech && speechReady ? speech.displayName : speech ? "Worker missing" : "Not installed";
+  const speechDetail = speech && speechReady
+    ? `Installed on ${dev} · ${formatBytes(speech.downloadSizeBytes)} · ${englishOnly ? (isParakeet(speech) ? "Parakeet writes only English, in every app." : "used in English, because the speech helper for Parakeet is missing.") : `Whisper covers all ${SPOKEN_LANGUAGE_COUNT} languages.`}`
     : speech
-      ? "Installed, but the bundled whisper-cli worker was not found. Re-check or reinstall Afterquill."
+      ? `Installed, but the bundled ${speechWorkerName(speech)} was not found. Re-check or reinstall Afterquill.`
       : "Required before recording can start. Nothing downloads until you press Download.";
 
   const rewriteValue = rewriteOn ? "On · review first" : "Off · dictation only";
@@ -319,7 +321,7 @@ export default function Home(props: HomeProps) {
             </small>
           </div>
           <div className="row-side">
-            <span className="row-value">{languageLabel(prefs.spokenLanguage)} · {outputModeLabel(activeMode)}</span>
+            <span className="row-value">{languageLabel(dictationPrefs.spokenLanguage)} · {outputModeLabel(activeMode)}</span>
             <div className="row-actions">
               <button className="row-action" onClick={() => onOpenSettings("languages")}>Languages</button>
             </div>
@@ -339,12 +341,12 @@ export default function Home(props: HomeProps) {
                   Download local model
                 </button>
               )}
-              {speech && !whisperReady && (
+              {speech && !speechReady && (
                 <button className="row-action" onClick={() => void refreshAll()}>
                   Re-check worker
                 </button>
               )}
-              {speech && whisperReady && (
+              {speech && speechReady && (
                 <button className="row-action" onClick={() => onOpenSettings("models")}>
                   Manage models
                 </button>
@@ -449,7 +451,7 @@ export default function Home(props: HomeProps) {
                 uses the microphone or a language model, and it never inserts automatically.
               </p>
             </div>
-            <div className="lang-summary" aria-label="Current preferences">
+            <div className="lang-summary" aria-label="Typed text preferences">
               <span className="pill">{languageLabel(prefs.spokenLanguage)}</span>
               <span className="pill">Hindi: {prefs.hiScript === "romanized" ? "Hinglish" : "Devanagari"}</span>
               <span className="pill">Kannada: {prefs.knScript === "romanized" ? "Kanglish" : "Kannada script"}</span>

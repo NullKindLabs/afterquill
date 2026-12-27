@@ -15,6 +15,10 @@ import Foundation
 /// - Direct AX selected-text replacement is preferred. Unicode keyboard input is tried ONLY when
 ///   AX replacement is demonstrably unsupported BEFORE writing and the same editable target is still
 ///   valid. Any uncertain or partial write stops immediately without retry, Command-V, or auto-copy.
+/// - Chromium web content (browsers and Electron) reports success for AX selected-text writes it
+///   never applies, so that write is skipped for those fields. With copying on they get one
+///   verified Command-V instead of chunked typing; with copying off, only text that is safe to type
+///   is inserted.
 
 enum InsertionStatus: String, Equatable, Sendable {
     case confirmed
@@ -80,6 +84,8 @@ struct LiveFieldCheck: Equatable, Sendable {
     var rangeMatch: DirectMatch
     var currentRange: UTF16Selection?
     var baselineText: String?
+    /// The field is Chromium web content, which accepts AX selected-text writes but never applies them.
+    var ignoresSelectedTextWrites = false
 }
 
 enum DirectWriteAttempt: Equatable, Sendable {
@@ -109,6 +115,9 @@ struct DirectDeliveryRequest: Equatable, Sendable {
     var unicodeChunkMaxUTF16: Int = DirectDeliveryEngine.defaultUnicodeChunkMaxUTF16
     var pollAttempts: Int = 12
     var pollIntervalSeconds: TimeInterval = 0.025
+    /// Polls allowed for typed text to show up in Accessibility. Chromium batches those updates
+    /// (150 ms or more), and giving up early would leave a partly typed transcript.
+    var typingPollAttempts: Int = 40
     var commandVSettleSeconds: TimeInterval = 0.03
 }
 
@@ -155,6 +164,13 @@ enum DirectDeliveryEngine {
     static let defaultUnicodeChunkMaxUTF16 = 16
     static let allowedRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
     static let editableContainerRoles: Set<String> = ["AXGroup", "AXWebArea"]
+
+    /// Chromium web nodes expose both markers; Chrome's native text fields expose only
+    /// `ChromeAXNodeId` and do support direct AX selected-text replacement. This assumes Chromium's
+    /// `kAccessibilityTreeForViews` stays off; if enabled, native fields could expose both markers.
+    static func isChromiumWebContent(hasChromeAXNodeId: Bool, hasStartTextMarker: Bool) -> Bool {
+        hasChromeAXNodeId && hasStartTextMarker
+    }
 
     static func isRoleEditable(_ role: String?, isEditable: Bool?) -> Bool {
         if isEditable == false { return false }
@@ -407,7 +423,14 @@ enum DirectDeliveryEngine {
         if let directBlock = directInsertBlockReason(initial, target: target) {
             directUnsupportedReason = directBlock
         } else {
-            let axAttempt: DirectWriteAttempt = env.isCancelled() ? .failedBeforeWrite(reason: "Dictation cancelled.") : env.writeSelectedText(request.text)
+            let axAttempt: DirectWriteAttempt
+            if env.isCancelled() {
+                axAttempt = .failedBeforeWrite(reason: "Dictation cancelled.")
+            } else if initial.ignoresSelectedTextWrites {
+                axAttempt = .unsupportedBeforeWrite(reason: "This web field does not support direct text insertion.")
+            } else {
+                axAttempt = env.writeSelectedText(request.text)
+            }
             switch axAttempt {
             case .succeeded:
                 return verifyAfterDirectWrite(
@@ -456,7 +479,14 @@ enum DirectDeliveryEngine {
                     )
                 }
 
-                if let startSelection = recheck.currentRange,
+                // One paste is safer than typing in chunks where Accessibility updates lag. Keep
+                // typing if the user copied something newer, because pasting would then be refused.
+                let prefersPaste = initial.ignoresSelectedTextWrites
+                    && request.copyToClipboard
+                    && (request.initialClipboardChangeCount.map { $0 == env.currentClipboardChangeCount() } ?? true)
+
+                if !prefersPaste,
+                   let startSelection = recheck.currentRange,
                    let chunks = unicodeChunks(
                        for: request.text,
                        maxTotalUTF16: request.unicodeMaxUTF16Length,
@@ -465,6 +495,7 @@ enum DirectDeliveryEngine {
                     var sentAny = false
                     var cumulativeUTF16 = 0
                     var fallbackReason: String?
+                    var previousSelection = startSelection
                     for (index, chunk) in chunks.enumerated() {
                         let expectedSelection: UTF16Selection
                         if index == 0 {
@@ -486,7 +517,18 @@ enum DirectDeliveryEngine {
                                 )
                             }
                             expectedSelection = UTF16Selection(location: nextLoc, length: 0)
-                            let stepCheck = env.inspectLiveField()
+                            // Wait only while the caret is still where the last chunk started.
+                            // Anywhere else is either the expected position or a reason to stop.
+                            var stepCheck = env.inspectLiveField()
+                            var pollsLeft = max(0, request.typingPollAttempts)
+                            while pollsLeft > 0,
+                                  !env.isCancelled(),
+                                  stepCheck.currentRange == previousSelection,
+                                  midStreamFocusBlockReason(stepCheck, target: target) == nil {
+                                env.sleep(request.pollIntervalSeconds)
+                                stepCheck = env.inspectLiveField()
+                                pollsLeft -= 1
+                            }
                             if let stepBlock = midStreamFocusBlockReason(stepCheck, target: target) {
                                 return DirectDeliveryResult(
                                     outcome: .unconfirmed,
@@ -516,7 +558,7 @@ enum DirectDeliveryEngine {
                                 )
                             }
                             guard actualRange == expectedSelection else {
-                                let detail = actualRange == startSelection
+                                let detail = actualRange == previousSelection
                                     ? "The cursor did not advance as expected during insertion. Only part of the transcript may have been typed; check the field before retrying."
                                     : "The cursor moved during insertion. Only part of the transcript may have been typed; check the field before retrying."
                                 return DirectDeliveryResult(
@@ -538,6 +580,7 @@ enum DirectDeliveryEngine {
                         switch attempt {
                         case .succeeded:
                             sentAny = true
+                            previousSelection = expectedSelection
                             cumulativeUTF16 += chunk.utf16.count
                         case .uncertainAfterAttempt(let reason, let mayBePartial):
                             return DirectDeliveryResult(
@@ -600,6 +643,7 @@ enum DirectDeliveryEngine {
                             method: .unicodeKeyboard,
                             baseline: baseline,
                             expected: expected,
+                            typedAt: startSelection,
                             request: request,
                             appName: appName,
                             env: env
@@ -608,6 +652,8 @@ enum DirectDeliveryEngine {
                     if let fallbackReason {
                         directUnsupportedReason = fallbackReason
                     }
+                } else if initial.ignoresSelectedTextWrites, !request.copyToClipboard {
+                    directUnsupportedReason = "This transcript cannot be typed safely into this web field. Turn on “Copy dictation to clipboard” to let Afterquill paste it."
                 }
             }
         }
@@ -772,7 +818,9 @@ enum DirectDeliveryEngine {
             let verification = pollReadback(
                 baseline: baseline,
                 expected: expected,
-                attempts: request.pollAttempts,
+                attempts: initial.ignoresSelectedTextWrites
+                    ? request.typingPollAttempts
+                    : request.pollAttempts,
                 interval: request.pollIntervalSeconds,
                 env: env
             )
@@ -939,32 +987,52 @@ enum DirectDeliveryEngine {
         case notConfirmed
     }
 
+    /// `typed` describes text sent in chunks, whose partial progress may be read back on the way.
     private static func pollReadback(
         baseline: String,
         expected: String,
+        typed: (text: String, selection: UTF16Selection)? = nil,
         attempts: Int,
         interval: TimeInterval,
         env: DirectDeliveryEnvironment
     ) -> ReadbackOutcome {
-        // Check immediately once before sleeping so fast AX writes confirm without added latency.
-        if let immediate = env.readValue() {
-            if immediate == expected { return .matched }
-            if immediate != baseline { return .unexpectedMutation }
-        }
-        let maxPolls = max(0, attempts)
-        for _ in 0..<maxPolls {
-            env.sleep(interval)
+        var partlyTyped = false
+        for poll in 0...max(0, attempts) {
+            // Check once before sleeping so fast AX writes confirm without added latency.
+            if poll > 0 { env.sleep(interval) }
             guard let after = env.readValue() else { continue }
             if after == expected { return .matched }
-            if after != baseline { return .unexpectedMutation }
+            if after == baseline { continue }
+            guard let typed, isPartlyTyped(after, typed: typed, baseline: baseline) else {
+                return .unexpectedMutation
+            }
+            partlyTyped = true
         }
-        return .notConfirmed
+        return partlyTyped ? .unexpectedMutation : .notConfirmed
+    }
+
+    /// True when `value` is the baseline with only the start of the typed text over the selection.
+    private static func isPartlyTyped(
+        _ value: String,
+        typed: (text: String, selection: UTF16Selection),
+        baseline: String
+    ) -> Bool {
+        let value = Array(value.utf16)
+        let baseline = Array(baseline.utf16)
+        let text = Array(typed.text.utf16)
+        let start = typed.selection.location
+        let typedCount = value.count - (baseline.count - typed.selection.length)
+        guard typedCount > 0, typedCount < text.count else { return false }
+        return value[..<start] == baseline[..<start]
+            && value[start..<(start + typedCount)] == text[..<typedCount]
+            && value[(start + typedCount)...] == baseline[(start + typed.selection.length)...]
     }
 
     private static func verifyAfterDirectWrite(
         method: InsertionMethod,
         baseline: String?,
         expected: String?,
+        typedAt typedSelection: UTF16Selection? = nil,
         request: DirectDeliveryRequest,
         appName: String?,
         env: DirectDeliveryEnvironment
@@ -987,7 +1055,8 @@ enum DirectDeliveryEngine {
         switch pollReadback(
             baseline: baseline,
             expected: expected,
-            attempts: request.pollAttempts,
+            typed: typedSelection.map { (text: request.text, selection: $0) },
+            attempts: typedSelection == nil ? request.pollAttempts : request.typingPollAttempts,
             interval: request.pollIntervalSeconds,
             env: env
         ) {

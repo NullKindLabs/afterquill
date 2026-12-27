@@ -154,3 +154,10 @@ test("cached whisper.cpp keeps allowed helper APIs free of ctx->state reads", (t
   const fullWithStateBody = extractFunctionBody(source, "whisper_full_with_state");
   assert.doesNotMatch(fullWithStateBody, /\bwhisper_vad\s*\(/);
 });
+
+test("the helper opens every file by its UTF-8 path, also on Windows", () => {
+  const source = stripCppCommentsAndStrings(read("scripts/worker-helper/hewn-whisper-helper.cpp"));
+  const opener = extractFunctionBody(source, "open_binary");
+  assert.match(opener, /from_bytes\(path\)/);
+  assert.doesNotMatch(source.replace(opener, ""), /std::ifstream\s+\w+\s*\(|std::ifstream\s*\(/);
+});

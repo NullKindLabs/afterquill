@@ -60,6 +60,8 @@ use hewn_core::SpokenLanguage;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::speech_helper::HELPER_BIN;
+
 pub const WHISPER_BIN: &str = "whisper-cli";
 /// llama.cpp's non-interactive completion binary. `llama-cli` is accepted as a fallback name.
 pub const LLAMA_BIN: &str = "llama-completion";
@@ -72,6 +74,9 @@ pub struct WorkerStatus {
     pub llama_cli_path: Option<String>,
     pub whisper_available: bool,
     pub llama_available: bool,
+    /// Whether the speech helper is there. Parakeet runs only in it.
+    #[serde(default)]
+    pub speech_helper_available: bool,
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {
@@ -142,6 +147,7 @@ pub fn worker_status() -> WorkerStatus {
     let whisper = discover_worker(WHISPER_BIN);
     let llama = discover_llama();
     WorkerStatus {
+        speech_helper_available: discover_worker(HELPER_BIN).is_some(),
         whisper_available: whisper.is_some(),
         llama_available: llama.is_some(),
         whisper_cli_path: whisper.map(|p| p.display().to_string()),
@@ -262,6 +268,7 @@ pub fn desktop_worker_status() -> WorkerStatus {
     let whisper = discover_desktop_worker(WHISPER_BIN);
     let llama = discover_desktop_llama();
     WorkerStatus {
+        speech_helper_available: discover_desktop_worker(HELPER_BIN).is_some(),
         whisper_available: whisper.is_some(),
         llama_available: llama.is_some(),
         whisper_cli_path: whisper.map(|p| p.display().to_string()),

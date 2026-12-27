@@ -29,9 +29,9 @@ use hewn_runtime::catalog::embedded_catalog;
 use hewn_runtime::dictation::{speech_path, transcribe_dictation, translate_locally, DictationWorkers};
 use hewn_runtime::download::{fetch_catalog_model, DownloadProgress, DownloadService};
 use hewn_runtime::models::{
-    active_model_for, check_entry_compatibility, import_rewrite_model, import_speech_model,
-    is_parakeet, list_installed, parakeet_in_use, remove_model, rollback_model, speech_model_for,
-    supports_english_translation, verify_model, InstalledModel, ENGLISH_TRANSLATION_MODEL_ID,
+    active_model_for, check_entry_compatibility, dictation_model, dictation_preferences,
+    import_rewrite_model, import_speech_model, is_parakeet, list_installed, remove_model,
+    rollback_model, supports_english_translation, verify_model, InstalledModel, ENGLISH_TRANSLATION_MODEL_ID,
 };
 use hewn_runtime::paths::HewnPaths;
 use hewn_runtime::store::{
@@ -158,20 +158,6 @@ fn prepare_render_preferences(
         prefs.kn_script = v;
     }
     prefs
-}
-
-/// Parakeet writes only English. Every other request gets a Whisper model.
-fn dictation_model(
-    paths: &HewnPaths,
-    settings: &AppSettings,
-    language: SpokenLanguage,
-    task: SpeechTask,
-) -> Option<InstalledModel> {
-    let english = language == SpokenLanguage::En && task == SpeechTask::Transcribe;
-    english
-        .then(|| parakeet_in_use(paths, settings))
-        .flatten()
-        .or_else(|| speech_model_for(paths, language, task))
 }
 
 fn ensure_translation_model(task: SpeechTask, model: &InstalledModel) -> Result<(), String> {
@@ -308,6 +294,7 @@ impl HewnHandle {
         WorkerStatus {
             whisper_available: whisper.is_some(),
             llama_available: llama.is_some(),
+            speech_helper_available: self.find_worker(HELPER_BIN).is_some(),
             whisper_cli_path: whisper.map(|p| p.display().to_string()),
             llama_cli_path: llama.map(|p| p.display().to_string()),
         }
@@ -649,11 +636,9 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             let app_id = args.get("appId").and_then(Value::as_str);
             let global = load_preferences(&handle.paths).unwrap_or_default();
             let overrides = load_overrides(&handle.paths).unwrap_or_default();
-            let mut resolved = resolve_preferences(&global, &overrides, app_id);
             let settings = load_app_settings(&handle.paths).unwrap_or_default();
-            if parakeet_in_use(&handle.paths, &settings).is_some() {
-                resolved = resolved.english_only();
-            }
+            let resolved =
+                dictation_preferences(&handle.paths, &settings, resolve_preferences(&global, &overrides, app_id));
             Ok(serde_json::to_value(resolved).map_err(|e| e.to_string())?)
         }
 
@@ -784,7 +769,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             let parakeet = is_parakeet(&model);
             let workers = DictationWorkers {
                 paths: &handle.paths,
-                whisper_cli,
+                whisper_cli: Some(whisper_cli),
                 helper: (warm || parakeet)
                     .then(|| handle.find_worker(HELPER_BIN))
                     .flatten()
@@ -1382,10 +1367,8 @@ mod tests {
         assert_eq!(new.task, Some(SpeechTask::TranslateToEnglish));
     }
 
-    #[cfg(target_os = "macos")]
     fn temp_handle(name: &str, model_id: &str, source: hewn_runtime::models::ModelSource) -> (HewnHandle, PathBuf) {
         use hewn_runtime::models::InstalledFile;
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "hewn-ffi-test-{name}-{}-{}",
             std::process::id(),
@@ -1400,7 +1383,11 @@ mod tests {
         std::fs::create_dir_all(&worker_dir).unwrap();
         let whisper = worker_dir.join("whisper-cli");
         std::fs::write(&whisper, "#!/bin/sh\nprintf 'Bonjour le monde\\n'\n").unwrap();
-        std::fs::set_permissions(&whisper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&whisper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let sha = "a".repeat(64);
         let bytes = b"fake model bytes";
         std::fs::write(paths.blob_path(&sha), bytes).unwrap();
@@ -1445,7 +1432,6 @@ mod tests {
         (handle, root)
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn parakeet_makes_every_app_english_and_gets_no_other_language() {
         use hewn_runtime::models::ModelSource;
