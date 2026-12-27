@@ -22,7 +22,7 @@ struct ReviewView: View {
                         .font(.system(size: 16, weight: .semibold))
                     Text("Dictate with ⌥ Option or run an offline sample from Dictation.")
                         .quietInk()
-                    Button("Go to Dictation") { state.destination = .dictation }
+                    Button("Go to Dictation") { state.selectDestination(.dictation) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             )
@@ -153,7 +153,7 @@ struct ReviewView: View {
                 HStack(spacing: 12) {
                     let activeText = state.assembledSessionText(useRewrite: selectedTab == .rewrite && session.rewriteReview != nil)
                     Button("Cancel") {
-                        state.destination = .dictation
+                        state.selectDestination(.dictation)
                     }
                     .keyboardShortcut(.cancelAction)
 
@@ -262,8 +262,7 @@ struct ReviewView: View {
                         .quietInk()
                     HStack {
                         Button("Download local model") {
-                            state.settingsTab = .models
-                            state.destination = .settings
+                            state.selectDestination(.models)
                         }
                         Button("Use dictation only") {
                             selectedTab = .rendered

@@ -86,11 +86,23 @@ struct RecordingIndicatorView: View {
         let wave = custom || (raw.isEmpty && state.appSettings.accent != .graphite)
             ? state.appSettings.accent.indicatorWave : theme.ink(true)
         let still = state.effectiveReduceMotion
+        let phase = OverlayIndicatorPhase.resolve(
+            indicatorVisible: state.indicatorVisible,
+            isCaptureStarting: state.isCaptureStarting,
+            isCaptureRecovering: state.isCaptureRecovering
+        )
         ZStack {
             Capsule().fill(theme.base(true).opacity(solid ? 1 : 0.94))
             Capsule().fill(LinearGradient(colors: [wave.opacity(0.16), .clear], startPoint: .top, endPoint: .bottom))
             Capsule().strokeBorder(wave.opacity(0.44), lineWidth: 1)
-            if state.indicatorVisible {
+            switch phase {
+            case .hidden:
+                EmptyView()
+            case .starting:
+                statusContent(text: "Starting microphone…", tint: wave, still: still)
+            case .reconnecting:
+                statusContent(text: "Reconnecting…", tint: wave, still: still)
+            case .listening:
                 TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { _ in
                     let now = ProcessInfo.processInfo.systemUptime
                     let heights = (0..<33).map { index in
@@ -113,5 +125,27 @@ struct RecordingIndicatorView: View {
         }
         .frame(width: OverlayPanelController.panelSize.width, height: OverlayPanelController.panelSize.height)
         .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func statusContent(text: String, tint: Color, still: Bool) -> some View {
+        HStack(spacing: 8) {
+            if still {
+                Circle()
+                    .fill(tint.opacity(0.75))
+                    .frame(width: 7, height: 7)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(tint)
+                    .frame(width: 12, height: 12)
+            }
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .padding(.horizontal, 12)
     }
 }

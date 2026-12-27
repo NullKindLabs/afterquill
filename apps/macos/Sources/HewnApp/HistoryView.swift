@@ -74,25 +74,42 @@ struct HistoryView: View {
     private var historyOffState: some View {
         GlassCard(cornerRadius: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                Label("Dictation history is off", systemImage: "clock.arrow.circlepath")
-                    .font(.system(size: 14, weight: .semibold))
-                Text("Turn it on to keep a searchable local record of completed dictations. New opt-ins keep history for seven days by default; you can choose Keep all, delete individual entries, or clear everything.")
-                    .font(.system(size: 12.5))
-                    .quietInk()
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("Only transcript text and the source app name are stored. Audio is never saved, cancelled sessions are never stored, and nothing is written before you opt in.")
-                    .font(.system(size: 12))
-                    .quietInk()
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    HewnPrimaryButton("Turn on 7-day history") {
-                        state.setSaveHistory(true)
+                if state.settingsReadFailed {
+                    Label("Settings file could not be read", systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("History stays off and Afterquill left your existing settings file and saved history unchanged. Fix or remove the unreadable file, then relaunch.")
+                        .font(.system(size: 12.5))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    let needsChoice = state.appSettingsMigration?.saveHistoryNeedsChoice == true
+                    Label(needsChoice ? "Choose whether to save local history" : "Dictation history is off", systemImage: "clock.arrow.circlepath")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(needsChoice
+                         ? "This profile has no saved history choice. History stays off until you choose. Turning it on keeps transcript text and source app for seven days by default."
+                         : "Turn it on to keep a searchable local record of completed dictations. New setups keep history for seven days by default; you can choose Keep all, delete individual entries, or clear everything.")
+                        .font(.system(size: 12.5))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Only transcript text and the source app name are stored. Audio is never saved and cancelled sessions are never stored. Turning history off later deletes saved history without enabling automatic clipboard copying.")
+                        .font(.system(size: 12))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        HewnPrimaryButton("Turn on 7-day history") {
+                            state.setSaveHistory(true)
+                        }
+                        if needsChoice {
+                            Button("Keep history off") {
+                                state.acknowledgeLegacyHistoryOff()
+                            }
+                            .controlSize(.small)
+                        }
+                        Button("Open Privacy settings") {
+                            state.selectDestination(.privacy)
+                        }
+                        .controlSize(.small)
                     }
-                    Button("Open Privacy settings") {
-                        state.settingsTab = .privacy
-                        state.destination = .settings
-                    }
-                    .controlSize(.small)
                 }
             }
         }
@@ -103,12 +120,12 @@ struct HistoryView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Label("No saved dictations yet", systemImage: "text.quote")
                     .font(.system(size: 14, weight: .semibold))
-                Text("Completed dictations appear here automatically — including hands-free recordings, clipboard fallbacks and approved Review inserts. Cancelled sessions are never saved.")
+                Text("Completed dictations appear here automatically — including hands-free recordings, uninserted drafts and approved Review inserts. Cancelled sessions are never saved.")
                     .font(.system(size: 12.5))
                     .quietInk()
                     .fixedSize(horizontal: false, vertical: true)
                 HewnPrimaryButton("Go to Dictation") {
-                    state.destination = .dictation
+                    state.selectDestination(.dictation)
                 }
                 .controlSize(.small)
             }

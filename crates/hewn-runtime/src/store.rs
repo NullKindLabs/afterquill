@@ -176,25 +176,98 @@ pub fn reset_app_override(paths: &HewnPaths, app_id: &str) -> Result<AppOverride
     Ok(map)
 }
 
-pub fn load_app_settings(paths: &HewnPaths) -> Result<AppSettings, StoreError> {
-    match read_to_string_if_exists(&paths.app_settings_file())? {
-        None => Ok(AppSettings::default()),
-        Some(raw) => {
-            let value: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| StoreError::Json(e.to_string()))?;
-            let found = value
-                .get("schemaVersion")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(CURRENT_APP_SETTINGS_SCHEMA as u64) as u32;
-            if found > CURRENT_APP_SETTINGS_SCHEMA {
-                return Err(StoreError::UnsupportedSchema(found));
-            }
-            let mut settings: AppSettings = serde_json::from_value(value)
-                .map_err(|e| StoreError::Json(e.to_string()))?;
-            settings.schema_version = CURRENT_APP_SETTINGS_SCHEMA;
-            Ok(settings)
+/// Origin of `saveHistory` when loading persisted app settings without rewriting the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSettingsSource {
+    /// No `app-settings.json` existed yet; platform defaults were returned in memory.
+    FreshProfile,
+    /// Existing file omitted `saveHistory`; decoded as `false` to preserve legacy privacy.
+    LegacyMissingSaveHistory,
+    /// Existing file explicitly specified `saveHistory` (`true` or `false`).
+    ExistingExplicit,
+}
+
+/// Non-persisted migration metadata computed while reading `app-settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettingsMigration {
+    pub source: AppSettingsSource,
+    pub save_history_needs_choice: bool,
+    pub legacy_keep_all_retention: bool,
+    pub missing_copy_dictation_to_clipboard: bool,
+}
+
+/// Loaded settings paired with non-mutating migration diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedAppSettings {
+    pub settings: AppSettings,
+    pub source: AppSettingsSource,
+    pub legacy_keep_all_retention: bool,
+    pub missing_copy_dictation_to_clipboard: bool,
+}
+
+impl LoadedAppSettings {
+    pub fn migration(&self) -> AppSettingsMigration {
+        AppSettingsMigration {
+            source: self.source,
+            save_history_needs_choice: self.source == AppSettingsSource::LegacyMissingSaveHistory,
+            legacy_keep_all_retention: self.legacy_keep_all_retention,
+            missing_copy_dictation_to_clipboard: self.missing_copy_dictation_to_clipboard,
         }
     }
+}
+
+fn load_app_settings_from_raw(raw: Option<&str>, is_macos: bool) -> Result<LoadedAppSettings, StoreError> {
+    let Some(raw) = raw else {
+        return Ok(LoadedAppSettings {
+            settings: AppSettings::default_for_macos(is_macos),
+            source: AppSettingsSource::FreshProfile,
+            legacy_keep_all_retention: false,
+            missing_copy_dictation_to_clipboard: false,
+        });
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| StoreError::Json(e.to_string()))?;
+    let Some(obj) = value.as_object() else {
+        return Err(StoreError::Json("app settings must be a JSON object".into()));
+    };
+    let found = obj
+        .get("schemaVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(CURRENT_APP_SETTINGS_SCHEMA as u64) as u32;
+    if found > CURRENT_APP_SETTINGS_SCHEMA {
+        return Err(StoreError::UnsupportedSchema(found));
+    }
+    let has_save_history = obj.contains_key("saveHistory");
+    let has_copy_flag = obj.contains_key("copyDictationToClipboard");
+    let mut settings: AppSettings =
+        serde_json::from_value(value).map_err(|e| StoreError::Json(e.to_string()))?;
+    settings.schema_version = CURRENT_APP_SETTINGS_SCHEMA;
+    let source = if has_save_history {
+        AppSettingsSource::ExistingExplicit
+    } else {
+        AppSettingsSource::LegacyMissingSaveHistory
+    };
+    let legacy_keep_all_retention = settings.save_history && settings.history_retention.is_none();
+    Ok(LoadedAppSettings {
+        settings,
+        source,
+        legacy_keep_all_retention,
+        missing_copy_dictation_to_clipboard: !has_copy_flag,
+    })
+}
+
+/// Load app settings together with migration provenance without creating or rewriting any file.
+pub fn load_app_settings_report(paths: &HewnPaths) -> Result<LoadedAppSettings, StoreError> {
+    load_app_settings_from_raw(
+        read_to_string_if_exists(&paths.app_settings_file())?.as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+pub fn load_app_settings(paths: &HewnPaths) -> Result<AppSettings, StoreError> {
+    Ok(load_app_settings_report(paths)?.settings)
 }
 
 pub fn save_app_settings(paths: &HewnPaths, settings: &AppSettings) -> Result<(), StoreError> {
@@ -640,19 +713,39 @@ mod tests {
     #[test]
     fn app_settings_defaults_and_roundtrip() {
         let paths = temp_root("appsettings");
-        let defaults = load_app_settings(&paths).unwrap();
+        let loaded = load_app_settings_report(&paths).unwrap();
+        let defaults = loaded.settings.clone();
+        assert_eq!(loaded.source, AppSettingsSource::FreshProfile);
+        assert!(!loaded.migration().save_history_needs_choice);
+        assert!(!loaded.legacy_keep_all_retention);
+        assert!(!loaded.missing_copy_dictation_to_clipboard);
+        assert!(!paths.app_settings_file().exists(), "loading fresh defaults must not write disk");
         assert_eq!(defaults.theme, hewn_core::prefs::ThemePreference::Dark);
         assert_eq!(defaults.accent, hewn_core::prefs::AccentPreference::Graphite);
         assert!(!defaults.onboarding_complete);
         assert!(!defaults.save_history);
+        assert_eq!(
+            defaults.history_retention,
+            if cfg!(target_os = "macos") {
+                Some(HistoryRetention::SevenDays)
+            } else {
+                None
+            }
+        );
+        assert!(!defaults.copy_dictation_to_clipboard);
         let mut s = defaults.clone();
         s.theme = hewn_core::prefs::ThemePreference::System;
         s.accent = hewn_core::prefs::AccentPreference::Petrol;
         s.onboarding_complete = true;
+        s.copy_dictation_to_clipboard = true;
         save_app_settings(&paths, &s).unwrap();
-        assert_eq!(load_app_settings(&paths).unwrap(), s);
+        let reloaded = load_app_settings_report(&paths).unwrap();
+        assert_eq!(reloaded.settings, s);
+        assert_eq!(reloaded.source, AppSettingsSource::ExistingExplicit);
+        assert!(!reloaded.missing_copy_dictation_to_clipboard);
         let raw = std::fs::read_to_string(paths.app_settings_file()).unwrap();
         assert!(raw.contains("\"accent\": \"petrol\""), "{raw}");
+        assert!(raw.contains("\"copyDictationToClipboard\": true"), "{raw}");
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 
@@ -691,7 +784,7 @@ mod tests {
     #[test]
     fn history_append_requires_consent_and_never_creates_file_before_opt_in() {
         let paths = temp_root("history-consent");
-        let mut settings = AppSettings::default();
+        let mut settings = AppSettings::default_for_macos(false);
         assert!(!settings.save_history);
         let entries = append_history_entry(&paths, &settings, "secret hello", Some("Notes".into()), 500).unwrap();
         assert!(entries.is_empty());
@@ -861,6 +954,128 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 200, "IDs are unique");
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn app_settings_migration_matrix_never_rewrites_existing_files() {
+        // Fresh profile for both macOS and non-macOS semantics.
+        let mac_fresh = load_app_settings_from_raw(None, true).unwrap();
+        assert_eq!(mac_fresh.source, AppSettingsSource::FreshProfile);
+        assert!(!mac_fresh.settings.save_history);
+        assert_eq!(mac_fresh.settings.history_retention, Some(HistoryRetention::SevenDays));
+        assert!(!mac_fresh.settings.copy_dictation_to_clipboard);
+        assert!(!mac_fresh.migration().save_history_needs_choice);
+        assert!(!mac_fresh.legacy_keep_all_retention);
+        assert!(!mac_fresh.missing_copy_dictation_to_clipboard);
+
+        let other_fresh = load_app_settings_from_raw(None, false).unwrap();
+        assert_eq!(other_fresh.source, AppSettingsSource::FreshProfile);
+        assert!(!other_fresh.settings.save_history);
+        assert_eq!(other_fresh.settings.history_retention, None);
+        assert!(!other_fresh.settings.copy_dictation_to_clipboard);
+        assert!(!other_fresh.migration().save_history_needs_choice);
+
+        // Legacy file missing saveHistory (and copyDictationToClipboard) stays opted out without
+        // rewriting settings or touching pre-existing history files.
+        let paths = temp_root("migration-missing");
+        paths.ensure().unwrap();
+        let legacy_missing_raw = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"shortcut":"Option"}"#;
+        std::fs::write(paths.app_settings_file(), legacy_missing_raw).unwrap();
+        save_history(&paths, vec![history_entry("stale", 100, "do not touch", Some("Notes"))]).unwrap();
+        let history_before = std::fs::read_to_string(paths.history_file()).unwrap();
+
+        let missing_loaded = load_app_settings_report(&paths).unwrap();
+        assert_eq!(missing_loaded.source, AppSettingsSource::LegacyMissingSaveHistory);
+        assert!(missing_loaded.migration().save_history_needs_choice);
+        assert!(!missing_loaded.legacy_keep_all_retention);
+        assert!(missing_loaded.missing_copy_dictation_to_clipboard);
+        assert!(!missing_loaded.settings.save_history);
+        assert_eq!(missing_loaded.settings.history_retention, None);
+        assert!(!missing_loaded.settings.copy_dictation_to_clipboard);
+        assert!(load_history_with_settings(&paths, &missing_loaded.settings, 200).unwrap().is_empty());
+        assert!(append_history_entry(&paths, &missing_loaded.settings, "blocked", None, 200).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(paths.app_settings_file()).unwrap(), legacy_missing_raw);
+        assert_eq!(std::fs::read_to_string(paths.history_file()).unwrap(), history_before);
+        let _ = std::fs::remove_dir_all(&paths.root);
+
+        // Empty JSON object behaves identically to legacy missing saveHistory.
+        let empty = load_app_settings_from_raw(Some("{}"), true).unwrap();
+        assert_eq!(empty.source, AppSettingsSource::LegacyMissingSaveHistory);
+        assert!(!empty.settings.save_history);
+        assert_eq!(empty.settings.history_retention, None);
+        assert!(!empty.settings.copy_dictation_to_clipboard);
+        assert!(empty.migration().save_history_needs_choice);
+        assert!(empty.missing_copy_dictation_to_clipboard);
+
+        // Explicit false stays off and is not flagged as needing a migration choice.
+        let paths_false = temp_root("migration-false");
+        paths_false.ensure().unwrap();
+        let explicit_false_raw = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":false,"shortcut":"Option"}"#;
+        std::fs::write(paths_false.app_settings_file(), explicit_false_raw).unwrap();
+        let false_loaded = load_app_settings_report(&paths_false).unwrap();
+        assert_eq!(false_loaded.source, AppSettingsSource::ExistingExplicit);
+        assert!(!false_loaded.migration().save_history_needs_choice);
+        assert!(!false_loaded.legacy_keep_all_retention);
+        assert!(false_loaded.missing_copy_dictation_to_clipboard);
+        assert!(!false_loaded.settings.save_history);
+        assert!(!false_loaded.settings.copy_dictation_to_clipboard);
+        assert_eq!(std::fs::read_to_string(paths_false.app_settings_file()).unwrap(), explicit_false_raw);
+        let _ = std::fs::remove_dir_all(&paths_false.root);
+
+        // Explicit true without historyRetention remains KeepAll and is not rewritten.
+        let paths_true = temp_root("migration-true");
+        paths_true.ensure().unwrap();
+        let explicit_true_raw = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"shortcut":"Option"}"#;
+        std::fs::write(paths_true.app_settings_file(), explicit_true_raw).unwrap();
+        let true_loaded = load_app_settings_report(&paths_true).unwrap();
+        assert_eq!(true_loaded.source, AppSettingsSource::ExistingExplicit);
+        assert!(!true_loaded.migration().save_history_needs_choice);
+        assert!(true_loaded.legacy_keep_all_retention);
+        assert!(true_loaded.missing_copy_dictation_to_clipboard);
+        assert!(true_loaded.settings.save_history);
+        assert_eq!(true_loaded.settings.history_retention, None);
+        assert_eq!(true_loaded.settings.effective_history_retention(), HistoryRetention::KeepAll);
+        assert!(!true_loaded.settings.copy_dictation_to_clipboard);
+        assert_eq!(std::fs::read_to_string(paths_true.app_settings_file()).unwrap(), explicit_true_raw);
+        let _ = std::fs::remove_dir_all(&paths_true.root);
+
+        // Invalid JSON shapes, future schema, and null booleans fail without mutating the file.
+        assert!(matches!(load_app_settings_from_raw(Some("[]"), true), Err(StoreError::Json(_))));
+        assert!(matches!(
+            load_app_settings_from_raw(Some(r#"{"schemaVersion":2,"saveHistory":false}"#), true),
+            Err(StoreError::UnsupportedSchema(2))
+        ));
+        assert!(matches!(
+            load_app_settings_from_raw(Some(r#"{"schemaVersion":1,"saveHistory":null}"#), true),
+            Err(StoreError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn macos_records_history_only_after_opt_in_with_seven_day_retention() {
+        let paths = temp_root("macos-fresh-history");
+        let mut loaded = load_app_settings_from_raw(None, true).unwrap();
+        let now = 4_000_000u64;
+        assert!(!loaded.settings.save_history);
+        let _ = append_history_entry(&paths, &loaded.settings, "private", None, now);
+        assert!(!paths.history_file().exists());
+        loaded.settings.save_history = true;
+        save_history(
+            &paths,
+            vec![
+                history_entry("old", now - hewn_core::prefs::HISTORY_RETENTION_SECONDS - 1, "expired", None),
+                history_entry("edge", now - hewn_core::prefs::HISTORY_RETENTION_SECONDS, "boundary", Some("Notes")),
+            ],
+        )
+        .unwrap();
+        let entries = append_history_entry(&paths, &loaded.settings, "fresh dictation", Some("TextEdit".into()), now).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "fresh dictation");
+        assert_eq!(entries[1].id, "edge");
+        let raw = std::fs::read_to_string(paths.history_file()).unwrap();
+        assert!(!raw.contains("expired"), "{raw}");
+        assert!(!raw.contains("audio"), "{raw}");
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 }

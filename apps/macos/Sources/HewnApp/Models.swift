@@ -273,6 +273,80 @@ struct AppOverride: Codable, Equatable, Identifiable, Sendable {
     var outputMode: OutputMode? = nil
 }
 
+enum PromptButtonPreference {
+    static let enabledKey = "afterquill.promptButton"
+    static let defaultEnabled = false
+
+    static func isEnabled(storedValue: Any?) -> Bool {
+        (storedValue as? Bool) ?? defaultEnabled
+    }
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        isEnabled(storedValue: defaults.object(forKey: enabledKey))
+    }
+}
+
+enum AppSettingsSource: String, Codable, Equatable, Sendable {
+    case freshProfile
+    case legacyMissingSaveHistory
+    case existingExplicit
+}
+
+struct AppSettingsMigration: Codable, Equatable, Sendable {
+    var source: AppSettingsSource
+    var saveHistoryNeedsChoice: Bool
+    var legacyKeepAllRetention: Bool
+    var missingCopyDictationToClipboard: Bool
+}
+
+enum AppSettingsPersistenceGuard {
+    static func isReadFailure(_ migration: AppSettingsMigration?) -> Bool {
+        migration == nil
+    }
+
+    static func canSave(settingsReadFailed: Bool) -> Bool {
+        !settingsReadFailed
+    }
+
+    static func sanitizeAfterReadFailure(_ settings: AppSettings) -> AppSettings {
+        var copy = settings
+        copy.saveHistory = false
+        copy.historyRetention = nil
+        return copy
+    }
+
+    static func applyingSaveHistory(_ enabled: Bool, to settings: AppSettings) -> AppSettings {
+        var next = settings
+        next.saveHistory = enabled
+        if enabled && next.historyRetention == nil {
+            next.historyRetention = .sevenDays
+        }
+        return next
+    }
+
+    static func applyingCopyDictationToClipboard(_ enabled: Bool, to settings: AppSettings) -> AppSettings {
+        var next = settings
+        next.copyDictationToClipboard = enabled
+        return next
+    }
+
+    static func migrationAfterSave(
+        current: AppSettingsMigration?,
+        previous: AppSettings,
+        saved: AppSettings,
+        historyChoiceExplicitlyResolved: Bool
+    ) -> AppSettingsMigration? {
+        guard var migration = current else { return nil }
+        if historyChoiceExplicitlyResolved || saved.saveHistory != previous.saveHistory {
+            migration.source = .existingExplicit
+            migration.saveHistoryNeedsChoice = false
+            migration.legacyKeepAllRetention = saved.saveHistory && saved.historyRetention == nil
+        }
+        migration.missingCopyDictationToClipboard = false
+        return migration
+    }
+}
+
 struct AppSettings: Codable, Equatable, Sendable {
     var schemaVersion: Int
     var theme: ThemePreference
@@ -282,6 +356,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     var shortcut: String
     var accent: AccentPreference = .graphite
     var historyRetention: HistoryRetention? = nil
+    /// Automatically copy delivered dictation text to the clipboard. Off by default and on
+    /// upgrades missing this key; manual Copy remains independent.
+    var copyDictationToClipboard: Bool = false
     static let defaultWarmHelperIdleSecs = 0
 
     var warmSpeechHelper: Bool = true
@@ -299,7 +376,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         saveHistory: false,
         shortcut: "Option",
         accent: .graphite,
-        historyRetention: nil,
+        historyRetention: .sevenDays,
+        copyDictationToClipboard: false,
         warmSpeechHelper: true,
         warmHelperIdleSecs: nil,
         latencyDiagnostics: false
@@ -325,6 +403,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         shortcut: String,
         accent: AccentPreference = .graphite,
         historyRetention: HistoryRetention? = nil,
+        copyDictationToClipboard: Bool = false,
         warmSpeechHelper: Bool = true,
         warmHelperIdleSecs: Int? = nil,
         latencyDiagnostics: Bool = false,
@@ -338,6 +417,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.shortcut = shortcut
         self.accent = accent
         self.historyRetention = historyRetention
+        self.copyDictationToClipboard = copyDictationToClipboard
         self.warmSpeechHelper = warmSpeechHelper
         self.warmHelperIdleSecs = warmHelperIdleSecs
         self.latencyDiagnostics = latencyDiagnostics
@@ -346,7 +426,7 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, theme, onboardingComplete, rewriteEnabled, saveHistory, shortcut, accent, historyRetention
-        case warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
+        case copyDictationToClipboard, warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
     }
 
     init(from decoder: Decoder) throws {
@@ -355,10 +435,20 @@ struct AppSettings: Codable, Equatable, Sendable {
         theme = try container.decodeIfPresent(ThemePreference.self, forKey: .theme) ?? .dark
         onboardingComplete = try container.decodeIfPresent(Bool.self, forKey: .onboardingComplete) ?? false
         rewriteEnabled = try container.decodeIfPresent(Bool.self, forKey: .rewriteEnabled) ?? false
-        saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? false
+        // Missing preferences keep history off. Explicit null throws, matching Rust serde.
+        if container.contains(.saveHistory) {
+            saveHistory = try container.decode(Bool.self, forKey: .saveHistory)
+        } else {
+            saveHistory = false
+        }
         shortcut = try container.decodeIfPresent(String.self, forKey: .shortcut) ?? "Option"
         accent = try container.decodeIfPresent(AccentPreference.self, forKey: .accent) ?? .graphite
         historyRetention = try container.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention)
+        if container.contains(.copyDictationToClipboard) {
+            copyDictationToClipboard = try container.decode(Bool.self, forKey: .copyDictationToClipboard)
+        } else {
+            copyDictationToClipboard = false
+        }
         warmSpeechHelper = try container.decodeIfPresent(Bool.self, forKey: .warmSpeechHelper) ?? true
         warmHelperIdleSecs = try container.decodeIfPresent(Int.self, forKey: .warmHelperIdleSecs)
         latencyDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .latencyDiagnostics) ?? false
@@ -608,6 +698,7 @@ struct BootstrapPayload: Codable, Sendable {
     var preferences: GlobalPreferences
     var overrides: [String: AppOverride]
     var appSettings: AppSettings
+    var appSettingsMigration: AppSettingsMigration? = nil
     var glossary: Glossary
     var history: [HistoryEntry]
     var catalog: CatalogPayload
@@ -752,6 +843,7 @@ enum SessionStage: String, Equatable, Sendable {
 }
 
 enum DeliveryOutcome: String, Equatable, Sendable {
+    case inserted
     case pasted
     case copied
     case unconfirmed
@@ -766,6 +858,27 @@ struct DeliveryReceipt: Equatable, Sendable {
     var targetAppName: String?
     var headline: String
     var detail: String
+    /// String-backed mirrors of A6's `InsertionStatus`, `InsertionMethod`, and
+    /// `ClipboardWriteStatus` so `Models.swift` stays standalone for existing portable test
+    /// targets before `run-tests.sh` adds `DirectDelivery.swift`.
+    var insertionStatusRaw: String = "notAttempted"
+    var insertionMethodRaw: String = "none"
+    var clipboardStatusRaw: String = "notRequested"
+    var draftMayBePartial: Bool = false
+    var recoverableDraftAvailable: Bool = true
+
+    /// True only when insertion into the target field was confirmed by readback.
+    var insertionSucceeded: Bool {
+        insertionStatusRaw == "confirmed" || pasted || outcome == .inserted || outcome == .pasted
+    }
+
+    var clipboardWriteFailed: Bool {
+        clipboardStatusRaw == "failed"
+    }
+
+    var clipboardPreservedExternalCopy: Bool {
+        clipboardStatusRaw == "overwrittenByUser"
+    }
 }
 
 struct ActiveSession: Equatable, Sendable {
@@ -784,6 +897,10 @@ struct ActiveSession: Equatable, Sendable {
     var rewriteRunning: Bool
     var rewriteError: String?
     var receipt: DeliveryReceipt?
+    /// Exact text approved for delivery or explicit copy (may differ from `renderResult.renderedText`
+    /// after Review edits or accepted rewrites). Retained so manual Copy works even on failed or
+    /// unconfirmed deliveries when History is off.
+    var finalText: String? = nil
     var errorMessage: String?
     var task: SpeechTask? = nil
     /// Speech model that wrote the transcript.
@@ -898,18 +1015,6 @@ struct PermissionStatus: Equatable, Sendable {
         case denied
         case notDetermined
     }
-}
-
-enum SidebarDestination: String, CaseIterable, Identifiable {
-    case dictation
-    case history
-    case languages
-    case models
-    case settings
-    case setup
-    case review
-
-    var id: String { rawValue }
 }
 
 struct ToastMessage: Equatable, Identifiable {

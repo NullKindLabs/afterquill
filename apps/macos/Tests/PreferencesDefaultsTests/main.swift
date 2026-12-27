@@ -1,0 +1,255 @@
+import Foundation
+
+var passed = 0
+var failed = 0
+
+@MainActor
+func expect(_ condition: @autoclosure () -> Bool, _ label: String, _ detail: String = "") {
+    if condition() {
+        passed += 1
+    } else {
+        failed += 1
+        let suffix = detail.isEmpty ? "" : " (\(detail))"
+        print("FAIL: \(label)\(suffix)")
+    }
+}
+
+let decoder = JSONDecoder()
+let encoder = JSONEncoder()
+
+// MARK: - 1. Make your prompts ambitious (afterquill.promptButton)
+
+do {
+    expect(PromptButtonPreference.enabledKey == "afterquill.promptButton", "prompt button key matches alpha15")
+    expect(PromptButtonPreference.defaultEnabled == false, "prompt button defaults off")
+    expect(PromptButtonPreference.isEnabled(storedValue: nil) == false, "missing promptButton key evaluates false")
+    expect(PromptButtonPreference.isEnabled(storedValue: false) == false, "explicit false promptButton evaluates false")
+    expect(PromptButtonPreference.isEnabled(storedValue: true) == true, "explicit true promptButton evaluates true")
+    expect(PromptButtonPreference.isEnabled(storedValue: "true") == false, "non-bool promptButton fails closed to false")
+
+    let suiteName = "dev.nullkind.hewn.tests.prompt.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    expect(PromptButtonPreference.isEnabled(in: defaults) == false, "clean UserDefaults keeps promptButton off")
+    defaults.set(true, forKey: PromptButtonPreference.enabledKey)
+    expect(PromptButtonPreference.isEnabled(in: defaults) == true, "persisted true enables promptButton")
+    defaults.set(false, forKey: PromptButtonPreference.enabledKey)
+    expect(PromptButtonPreference.isEnabled(in: defaults) == false, "persisted false disables promptButton")
+
+    // Toggling promptButton leaves AppSettings choices untouched.
+    let settings = AppSettings.default
+    defaults.set(true, forKey: PromptButtonPreference.enabledKey)
+    expect(settings.saveHistory == false, "prompt toggle does not alter saveHistory")
+    expect(settings.historyRetention == .sevenDays, "prompt toggle does not alter historyRetention")
+    expect(settings.copyDictationToClipboard == false, "prompt toggle does not alter copyDictationToClipboard")
+}
+
+// MARK: - 2. Save local dictation history + migration provenance
+
+do {
+    let fresh = AppSettings.default
+    expect(fresh.saveHistory == false, "fresh macOS AppSettings defaults saveHistory to false")
+    expect(fresh.historyRetention == .sevenDays, "fresh macOS AppSettings defaults historyRetention to sevenDays")
+    expect(fresh.effectiveHistoryRetention == .sevenDays, "fresh macOS effective retention is sevenDays")
+
+    let missingSaveRaw = Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"shortcut":"Option"}"#.utf8)
+    let missingSave = try decoder.decode(AppSettings.self, from: missingSaveRaw)
+    expect(missingSave.saveHistory == false, "legacy file missing saveHistory decodes false")
+    expect(missingSave.historyRetention == nil, "legacy file missing historyRetention decodes nil")
+    expect(missingSave.effectiveHistoryRetention == .sevenDays, "opted-out legacy profile shows sevenDays for future opt-in")
+    expect(missingSave.copyDictationToClipboard == false, "legacy file missing copyDictationToClipboard decodes false")
+
+    let emptyDecoded = try decoder.decode(AppSettings.self, from: Data("{}".utf8))
+    expect(emptyDecoded.saveHistory == false, "empty JSON object decodes saveHistory false")
+    expect(emptyDecoded.historyRetention == nil, "empty JSON object decodes historyRetention nil")
+    expect(emptyDecoded.copyDictationToClipboard == false, "empty JSON object decodes copyDictationToClipboard false")
+
+    let explicitFalseRaw = Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":false,"shortcut":"Option"}"#.utf8)
+    let explicitFalse = try decoder.decode(AppSettings.self, from: explicitFalseRaw)
+    expect(explicitFalse.saveHistory == false, "explicit saveHistory false stays false")
+
+    let legacyTrueRaw = Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"shortcut":"Option"}"#.utf8)
+    let legacyTrue = try decoder.decode(AppSettings.self, from: legacyTrueRaw)
+    expect(legacyTrue.saveHistory == true, "explicit saveHistory true stays true")
+    expect(legacyTrue.historyRetention == nil, "legacy saveHistory true omits historyRetention")
+    expect(legacyTrue.effectiveHistoryRetention == .keepAll, "legacy saveHistory true keeps KeepAll retention")
+
+    let explicitKeepRaw = Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"historyRetention":"keepAll","shortcut":"Option","copyDictationToClipboard":false}"#.utf8)
+    let explicitKeep = try decoder.decode(AppSettings.self, from: explicitKeepRaw)
+    expect(explicitKeep.historyRetention == .keepAll, "explicit keepAll decodes")
+    expect(explicitKeep.effectiveHistoryRetention == .keepAll, "explicit keepAll is effective")
+
+    // Bootstrap migration payload decodes all Rust states, and null/missing fails closed to settingsReadFailed.
+    let baseBootstrap: (String) -> Data = { migrationJSON in
+        Data("""
+        {
+          "version":"0.1.0-alpha.15",
+          "dataDir":"/tmp/test",
+          "tmpDir":"/tmp/test/tmp",
+          "preferences":{"schemaVersion":1,"spokenLanguage":"en","hiScript":"native","knScript":"native"},
+          "overrides":{},
+          "appSettings":{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":false,"shortcut":"Option"},
+          "glossary":{"schemaVersion":1,"entries":[]},
+          "history":[],
+          "catalog":{"keyId":"k","sequence":1,"models":[],"languagePacks":[],"compatibility":{}},
+          "installedModels":[],
+          "workerStatus":{"whisperAvailable":false,"whisperSource":"none","llamaAvailable":false,"llamaSource":"none"}
+          \(migrationJSON)
+        }
+        """.utf8)
+    }
+
+    let missingPayload = try decoder.decode(
+        BootstrapPayload.self,
+        from: baseBootstrap(#","appSettingsMigration":{"source":"legacyMissingSaveHistory","saveHistoryNeedsChoice":true,"legacyKeepAllRetention":false,"missingCopyDictationToClipboard":true}"#)
+    )
+    expect(missingPayload.appSettingsMigration?.source == .legacyMissingSaveHistory, "legacyMissingSaveHistory decodes")
+    expect(missingPayload.appSettingsMigration?.saveHistoryNeedsChoice == true, "saveHistoryNeedsChoice decodes true")
+    expect(missingPayload.appSettingsMigration?.missingCopyDictationToClipboard == true, "missingCopyDictationToClipboard decodes true")
+    expect(AppSettingsPersistenceGuard.isReadFailure(missingPayload.appSettingsMigration) == false, "legacyMissingSaveHistory is readable")
+    expect(AppSettingsPersistenceGuard.canSave(settingsReadFailed: false) == true, "readable settings permit saves")
+
+    let nullMigrationPayload = try decoder.decode(
+        BootstrapPayload.self,
+        from: baseBootstrap(#","appSettingsMigration":null"#)
+    )
+    expect(nullMigrationPayload.appSettingsMigration == nil, "null appSettingsMigration decodes nil")
+    expect(AppSettingsPersistenceGuard.isReadFailure(nullMigrationPayload.appSettingsMigration) == true, "null appSettingsMigration flags unreadable/newer settings")
+    expect(AppSettingsPersistenceGuard.canSave(settingsReadFailed: true) == false, "unreadable/newer settings refuse saves")
+    expect(AppSettingsPersistenceGuard.sanitizeAfterReadFailure(
+        AppSettings(schemaVersion: 1, theme: .dark, onboardingComplete: true, rewriteEnabled: false, saveHistory: true, shortcut: "Option", historyRetention: .sevenDays, copyDictationToClipboard: true)
+    ).saveHistory == false, "read failure forces saveHistory off in memory")
+    expect(AppSettingsPersistenceGuard.sanitizeAfterReadFailure(
+        AppSettings(schemaVersion: 1, theme: .dark, onboardingComplete: true, rewriteEnabled: false, saveHistory: true, shortcut: "Option", historyRetention: .sevenDays, copyDictationToClipboard: true)
+    ).historyRetention == nil, "read failure clears historyRetention in memory")
+
+    // Unrelated updates preserve saveHistory, historyRetention, and copyDictationToClipboard.
+    let updatedMigration = AppSettingsPersistenceGuard.migrationAfterSave(
+        current: missingPayload.appSettingsMigration,
+        previous: missingPayload.appSettings,
+        saved: AppSettings(
+            schemaVersion: 1,
+            theme: .dark,
+            onboardingComplete: true,
+            rewriteEnabled: false,
+            saveHistory: false,
+            shortcut: "Option",
+            accent: .petrol,
+            historyRetention: nil,
+            copyDictationToClipboard: true
+        ),
+        historyChoiceExplicitlyResolved: false
+    )
+    expect(updatedMigration?.saveHistoryNeedsChoice == true, "unrelated save keeps legacy disclosure visible until user chooses")
+
+    let resolvedMigration = AppSettingsPersistenceGuard.migrationAfterSave(
+        current: missingPayload.appSettingsMigration,
+        previous: missingPayload.appSettings,
+        saved: AppSettings(
+            schemaVersion: 1,
+            theme: .dark,
+            onboardingComplete: true,
+            rewriteEnabled: false,
+            saveHistory: true,
+            shortcut: "Option",
+            accent: .petrol,
+            historyRetention: .sevenDays,
+            copyDictationToClipboard: false
+        ),
+        historyChoiceExplicitlyResolved: true
+    )
+    expect(resolvedMigration?.saveHistoryNeedsChoice == false, "explicit history choice clears saveHistoryNeedsChoice")
+    expect(resolvedMigration?.source == .existingExplicit, "explicit history choice marks source existingExplicit")
+} catch {
+    expect(false, "history/migration tests did not throw", "\(error)")
+}
+
+// MARK: - 3. Copy dictation to clipboard (persisted Boolean, default false)
+
+do {
+    let defaults = AppSettings.default
+    expect(defaults.copyDictationToClipboard == false, "fresh AppSettings defaults copyDictationToClipboard to false")
+
+    let legacyNoCopy = try decoder.decode(
+        AppSettings.self,
+        from: Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"historyRetention":"sevenDays","shortcut":"Option"}"#.utf8)
+    )
+    expect(legacyNoCopy.copyDictationToClipboard == false, "missing copyDictationToClipboard defaults false")
+
+    // All 4 combinations of saveHistory x copyDictationToClipboard persist and remain independent.
+    for saveHistory in [false, true] {
+        for copyFlag in [false, true] {
+            var s = AppSettings.default
+            s.saveHistory = saveHistory
+            s.historyRetention = saveHistory ? .sevenDays : nil
+            s.copyDictationToClipboard = copyFlag
+            let data = try encoder.encode(s)
+            let json = String(data: data, encoding: .utf8) ?? ""
+            expect(json.contains("\"copyDictationToClipboard\":\(copyFlag)"), "encoded JSON includes copyDictationToClipboard=\(copyFlag)", json)
+            expect(json.contains("\"saveHistory\":\(saveHistory)"), "encoded JSON includes saveHistory=\(saveHistory)", json)
+            let decoded = try decoder.decode(AppSettings.self, from: data)
+            expect(decoded.saveHistory == saveHistory, "roundtrip preserves saveHistory=\(saveHistory)")
+            expect(decoded.copyDictationToClipboard == copyFlag, "roundtrip preserves copyDictationToClipboard=\(copyFlag)")
+            expect(decoded.historyRetention == (saveHistory ? .sevenDays : nil), "roundtrip preserves historyRetention")
+
+            // Changing an unrelated setting preserves all three choices.
+            var unrelated = decoded
+            unrelated.accent = .purple
+            unrelated.onboardingComplete = true
+            unrelated.rewriteEnabled = true
+            unrelated.warmSpeechHelper = false
+            unrelated.latencyDiagnostics = true
+            let unrelatedDecoded = try decoder.decode(AppSettings.self, from: try encoder.encode(unrelated))
+            expect(unrelatedDecoded.saveHistory == saveHistory, "unrelated save preserves saveHistory")
+            expect(unrelatedDecoded.historyRetention == (saveHistory ? .sevenDays : nil), "unrelated save preserves historyRetention")
+            expect(unrelatedDecoded.copyDictationToClipboard == copyFlag, "unrelated save preserves copyDictationToClipboard")
+        }
+    }
+
+    // Disabling history never flips copyDictationToClipboard on.
+    var onWithCopyOff = AppSettings.default
+    onWithCopyOff.saveHistory = true
+    onWithCopyOff.copyDictationToClipboard = false
+    let turnedOff = AppSettingsPersistenceGuard.applyingSaveHistory(false, to: onWithCopyOff)
+    expect(turnedOff.saveHistory == false, "turning history off sets saveHistory false")
+    expect(turnedOff.copyDictationToClipboard == false, "turning history off never enables copyDictationToClipboard")
+
+    // Enabling history from nil retention sets sevenDays while preserving copyDictationToClipboard.
+    var legacyOffWithCopyOn = AppSettings.default
+    legacyOffWithCopyOn.saveHistory = false
+    legacyOffWithCopyOn.historyRetention = nil
+    legacyOffWithCopyOn.copyDictationToClipboard = true
+    let turnedOn = AppSettingsPersistenceGuard.applyingSaveHistory(true, to: legacyOffWithCopyOn)
+    expect(turnedOn.saveHistory == true, "turning history on sets saveHistory true")
+    expect(turnedOn.historyRetention == .sevenDays, "turning history on from nil retention sets sevenDays")
+    expect(turnedOn.copyDictationToClipboard == true, "turning history on preserves copyDictationToClipboard")
+
+    // Existing KeepAll retention is preserved if explicitly set before enabling.
+    var explicitKeepAll = AppSettings.default
+    explicitKeepAll.saveHistory = false
+    explicitKeepAll.historyRetention = .keepAll
+    let reenabled = AppSettingsPersistenceGuard.applyingSaveHistory(true, to: explicitKeepAll)
+    expect(reenabled.historyRetention == .keepAll, "turning history on preserves explicit keepAll retention")
+
+    // Toggling copyDictationToClipboard leaves saveHistory and historyRetention untouched.
+    var legacyKeep = AppSettings.default
+    legacyKeep.saveHistory = true
+    legacyKeep.historyRetention = nil
+    legacyKeep.copyDictationToClipboard = false
+    let copyToggled = AppSettingsPersistenceGuard.applyingCopyDictationToClipboard(true, to: legacyKeep)
+    expect(copyToggled.saveHistory == true, "copy toggle preserves saveHistory")
+    expect(copyToggled.historyRetention == nil, "copy toggle preserves legacy nil/KeepAll retention")
+    expect(copyToggled.copyDictationToClipboard == true, "copy toggle updates copyDictationToClipboard")
+
+    // Explicit null boolean fails closed (throws DecodingError) instead of coercing.
+    let nullCopy = Data(#"{"copyDictationToClipboard":null}"#.utf8)
+    let nullSave = Data(#"{"saveHistory":null}"#.utf8)
+    expect((try? decoder.decode(AppSettings.self, from: nullCopy)) == nil, "null copyDictationToClipboard fails decoding")
+    expect((try? decoder.decode(AppSettings.self, from: nullSave)) == nil, "null saveHistory fails decoding")
+} catch {
+    expect(false, "clipboard settings tests did not throw", "\(error)")
+}
+
+print("PreferencesDefaultsTests: \(passed) passed, \(failed) failed")
+if failed > 0 { exit(1) }

@@ -38,6 +38,47 @@ struct TranscriptionMetrics: Equatable, Sendable {
     var timings: TranscriptionTimings?
 }
 
+/// Redacted numeric summary of gesture timing and audio-capture diagnostics.
+/// Contains only monotonic intervals, counts, and fixed enum labels — never audio, transcript
+/// text, clipboard contents, app names, keycodes, raw device identifiers, or file paths.
+struct CaptureLatencySummary: Equatable, Sendable {
+    var gestureId: UInt64? = nil
+    var captureSessionId: UInt64? = nil
+    var captureGeneration: UInt64? = nil
+    var gestureMode: String? = nil
+    var gestureDownAtMs: Int? = nil
+    var gestureAcceptedAtMs: Int? = nil
+    var startRequestedAt: TimeInterval? = nil
+    var engineCreatedAt: TimeInterval? = nil
+    var startReturnedAt: TimeInterval? = nil
+    var firstBufferAt: TimeInterval? = nil
+    var stoppedAt: TimeInterval? = nil
+    var frameCount: Int? = nil
+    var retryCount: Int? = nil
+    var formatChangeCount: Int? = nil
+    var requestedTransport: String? = nil
+    var actualTransport: String? = nil
+    var errorDomain: String? = nil
+    var errorCode: Int? = nil
+    var captureOutcome: String? = nil
+
+    static let allowedTransportLabels: Set<String> = [
+        "builtIn", "bluetooth", "usb", "wired", "systemDefault", "other", "unknown"
+    ]
+
+    static func sanitizeTransport(_ raw: String?) -> String? {
+        guard let raw, allowedTransportLabels.contains(raw) else { return nil }
+        return raw
+    }
+
+    static func sanitizeDomain(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw.count <= 48 else { return nil }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return raw
+    }
+}
+
 struct LatencyRecord: Codable, Equatable, Sendable {
     var schemaVersion: Int = 1
     var createdAtUnix: UInt64
@@ -61,6 +102,25 @@ struct LatencyRecord: Codable, Equatable, Sendable {
     var encodeMs: UInt64?
     var decodeMs: UInt64?
     var workerMs: UInt64?
+    var gestureId: UInt64? = nil
+    var captureSessionId: UInt64? = nil
+    var captureGeneration: UInt64? = nil
+    var gestureMode: String? = nil
+    var gestureDownToAcceptedMs: UInt64? = nil
+    var startToEngineCreatedMs: UInt64? = nil
+    var startToEngineReturnMs: UInt64? = nil
+    var startToFirstBufferMs: UInt64? = nil
+    var captureDurationMs: UInt64? = nil
+    var captureFrameCount: Int? = nil
+    var captureRetryCount: Int? = nil
+    var captureFormatChangeCount: Int? = nil
+    var requestedTransport: String? = nil
+    var actualTransport: String? = nil
+    var captureErrorDomain: String? = nil
+    var captureErrorCode: Int? = nil
+    var captureOutcome: String? = nil
+    var deliveryMethod: String? = nil
+    var clipboardStatus: String? = nil
 }
 
 struct LatencyTrace: Equatable, Sendable {
@@ -74,6 +134,9 @@ struct LatencyTrace: Equatable, Sendable {
     var confirmationAt: TimeInterval?
     var pasteDispatched = false
     var timings: TranscriptionTimings?
+    var captureSummary: CaptureLatencySummary?
+    var deliveryMethod: String?
+    var clipboardStatus: String?
 
     init(trigger: String, releaseAt: TimeInterval) {
         self.trigger = trigger
@@ -86,6 +149,15 @@ struct LatencyTrace: Equatable, Sendable {
         if let workerDoneAt = metrics.workerDoneAt { self.workerDoneAt = workerDoneAt }
         if let renderDoneAt = metrics.renderDoneAt { self.renderDoneAt = renderDoneAt }
         if let timings = metrics.timings { self.timings = timings }
+    }
+
+    mutating func applyCapture(_ summary: CaptureLatencySummary?) {
+        self.captureSummary = summary
+    }
+
+    mutating func applyDeliveryOutcome(method: String?, clipboardStatus: String?) {
+        self.deliveryMethod = method
+        self.clipboardStatus = clipboardStatus
     }
 
     mutating func applyDelivery(_ capture: DeliveryTimingCapture?) {
@@ -108,6 +180,10 @@ struct LatencyTrace: Equatable, Sendable {
             guard delta.isFinite, delta >= 0 else { return nil }
             return UInt64((delta * 1000.0).rounded())
         }
+        func milliseconds(fromMs start: Int?, toMs end: Int?) -> UInt64? {
+            guard let start, let end, end >= start else { return nil }
+            return UInt64(end - start)
+        }
         let releaseToWav = milliseconds(from: releaseAt, to: wavDoneAt)
         let releaseToDispatch = milliseconds(from: releaseAt, to: dispatchAt)
         let releaseToPaste = pasteDispatched ? releaseToDispatch : nil
@@ -115,6 +191,7 @@ struct LatencyTrace: Equatable, Sendable {
         let dispatchToConfirmation = milliseconds(from: dispatchAt, to: confirmationAt)
         let workerCall = milliseconds(from: workerStartAt, to: workerDoneAt)
         let render = milliseconds(from: workerDoneAt, to: renderDoneAt)
+        let cap = captureSummary
         return LatencyRecord(
             createdAtUnix: createdAtUnix,
             trigger: trigger,
@@ -136,7 +213,26 @@ struct LatencyTrace: Equatable, Sendable {
             inferenceMs: timings?.inferenceMs,
             encodeMs: timings?.encodeMs,
             decodeMs: timings?.decodeMs,
-            workerMs: timings?.workerMs
+            workerMs: timings?.workerMs,
+            gestureId: cap?.gestureId,
+            captureSessionId: cap?.captureSessionId,
+            captureGeneration: cap?.captureGeneration,
+            gestureMode: cap?.gestureMode,
+            gestureDownToAcceptedMs: milliseconds(fromMs: cap?.gestureDownAtMs, toMs: cap?.gestureAcceptedAtMs),
+            startToEngineCreatedMs: milliseconds(from: cap?.startRequestedAt, to: cap?.engineCreatedAt),
+            startToEngineReturnMs: milliseconds(from: cap?.startRequestedAt, to: cap?.startReturnedAt),
+            startToFirstBufferMs: milliseconds(from: cap?.startRequestedAt, to: cap?.firstBufferAt),
+            captureDurationMs: milliseconds(from: cap?.startRequestedAt, to: cap?.stoppedAt),
+            captureFrameCount: cap?.frameCount,
+            captureRetryCount: cap?.retryCount,
+            captureFormatChangeCount: cap?.formatChangeCount,
+            requestedTransport: CaptureLatencySummary.sanitizeTransport(cap?.requestedTransport),
+            actualTransport: CaptureLatencySummary.sanitizeTransport(cap?.actualTransport),
+            captureErrorDomain: CaptureLatencySummary.sanitizeDomain(cap?.errorDomain),
+            captureErrorCode: cap?.errorCode,
+            captureOutcome: cap?.captureOutcome,
+            deliveryMethod: deliveryMethod,
+            clipboardStatus: clipboardStatus
         )
     }
 }
@@ -152,7 +248,7 @@ enum LatencyLogWriter {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: file.path) {
-                try FileManager.default.createFile(
+                _ = FileManager.default.createFile(
                     atPath: file.path,
                     contents: nil,
                     attributes: [.posixPermissions: 0o600]

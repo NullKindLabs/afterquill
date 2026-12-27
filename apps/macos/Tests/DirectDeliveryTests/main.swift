@@ -1,0 +1,1020 @@
+import Foundation
+
+// Portable, non-interactive unit tests for A6 direct insertion and optional clipboard copying.
+// Uses deterministic in-memory fakes for Accessibility, Unicode typing, Command-V, and NSPasteboard.
+// Never touches the real clipboard, Accessibility tree, hardware, or user files.
+
+var passed = 0
+var failures = 0
+
+@MainActor func expect(_ condition: Bool, _ name: String, _ detail: @autoclosure () -> String = "") {
+    if condition {
+        passed += 1
+        print("PASS  \(name)")
+    } else {
+        failures += 1
+        print("FAIL  \(name) \(detail())")
+    }
+}
+
+@MainActor func assertNoClipboardPromise(_ result: DirectDeliveryResult, _ name: String) {
+    let combined = (result.headline + " " + result.detail).lowercased()
+    expect(
+        !combined.contains("remains on your clipboard")
+            && !combined.contains("copied to your clipboard")
+            && !combined.contains("press ⌘v"),
+        "\(name): no misleading clipboard promise",
+        combined
+    )
+}
+
+// MARK: - Test doubles
+
+enum FakeClipboardPayload: Equatable {
+    case plainText(String)
+    case richText(Data)
+    case image(Data)
+    case fileURL(String)
+}
+
+final class FakePasteboard {
+    var payload: FakeClipboardPayload
+    var changeCount: Int
+    /// Counts every write attempt, including any write that is later restored or overwritten.
+    private(set) var writeCount = 0
+    /// Records every value written to the pasteboard in order.
+    private(set) var writtenValues: [String] = []
+    var failNextWrite = false
+    /// Optional hook run immediately after a write (to simulate a newer user copy).
+    var onAfterWrite: ((FakePasteboard) -> Void)?
+
+    init(payload: FakeClipboardPayload, changeCount: Int = 10) {
+        self.payload = payload
+        self.changeCount = changeCount
+    }
+
+    func writeOnce(_ text: String) -> (success: Bool, changeCount: Int) {
+        writeCount += 1
+        writtenValues.append(text)
+        if failNextWrite {
+            failNextWrite = false
+            return (false, changeCount)
+        }
+        payload = .plainText(text)
+        changeCount += 1
+        let writtenCount = changeCount
+        onAfterWrite?(self)
+        return (true, writtenCount)
+    }
+
+    func hasText(changeCount expected: Int) -> Bool {
+        guard self.changeCount == expected else { return false }
+        if case .plainText = payload { return true }
+        return false
+    }
+
+    func simulateExternalCopy(_ text: String) {
+        payload = .plainText(text)
+        changeCount += 1
+    }
+}
+
+struct StyleRun: Equatable {
+    var text: String
+    var style: String
+}
+
+final class FakeField {
+    var text: String
+    var runs: [StyleRun]
+    var selection: UTF16Selection?
+    var undoStack: [(String, [StyleRun], UTF16Selection?)] = []
+
+    var accessibilityTrusted = true
+    var frontmostPid: Int32? = 42
+    var frontmostBundleId: String? = "com.example.editor"
+    var hasFocusedElement = true
+    var isSecure = false
+    var isEnabled: Bool? = true
+    var isEditable: Bool? = true
+    var role: String? = "AXTextArea"
+    var elementTokenMatch: DirectMatch = .same
+    var rangeMatch: DirectMatch = .same
+    var exposeBaselineText = true
+
+    var axSelectedTextResult: DirectWriteAttempt? = nil
+    var unicodeResult: DirectWriteAttempt? = nil
+    var unicodeFailOnChunkIndex: Int? = nil
+    var unicodeFailResult: DirectWriteAttempt = .failedBeforeWrite(reason: "Event rejected.")
+    var dropAXValueMutation = false
+    var partialAXValueOverride: String? = nil
+    var dropCommandVMutation = false
+
+    private(set) var axWriteCount = 0
+    private(set) var unicodeChunksReceived: [String] = []
+    private(set) var unicodeExpectedSelections: [UTF16Selection] = []
+    private(set) var readValueCount = 0
+    private(set) var readValueWhileSecure = false
+    private(set) var commandVCount = 0
+    private(set) var events: [DirectDeliveryEvent] = []
+    private(set) var sleepCalls: [TimeInterval] = []
+
+    var onBeforeInspect: ((Int) -> Void)?
+    var inspectCount = 0
+    var onBeforeSleep: ((FakeField, FakePasteboard, Int) -> Void)?
+    var sleepCount = 0
+    var onAfterAXWrite: ((FakeField, FakePasteboard) -> Void)?
+    var onAfterUnicodeChunk: ((FakeField, FakePasteboard, Int) -> Void)?
+
+    init(
+        text: String,
+        selection: UTF16Selection?,
+        runs: [StyleRun]? = nil
+    ) {
+        self.text = text
+        self.selection = selection
+        self.runs = runs ?? [StyleRun(text: text, style: "plain")]
+    }
+
+    static func styledFixture() -> FakeField {
+        FakeField(
+            text: "left OLD right",
+            selection: UTF16Selection(location: 5, length: 3),
+            runs: [
+                StyleRun(text: "left ", style: "bold"),
+                StyleRun(text: "OLD", style: "italic"),
+                StyleRun(text: " right", style: "underline"),
+            ]
+        )
+    }
+
+    func pushUndo() {
+        undoStack.append((text, runs, selection))
+    }
+
+    func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        text = previous.0
+        runs = previous.1
+        selection = previous.2
+    }
+
+    /// Replaces UTF-16 selection range in `runs` preserving adjacent run styles untouched.
+    private func replaceInRuns(range: UTF16Selection, with inserted: String) {
+        let start = range.location
+        let end = range.location + range.length
+        var cursor = 0
+        var updated: [StyleRun] = []
+        var insertedDone = false
+        for run in runs {
+            let runLen = run.text.utf16.count
+            let runStart = cursor
+            let runEnd = cursor + runLen
+            cursor = runEnd
+
+            if runEnd <= start {
+                updated.append(run)
+                continue
+            }
+            if runStart >= end {
+                if !insertedDone {
+                    updated.append(StyleRun(text: inserted, style: "typing"))
+                    insertedDone = true
+                }
+                updated.append(run)
+                continue
+            }
+            let units = Array(run.text.utf16)
+            let localStart = max(0, start - runStart)
+            let localEnd = min(runLen, end - runStart)
+            if localStart > 0 {
+                let prefix = String(utf16CodeUnits: Array(units[0..<localStart]), count: localStart)
+                updated.append(StyleRun(text: prefix, style: run.style))
+            }
+            if !insertedDone {
+                updated.append(StyleRun(text: inserted, style: run.style))
+                insertedDone = true
+            }
+            if localEnd < runLen {
+                let suffixUnits = Array(units[localEnd..<runLen])
+                let suffix = String(utf16CodeUnits: suffixUnits, count: suffixUnits.count)
+                updated.append(StyleRun(text: suffix, style: run.style))
+            }
+        }
+        if !insertedDone {
+            updated.append(StyleRun(text: inserted, style: "typing"))
+        }
+        runs = updated
+    }
+
+    func applyReplacement(_ replacement: String, recordUndo: Bool) -> Bool {
+        guard let selection,
+              let next = DirectDeliveryEngine.expectedTextAfterInsertion(
+                  baseline: text,
+                  selectionStart: selection.location,
+                  selectionLength: selection.length,
+                  inserted: replacement
+              ) else {
+            return false
+        }
+        if recordUndo { pushUndo() }
+        replaceInRuns(range: selection, with: replacement)
+        text = next
+        self.selection = UTF16Selection(location: selection.location + replacement.utf16.count, length: 0)
+        return true
+    }
+
+    func makeEnvironment(pasteboard: FakePasteboard) -> DirectDeliveryEnvironment {
+        DirectDeliveryEnvironment(
+            inspectLiveField: { [self] in
+                inspectCount += 1
+                onBeforeInspect?(inspectCount)
+                return LiveFieldCheck(
+                    accessibilityTrusted: accessibilityTrusted,
+                    frontmostPid: frontmostPid,
+                    frontmostBundleId: frontmostBundleId,
+                    hasFocusedElement: hasFocusedElement,
+                    isSecure: isSecure,
+                    isEnabled: isEnabled,
+                    isEditable: isEditable,
+                    role: role,
+                    elementTokenMatch: elementTokenMatch,
+                    rangeMatch: rangeMatch,
+                    currentRange: selection,
+                    baselineText: exposeBaselineText ? text : nil
+                )
+            },
+            expectedText: { baseline, sel, inserted in
+                DirectDeliveryEngine.expectedTextAfterInsertion(
+                    baseline: baseline,
+                    selectionStart: sel.location,
+                    selectionLength: sel.length,
+                    inserted: inserted
+                )
+            },
+            writeSelectedText: { [self] inserted in
+                axWriteCount += 1
+                if let forced = axSelectedTextResult {
+                    return forced
+                }
+                events.append(.axWriteDispatch)
+                if let partial = partialAXValueOverride {
+                    pushUndo()
+                    text = partial
+                    return .succeeded
+                }
+                if !dropAXValueMutation {
+                    guard applyReplacement(inserted, recordUndo: true) else {
+                        return .failedBeforeWrite(reason: "Invalid range.")
+                    }
+                }
+                onAfterAXWrite?(self, pasteboard)
+                return .succeeded
+            },
+            writeUnicodeChunk: { [self] chunk, expectedSelection in
+                let idx = unicodeChunksReceived.count
+                unicodeChunksReceived.append(chunk)
+                unicodeExpectedSelections.append(expectedSelection)
+                if let failIdx = unicodeFailOnChunkIndex, failIdx == idx {
+                    return unicodeFailResult
+                }
+                if let forced = unicodeResult {
+                    return forced
+                }
+                events.append(.unicodeDispatch)
+                // Group contiguous chunks into one undo step only when single chunk.
+                let startUndoGroup = (idx == 0)
+                guard applyReplacement(chunk, recordUndo: startUndoGroup) else {
+                    return .uncertainAfterAttempt(reason: "Chunk range failed.", mayBePartial: true)
+                }
+                onAfterUnicodeChunk?(self, pasteboard, idx)
+                return .succeeded
+            },
+            readValue: { [self] in
+                readValueCount += 1
+                if isSecure { readValueWhileSecure = true }
+                guard !isSecure else { return nil }
+                return exposeBaselineText ? text : nil
+            },
+            currentClipboardChangeCount: {
+                pasteboard.changeCount
+            },
+            copyTextOnce: { pbText in
+                pasteboard.writeOnce(pbText)
+            },
+            clipboardHasText: { count in
+                pasteboard.hasText(changeCount: count)
+            },
+            postCommandV: { [self] in
+                commandVCount += 1
+                if !dropCommandVMutation, case .plainText(let pbText) = pasteboard.payload {
+                    _ = applyReplacement(pbText, recordUndo: true)
+                }
+            },
+            sleep: { [self] seconds in
+                sleepCount += 1
+                sleepCalls.append(seconds)
+                onBeforeSleep?(self, pasteboard, sleepCount)
+            },
+            onEvent: { [self] event in
+                events.append(event)
+            }
+        )
+    }
+}
+
+func makeTarget(
+    appName: String? = "TextEdit",
+    pid: Int32 = 42,
+    bundleId: String? = "com.example.editor",
+    isSelfApp: Bool = false,
+    isSecure: Bool = false,
+    hadElement: Bool = true,
+    hadSelectedRange: Bool = true
+) -> DirectTargetSnapshot {
+    DirectTargetSnapshot(
+        appName: appName,
+        pid: pid,
+        bundleId: bundleId,
+        isSelfApp: isSelfApp,
+        isSecure: isSecure,
+        hadElement: hadElement,
+        hadSelectedRange: hadSelectedRange
+    )
+}
+
+func deliver(
+    _ text: String,
+    into field: FakeField,
+    pasteboard: FakePasteboard,
+    target: DirectTargetSnapshot? = makeTarget(),
+    allowAutoInsert: Bool = true,
+    copyToClipboard: Bool = false,
+    initialClipboardChangeCount: Int? = nil
+) -> DirectDeliveryResult {
+    DirectDeliveryEngine.deliver(
+        request: DirectDeliveryRequest(
+            text: text,
+            target: target,
+            allowAutoInsert: allowAutoInsert,
+            copyToClipboard: copyToClipboard,
+            initialClipboardChangeCount: initialClipboardChangeCount
+        ),
+        env: field.makeEnvironment(pasteboard: pasteboard)
+    )
+}
+
+// MARK: - 1. Safe direct insertion with copy off across all 4 clipboard seed types
+
+let seedPayloads: [(String, FakeClipboardPayload)] = [
+    ("plain text", .plainText("KEEP-ME")),
+    ("rich text", .richText(Data("{\\rtf1\\ansi KEEP-RICH}".utf8))),
+    ("image", .image(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))),
+    ("file reference", .fileURL("file:///tmp/keep-me.pdf")),
+]
+
+for (label, seed) in seedPayloads {
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: seed, changeCount: 77)
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+
+    expect(res.outcome == .inserted, "copy off (\(label)): outcome is inserted", "\(res)")
+    expect(res.inserted, "copy off (\(label)): inserted is true")
+    expect(res.insertionStatus == .confirmed, "copy off (\(label)): insertionStatus is confirmed")
+    expect(res.insertionMethod == .axSelectedText, "copy off (\(label)): used AX selected text")
+    expect(res.clipboardStatus == .notRequested, "copy off (\(label)): clipboardStatus is notRequested")
+    expect(!res.copiedToClipboard, "copy off (\(label)): copiedToClipboard is false")
+    expect(!res.manualPasteRequired, "copy off (\(label)): manualPasteRequired is false")
+    expect(!res.draftMayBePartial, "copy off (\(label)): draftMayBePartial is false")
+    expect(field.text == "left blue seven right", "copy off (\(label)): exact replacement text", field.text)
+    expect(field.runs.first == StyleRun(text: "left ", style: "bold"), "copy off (\(label)): left formatting untouched")
+    expect(field.runs.last == StyleRun(text: " right", style: "underline"), "copy off (\(label)): right formatting untouched")
+    expect(pb.writeCount == 0, "copy off (\(label)): zero pasteboard writes", "\(pb.writeCount)")
+    expect(pb.changeCount == 77, "copy off (\(label)): pasteboard changeCount unchanged")
+    expect(pb.payload == seed, "copy off (\(label)): pasteboard contents unchanged")
+    expect(field.commandVCount == 0, "copy off (\(label)): zero Command-V")
+    expect(field.axWriteCount == 1, "copy off (\(label)): exactly one AX write")
+    expect(field.unicodeChunksReceived.isEmpty, "copy off (\(label)): zero Unicode fallback")
+    assertNoClipboardPromise(res, "copy off (\(label))")
+
+    field.undo()
+    expect(field.text == "left OLD right", "copy off (\(label)): one undo restores original", field.text)
+    expect(field.runs == FakeField.styledFixture().runs, "copy off (\(label)): one undo restores exact formatting")
+}
+
+// MARK: - 2. Empty selection, non-ASCII, emoji, multilingual, multiline, long transcript
+
+do {
+    let field = FakeField(
+        text: "left  right",
+        selection: UTF16Selection(location: 5, length: 0),
+        runs: [StyleRun(text: "left  right", style: "plain")]
+    )
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && field.text == "left blue seven right", "empty selection inserts cleanly", field.text)
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "empty selection leaves clipboard untouched")
+    field.undo()
+    expect(field.text == "left  right", "empty selection single undo restores original")
+}
+
+do {
+    let phrase = "नमस्ते 🙂 café ನಮಸ್ಕಾರ"
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(phrase, into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && field.text == "left \(phrase) right", "non-ASCII phrase inserts cleanly", field.text)
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "non-ASCII leaves clipboard untouched")
+    field.undo()
+    expect(field.text == "left OLD right", "non-ASCII single undo restores original")
+}
+
+do {
+    let multiline = "first line\nsecond line\nthird line"
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(multiline, into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && field.text == "left \(multiline) right", "multiline AX insertion succeeds atomically")
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "multiline AX leaves clipboard untouched")
+}
+
+do {
+    let longText = String(repeating: "blue seven green nine ", count: 70)
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(longText, into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && field.text == "left \(longText) right", "long transcript AX insertion succeeds")
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "long transcript AX leaves clipboard untouched")
+}
+
+// MARK: - 3. UTF-16 offset math
+
+expect(
+    DirectDeliveryEngine.expectedTextAfterInsertion(baseline: "left OLD right", selectionStart: 5, selectionLength: 3, inserted: "blue seven")
+        == "left blue seven right",
+    "UTF-16 splice replaces selected ASCII"
+)
+expect(
+    DirectDeliveryEngine.expectedTextAfterInsertion(baseline: "🙂 नमस्ते ok", selectionStart: 9, selectionLength: 0, inserted: "!")
+        == "🙂 नमस्ते! ok",
+    "UTF-16 splice counts non-BMP emoji and Devanagari"
+)
+expect(
+    DirectDeliveryEngine.expectedTextAfterInsertion(baseline: "🙂 ok", selectionStart: 1, selectionLength: 0, inserted: "x") == nil,
+    "UTF-16 splice rejects surrogate-pair interior"
+)
+expect(
+    DirectDeliveryEngine.expectedTextAfterInsertion(baseline: "short", selectionStart: -1, selectionLength: 0, inserted: "x") == nil
+        && DirectDeliveryEngine.expectedTextAfterInsertion(baseline: "short", selectionStart: 2, selectionLength: 9, inserted: "x") == nil
+        && DirectDeliveryEngine.expectedTextAfterInsertion(baseline: "short", selectionStart: 0, selectionLength: -1, inserted: "x") == nil,
+    "UTF-16 splice rejects negative and out-of-bounds ranges"
+)
+
+// MARK: - 4. Unicode keyboard fallback when AX is demonstrably unsupported before writing
+
+do {
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 33)
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+
+    expect(res.inserted && res.insertionMethod == .unicodeKeyboard, "AX unsupported -> Unicode fallback succeeds", "\(res)")
+    expect(field.text == "left blue seven right", "Unicode fallback produces exact result", field.text)
+    expect(field.commandVCount == 0, "Unicode fallback never sends Command-V")
+    expect(pb.writeCount == 0 && pb.changeCount == 33, "Unicode fallback leaves clipboard untouched")
+    assertNoClipboardPromise(res, "Unicode fallback copy off")
+    field.undo()
+    expect(field.text == "left OLD right", "Unicode single-event undo restores original")
+}
+
+do {
+    let nonAscii = "café नमस्ते 🙂🚀 hello world"
+    let chunks = DirectDeliveryEngine.unicodeChunks(for: nonAscii)
+    expect(chunks != nil && !chunks!.isEmpty, "Unicode chunker accepts multilingual + emoji text")
+    expect(chunks?.joined() == nonAscii, "Unicode chunks reassemble losslessly")
+    expect(chunks?.allSatisfy { $0.utf16.count <= DirectDeliveryEngine.defaultUnicodeChunkMaxUTF16 } == true, "all Unicode chunks fit max UTF-16 limit")
+
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver(nonAscii, into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && res.insertionMethod == .unicodeKeyboard, "Unicode fallback handles multi-chunk non-ASCII")
+    expect(field.text == "left \(nonAscii) right", "multi-chunk Unicode text matches exactly", field.text)
+    expect(field.unicodeChunksReceived.count == chunks?.count, "sent exact chunk count")
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "multi-chunk Unicode never touches clipboard")
+}
+
+for unsafe in ["", "line1\nline2", "a\rb", "a\tb", "a\u{2028}b", "a\u{2029}b", "a\u{FFFC}b", "a\u{001B}b", String(repeating: "x", count: 201)] {
+    expect(DirectDeliveryEngine.unicodeChunks(for: unsafe) == nil, "Unicode chunker rejects unsafe text (\(unsafe.debugDescription))")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .manualOnly && res.recoverableDraftAvailable, "multiline without AX + copy off -> recoverable manualOnly")
+    expect(field.unicodeChunksReceived.isEmpty && field.commandVCount == 0 && pb.writeCount == 0, "multiline without AX posts nothing and copies nothing")
+    assertNoClipboardPromise(res, "multiline unsupported copy off")
+}
+
+do {
+    // Target loses focus right after AX returns unsupportedBeforeWrite.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.onBeforeInspect = { count in
+        if count == 2 { field.frontmostPid = 999 }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .manualOnly, "focus lost before Unicode fallback -> manualOnly")
+    expect(field.unicodeChunksReceived.isEmpty && pb.writeCount == 0 && field.commandVCount == 0, "focus lost before Unicode posts nothing")
+}
+
+do {
+    // Focus moves after chunk 0 -> partial write! Stop immediately, no copy, no retry, no ⌘V.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.onAfterUnicodeChunk = { f, _, idx in
+        if idx == 0 { f.frontmostPid = 999 }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("0123456789abcdefXYZ", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial, "focus lost mid-Unicode -> unconfirmed partial")
+    expect(field.unicodeChunksReceived.count == 1, "stopped after chunk 0")
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "mid-Unicode failure never copies or sends Command-V")
+    assertNoClipboardPromise(res, "mid-Unicode partial")
+}
+
+do {
+    // Chunk 1 fails after chunk 0 landed -> partial write even with copyToClipboard == true!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.unicodeFailOnChunkIndex = 1
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("0123456789abcdefXYZ", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial, "chunk 1 failure -> unconfirmed partial")
+    expect(field.unicodeChunksReceived.count == 2, "stopped at failing chunk 1")
+    expect(
+        field.unicodeExpectedSelections == [
+            UTF16Selection(location: 5, length: 3),
+            UTF16Selection(location: 21, length: 0),
+        ],
+        "Unicode chunks receive exact expected selections",
+        "\(field.unicodeExpectedSelections)"
+    )
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "chunk 1 failure never auto-copies or sends Command-V")
+}
+
+do {
+    // Caret moves within the same field after chunk 0 -> stop immediately, do NOT type chunk 1!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.onAfterUnicodeChunk = { f, _, idx in
+        if idx == 0 { f.selection = UTF16Selection(location: 0, length: 0) }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("0123456789abcdefXYZ", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial, "caret moved within same field -> unconfirmed partial")
+    expect(field.unicodeChunksReceived.count == 1, "stopped typing after caret moved inside same field")
+    expect(res.detail.lowercased().contains("cursor moved"), "reports cursor moved", res.detail)
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "caret move mid-Unicode never copies or sends Command-V")
+    assertNoClipboardPromise(res, "caret moved mid-Unicode")
+}
+
+do {
+    // Caret becomes non-empty selection after chunk 0 -> stop immediately!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.onAfterUnicodeChunk = { f, _, idx in
+        if idx == 0 { f.selection = UTF16Selection(location: 21, length: 2) }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("0123456789abcdefXYZ", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial && field.unicodeChunksReceived.count == 1, "unexpected non-empty selection stops mid-Unicode")
+}
+
+do {
+    // Caret fails to advance after chunk 0 (still at startSelection) -> unverified progress, stop!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.onAfterUnicodeChunk = { f, _, idx in
+        if idx == 0 { f.selection = UTF16Selection(location: 5, length: 3) }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("0123456789abcdefXYZ", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial && field.unicodeChunksReceived.count == 1, "unadvanced caret stops mid-Unicode")
+    expect(res.detail.lowercased().contains("did not advance"), "reports caret did not advance", res.detail)
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "unadvanced caret never copies or sends Command-V")
+}
+
+do {
+    // Caret becomes unreadable (nil) after chunk 0 -> unverified progress, stop!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "AXSelectedText unsupported.")
+    field.onAfterUnicodeChunk = { f, _, idx in
+        if idx == 0 { f.selection = nil }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("0123456789abcdefXYZ", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial && field.unicodeChunksReceived.count == 1, "unreadable caret stops mid-Unicode")
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "unreadable caret never copies or sends Command-V")
+}
+
+do {
+    // Live secure field never reads AXValue even if element and range match.
+    let field = FakeField.styledFixture()
+    field.isSecure = true
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .manualOnly && !field.readValueWhileSecure && field.readValueCount == 0, "live secure field never reads AXValue")
+}
+
+// MARK: - 5. Hard safety blocks (copy off)
+
+let blocks: [(String, DirectTargetSnapshot?, Bool, (FakeField) -> Void)] = [
+    ("allowAutoInsert false", makeTarget(), false, { _ in }),
+    ("no target", nil, true, { _ in }),
+    ("self app", makeTarget(isSelfApp: true), true, { _ in }),
+    ("target secure", makeTarget(isSecure: true), true, { _ in }),
+    ("live secure", makeTarget(), true, { $0.isSecure = true }),
+    ("AX untrusted", makeTarget(), true, { $0.accessibilityTrusted = false }),
+    ("PID changed", makeTarget(), true, { $0.frontmostPid = 999 }),
+    ("bundle ID changed", makeTarget(), true, { $0.frontmostBundleId = "com.other.app" }),
+    ("element different", makeTarget(), true, { $0.elementTokenMatch = .different }),
+    ("range different", makeTarget(), true, { $0.rangeMatch = .different }),
+    ("element unreadable", makeTarget(), true, { $0.elementTokenMatch = .unreadable }),
+    ("range unreadable", makeTarget(), true, { $0.rangeMatch = .unreadable }),
+    ("no focused element", makeTarget(), true, { $0.hasFocusedElement = false }),
+    ("disabled field", makeTarget(), true, { $0.isEnabled = false }),
+    ("non-editable field", makeTarget(), true, { $0.isEditable = false }),
+    ("static text role", makeTarget(), true, { $0.role = "AXStaticText" }),
+    ("AXGroup without isEditable", makeTarget(), true, { $0.role = "AXGroup"; $0.isEditable = nil }),
+]
+
+for (name, target, allow, mutate) in blocks {
+    let field = FakeField.styledFixture()
+    mutate(field)
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 55)
+    let res = deliver("blue seven", into: field, pasteboard: pb, target: target, allowAutoInsert: allow, copyToClipboard: false)
+    expect(res.outcome == .manualOnly, "block (\(name)): manualOnly", "\(res)")
+    expect(!res.inserted && !res.copiedToClipboard, "block (\(name)): not inserted and not copied")
+    expect(field.axWriteCount == 0 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0, "block (\(name)): zero writes/events")
+    expect(pb.writeCount == 0 && pb.changeCount == 55, "block (\(name)): clipboard untouched")
+    expect(res.recoverableDraftAvailable, "block (\(name)): draft remains recoverable")
+    assertNoClipboardPromise(res, "block (\(name))")
+}
+
+do {
+    // Editable AXGroup (web contenteditable) IS allowed when isEditable == true.
+    let field = FakeField.styledFixture()
+    field.role = "AXGroup"
+    field.isEditable = true
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && pb.writeCount == 0, "editable AXGroup inserts directly without clipboard")
+}
+
+do {
+    // Empty text and no-op replacement make no writes.
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let emptyRes = deliver("", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(emptyRes.outcome == .manualOnly && field.axWriteCount == 0 && pb.writeCount == 0, "empty transcript writes nothing")
+
+    let noopRes = deliver("OLD", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(noopRes.outcome == .manualOnly && field.axWriteCount == 0 && pb.writeCount == 0, "no-op replacement writes nothing")
+}
+
+do {
+    // Invalid selection range stops before writing.
+    let field = FakeField.styledFixture()
+    field.selection = UTF16Selection(location: 99, length: 3)
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .manualOnly && field.axWriteCount == 0 && pb.writeCount == 0 && field.commandVCount == 0, "out-of-bounds range stops before writing")
+}
+
+// MARK: - 6. Uncertain / partial AX outcomes stop immediately (even when copyToClipboard == true)
+
+do {
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .uncertainAfterAttempt(reason: "AX timed out.", mayBePartial: true)
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial, "uncertain AX error -> unconfirmed partial")
+    expect(field.unicodeChunksReceived.isEmpty && field.commandVCount == 0 && pb.writeCount == 0, "uncertain AX error never retries, copies, or pastes")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    field.partialAXValueOverride = "left blue right"
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .unconfirmed && res.draftMayBePartial, "unexpected readback -> unconfirmed partial")
+    expect(field.axWriteCount == 1 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0 && pb.writeCount == 0, "partial write never retries, copies, or pastes")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    field.dropAXValueMutation = true
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .unconfirmed && !res.draftMayBePartial, "unchanged readback after AX .success -> unconfirmed")
+    expect(field.axWriteCount == 1 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0 && pb.writeCount == 0, "unchanged AX .success never falls back or copies")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    field.exposeBaselineText = false
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.outcome == .unconfirmed && res.insertionMethod == .axSelectedText, "unreadable baseline -> honest unconfirmed")
+    expect(pb.writeCount == 0 && field.commandVCount == 0, "unreadable baseline never copies or sends Command-V")
+    assertNoClipboardPromise(res, "unreadable baseline copy off")
+}
+
+// MARK: - 7. Newer user copy during transcription + copying ON semantics
+
+do {
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    // User copies newer text while transcription runs.
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: false)
+    expect(res.inserted && pb.writeCount == 0 && pb.payload == .plainText("NEWER-USER-COPY"), "copy off preserves newer user copy made during transcription")
+}
+
+do {
+    // Copy ON + direct AX succeeds: exactly 1 clipboard write, 0 Command-V when changeCount unchanged.
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.inserted && res.insertionMethod == .axSelectedText, "copy on + AX: confirmed direct insert")
+    expect(res.clipboardStatus == .written && res.copiedToClipboard, "copy on + AX: clipboard written")
+    expect(pb.writeCount == 1 && pb.payload == .plainText("blue seven"), "copy on + AX: exactly one write")
+    expect(field.commandVCount == 0, "copy on + AX: zero Command-V")
+}
+
+do {
+    // Copy ON + user copied NEWER text during transcription (changeCount 10 -> 11) + AX succeeds:
+    // Insertion succeeds, ZERO clipboard writes, newer user copy preserved!
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.inserted && res.insertionMethod == .axSelectedText, "copy on + pre-existing newer copy + AX: insertion succeeds")
+    expect(res.clipboardStatus == .overwrittenByUser && !res.copiedToClipboard, "copy on + pre-existing newer copy + AX: reports kept newer copy")
+    expect(pb.writeCount == 0 && pb.payload == .plainText("NEWER-USER-COPY") && pb.changeCount == 11, "copy on + pre-existing newer copy + AX: zero writes")
+}
+
+do {
+    // Copy ON + user copied NEWER text during transcription + focus moved / fallbackBeforeWrite:
+    // ZERO clipboard writes, ZERO Command-V, newer user copy preserved!
+    let field = FakeField.styledFixture()
+    field.frontmostPid = 999
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.outcome == .manualOnly && res.clipboardStatus == .overwrittenByUser && !res.copiedToClipboard, "copy on + pre-existing newer copy + fallback: manualOnly")
+    expect(pb.writeCount == 0 && field.commandVCount == 0 && pb.payload == .plainText("NEWER-USER-COPY"), "copy on + pre-existing newer copy + fallback: zero writes and zero Command-V")
+}
+
+do {
+    // Copy ON + user copied NEWER text during transcription + Command-V fallback branch:
+    // ZERO clipboard writes, ZERO Command-V, newer user copy preserved!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.outcome == .manualOnly && res.clipboardStatus == .overwrittenByUser && !res.copiedToClipboard, "copy on + pre-existing newer copy + Command-V branch: manualOnly")
+    expect(pb.writeCount == 0 && field.commandVCount == 0 && pb.payload == .plainText("NEWER-USER-COPY"), "copy on + pre-existing newer copy + Command-V branch: zero writes and zero Command-V")
+}
+
+do {
+    // Copy ON + user copied NEWER text during transcription + allowAutoInsert == false:
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = deliver("blue seven", into: field, pasteboard: pb, allowAutoInsert: false, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(res.outcome == .manualOnly && res.clipboardStatus == .overwrittenByUser && pb.writeCount == 0 && pb.payload == .plainText("NEWER-USER-COPY"), "copy on + allowAutoInsert false preserves newer copy")
+}
+
+do {
+    // Explicit Copy ignores prior clipboard change and always writes once.
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("OLD-CLIP"), changeCount: 10)
+    pb.simulateExternalCopy("NEWER-USER-COPY")
+    let res = DirectDeliveryEngine.explicitCopy(text: "manual phrase", env: field.makeEnvironment(pasteboard: pb))
+    expect(res.outcome == .copied && res.copiedToClipboard && pb.writeCount == 1 && pb.payload == .plainText("manual phrase"), "explicitCopy writes once even after external copy")
+}
+
+do {
+    // Copy ON + direct AX succeeds + clipboard write FAILS: report only copy failure, never insert twice.
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    pb.failNextWrite = true
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.inserted && res.insertionStatus == .confirmed, "copy fail after AX insert: insertion stays confirmed")
+    expect(res.clipboardStatus == .failed && !res.copiedToClipboard, "copy fail after AX insert: clipboardStatus is failed")
+    expect(field.axWriteCount == 1 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0, "copy fail never inserts twice")
+    expect(pb.writeCount == 1, "copy fail never retries clipboard write")
+    expect(res.headline.lowercased().contains("could not copy"), "copy fail reports copy failure in headline", res.headline)
+}
+
+do {
+    // Copy ON + direct AX succeeds + another app overwrites clipboard immediately after our single write.
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    pb.onAfterWrite = { $0.simulateExternalCopy("USER-NEW-COPY") }
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.inserted && res.clipboardStatus == .overwrittenByUser && !res.copiedToClipboard, "newer copy after write preserved and reported")
+    expect(pb.writeCount == 1 && pb.payload == .plainText("USER-NEW-COPY"), "never retries over newer user copy")
+}
+
+do {
+    // Copy ON + AX unsupported + multiline (Unicode unsafe) -> single write + single Command-V + verified readback.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.inserted && res.insertionMethod == .commandV && res.clipboardStatus == .written, "copy on + unsupported direct -> verified Command-V")
+    expect(pb.writeCount == 1 && field.commandVCount == 1, "exactly one clipboard write and one Command-V")
+    expect(field.text == "left line1\nline2 right", "Command-V replaced selection")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("before"))
+    var env = field.makeEnvironment(pasteboard: pb)
+    env.isCancelled = { field.sleepCount > 0 }
+    let result = DirectDeliveryEngine.deliver(
+        request: DirectDeliveryRequest(text: "line1\nline2", target: makeTarget(), allowAutoInsert: true, copyToClipboard: true),
+        env: env
+    )
+    expect(pb.writeCount == 1 && field.commandVCount == 0 && result.insertionStatus == .notAttempted,
+           "Escape during clipboard settle prevents Command-V")
+}
+
+do {
+    // Copy ON + Command-V fallback + user overwrites clipboard during 30ms settle -> DO NOT paste wrong content!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    field.onBeforeSleep = { _, board, count in
+        if count == 1 { board.simulateExternalCopy("SECRET-USER-COPY") }
+    }
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .manualOnly && res.clipboardStatus == .overwrittenByUser, "lost clipboard ownership cancels Command-V")
+    expect(field.commandVCount == 0, "never pastes someone else's clipboard")
+    expect(pb.writeCount == 1 && pb.payload == .plainText("SECRET-USER-COPY"), "preserves newer user copy without rewriting")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("before"))
+    var env = field.makeEnvironment(pasteboard: pb)
+    env.isCancelled = { true }
+    let result = DirectDeliveryEngine.deliver(
+        request: DirectDeliveryRequest(text: "private", target: makeTarget(), allowAutoInsert: true, copyToClipboard: true),
+        env: env
+    )
+    expect(pb.writeCount == 0 && field.commandVCount == 0 && !result.inserted && field.unicodeChunksReceived.isEmpty,
+           "Cancellation before delivery prevents automatic writes")
+}
+
+do {
+    // Copy ON + Command-V fallback + user overwrites clipboard DURING prePaste AX inspection ->
+    // DO NOT post Command-V and preserve the newer copy without rewriting!
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 10)
+    field.onBeforeInspect = { count in
+        // Inspect 1 = initial, Inspect 2 = Unicode eligibility recheck,
+        // Inspect 3 = prePaste (after clipboard write and settle sleep).
+        if count == 3 { pb.simulateExternalCopy("COPIED-DURING-PREPASTE") }
+    }
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: true, initialClipboardChangeCount: 10)
+    expect(field.inspectCount == 3, "prePaste inspection actually ran", "\(field.inspectCount)")
+    expect(res.outcome == .manualOnly && res.clipboardStatus == .overwrittenByUser && !res.copiedToClipboard, "newer copy during prePaste inspection cancels Command-V")
+    expect(field.commandVCount == 0, "never posts Command-V after copy during prePaste inspection")
+    expect(pb.writeCount == 1 && pb.payload == .plainText("COPIED-DURING-PREPASTE"), "preserves copy made during prePaste inspection without rewriting")
+}
+
+do {
+    // Copy ON + Command-V fallback + app switches or becomes secure during settle -> cancel Command-V, keep single copy.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    field.onBeforeSleep = { f, _, count in
+        if count == 1 { f.isSecure = true }
+    }
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .copied && res.clipboardStatus == .written && res.manualPasteRequired, "secure during settle cancels Command-V and keeps copy")
+    expect(field.commandVCount == 0 && pb.writeCount == 1, "zero Command-V and single write")
+}
+
+do {
+    // Copy ON + Command-V fallback + clipboard write fails -> zero Command-V.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    pb.failNextWrite = true
+    let res = deliver("line1\nline2", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .manualOnly && res.clipboardStatus == .failed, "copy fail before Command-V -> manualOnly")
+    expect(field.commandVCount == 0 && pb.writeCount == 1, "never sends Command-V after failed copy")
+}
+
+do {
+    // Focus moved with copyToClipboard == true -> single copy, zero Command-V.
+    let field = FakeField.styledFixture()
+    field.frontmostPid = 999
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .copied && res.copiedToClipboard && res.manualPasteRequired, "focus moved + copy on -> copied manualOnly")
+    expect(pb.writeCount == 1 && field.commandVCount == 0 && field.axWriteCount == 0, "focus moved + copy on never inserts or sends Command-V")
+}
+
+do {
+    // Unreadable element: when captured element existed (hadElement == true), block Command-V even with copy on.
+    let field = FakeField.styledFixture()
+    field.elementTokenMatch = .unreadable
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, target: makeTarget(hadElement: true), copyToClipboard: true)
+    expect(res.outcome == .copied && field.commandVCount == 0 && pb.writeCount == 1, "lost previously readable element blocks Command-V")
+
+    // When element was never readable (Electron/web), copy on allows best-effort Command-V once -> unconfirmed.
+    let webField = FakeField.styledFixture()
+    webField.elementTokenMatch = .unreadable
+    webField.rangeMatch = .unreadable
+    webField.exposeBaselineText = false
+    let webPB = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let webRes = deliver("blue seven", into: webField, pasteboard: webPB, target: makeTarget(hadElement: false, hadSelectedRange: false), copyToClipboard: true)
+    expect(webRes.outcome == .unconfirmed && webRes.insertionMethod == .commandV && webRes.copiedToClipboard, "never-readable web field + copy on -> best-effort Command-V")
+    expect(webField.commandVCount == 1 && webPB.writeCount == 1, "best-effort posts Command-V once with one copy")
+
+    // Same never-readable web field with copy OFF -> zero writes, zero Command-V!
+    let webOffPB = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 88)
+    let webOffRes = deliver("blue seven", into: webField, pasteboard: webOffPB, target: makeTarget(hadElement: false, hadSelectedRange: false), copyToClipboard: false)
+    expect(webOffRes.outcome == .manualOnly && webOffPB.writeCount == 0 && webOffPB.changeCount == 88 && webField.commandVCount == 1, "never-readable web field + copy off -> zero writes and zero extra Command-V")
+}
+
+// MARK: - 8. Explicit Copy independent of automatic switch
+
+do {
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"), changeCount: 40)
+    let res = DirectDeliveryEngine.explicitCopy(text: "manual phrase", env: field.makeEnvironment(pasteboard: pb))
+    expect(res.outcome == .copied && res.copiedToClipboard && res.clipboardStatus == .written, "explicitCopy succeeds")
+    expect(pb.writeCount == 1 && pb.payload == .plainText("manual phrase"), "explicitCopy writes exactly once")
+    expect(field.axWriteCount == 0 && field.unicodeChunksReceived.isEmpty && field.commandVCount == 0, "explicitCopy never inserts")
+
+    pb.failNextWrite = true
+    let failRes = DirectDeliveryEngine.explicitCopy(text: "manual phrase", env: field.makeEnvironment(pasteboard: pb))
+    expect(failRes.outcome == .manualOnly && failRes.clipboardStatus == .failed && pb.writeCount == 2, "explicitCopy failure does not retry")
+}
+
+do {
+    // Chunk 0 failedBeforeWrite (e.g., focus/secure change inside adapter) stops without Command-V even with copy ON.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    field.unicodeFailOnChunkIndex = 0
+    field.unicodeFailResult = .failedBeforeWrite(reason: "Secure field detected.")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.outcome == .copied && res.copiedToClipboard && res.manualPasteRequired, "chunk 0 failedBeforeWrite + copy on -> copied without Command-V")
+    expect(field.commandVCount == 0 && pb.writeCount == 1, "chunk 0 failedBeforeWrite never posts Command-V")
+}
+
+do {
+    // Copy ON + AX unsupported + Unicode succeeds -> exactly 1 clipboard write and 0 Command-V.
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("KEEP-ME"))
+    let res = deliver("blue seven", into: field, pasteboard: pb, copyToClipboard: true)
+    expect(res.inserted && res.insertionMethod == .unicodeKeyboard && res.copiedToClipboard, "copy on + Unicode fallback succeeds with single copy")
+    expect(pb.writeCount == 1 && field.commandVCount == 0, "copy on + Unicode fallback writes once and sends zero Command-V")
+}
+
+// Single grapheme cluster exceeding 16 UTF-16 code units (family emoji ZWJ sequence with skin tones / repeated modifiers).
+do {
+    let oversizedGrapheme = "e" + String(repeating: "\u{0301}", count: 16)
+    expect(oversizedGrapheme.count == 1 && oversizedGrapheme.utf16.count == 17, "fixture is one grapheme > 16 UTF-16 units")
+    expect(DirectDeliveryEngine.unicodeChunks(for: oversizedGrapheme) == nil, "Unicode chunker rejects oversized single grapheme")
+}
+
+// MARK: - 9. Render failure message helper
+
+expect(
+    !DirectDeliveryEngine.renderFailureDetail(errorMessage: nil, copyToClipboard: false).lowercased().contains("copied"),
+    "renderFailureDetail with copy off does not claim copied"
+)
+expect(
+    DirectDeliveryEngine.renderFailureDetail(errorMessage: nil, copyToClipboard: true).lowercased().contains("copied"),
+    "renderFailureDetail with copy on reflects copy behavior"
+)
+
+print("DirectDeliveryTests: \(passed) passed, \(failures) failed")
+if failures > 0 { exit(1) }

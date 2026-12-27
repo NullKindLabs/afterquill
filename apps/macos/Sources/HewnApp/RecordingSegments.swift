@@ -3,7 +3,7 @@ import Foundation
 /// Immutable view over one or more contiguous chunks of 16 kHz mono Float32 samples.
 /// Lets capture hand off ranges to live transcription and WAV encoding without flattening
 /// into a contiguous `[Float]` or holding a CoW reference to the active recording tail.
-struct AudioChunkSlice: Sendable {
+struct AudioChunkSlice: Sendable, Equatable {
     let pieces: [ArraySlice<Float>]
     let count: Int
 
@@ -368,5 +368,103 @@ enum RecordingSegments {
             return nil
         }
         return Array(samples[offset..<end])
+    }
+}
+
+/// Fixed 1 s (64 KB) immutable chunks prevent full-buffer CoW copies on the audio tap thread
+/// and avoid doubling allocations as a recording grows up to 120 s.
+struct CaptureSampleBuffer {
+    static let chunkSamples = 16_000
+    private var sealed: [[Float]] = []
+    private var tail: [Float] = []
+    private(set) var count = 0
+
+    mutating func reset(reserveFirstChunk: Bool, maxSamples: Int) {
+        sealed.removeAll(keepingCapacity: false)
+        tail.removeAll(keepingCapacity: false)
+        count = 0
+        if reserveFirstChunk {
+            let maxChunks = max(1, (maxSamples + Self.chunkSamples - 1) / Self.chunkSamples)
+            sealed.reserveCapacity(maxChunks)
+            tail.reserveCapacity(Self.chunkSamples)
+        }
+    }
+
+    mutating func append(_ buffer: UnsafeBufferPointer<Float>, limit: Int) {
+        let remaining = limit - count
+        guard remaining > 0, let base = buffer.baseAddress else { return }
+        var copied = 0
+        let toCopy = min(buffer.count, remaining)
+        while copied < toCopy {
+            if tail.isEmpty && tail.capacity < Self.chunkSamples {
+                tail.reserveCapacity(Self.chunkSamples)
+            }
+            let space = Self.chunkSamples - tail.count
+            let take = min(space, toCopy - copied)
+            tail.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: copied), count: take))
+            copied += take
+            count += take
+            if tail.count == Self.chunkSamples {
+                let full = tail
+                tail = []
+                sealed.append(full)
+            }
+        }
+    }
+
+    /// Returns immutable references to full chunks plus a copy of only the overlapping active
+    /// tail (<= 64 KB), so callers never share a CoW reference with the tap thread.
+    func slice(in range: Range<Int>) -> AudioChunkSlice {
+        let lo = max(0, min(count, range.lowerBound))
+        let hi = max(lo, min(count, range.upperBound))
+        guard lo < hi else { return .empty }
+
+        let firstChunk = lo / Self.chunkSamples
+        let lastChunk = (hi - 1) / Self.chunkSamples
+        var pieces: [ArraySlice<Float>] = []
+        pieces.reserveCapacity(lastChunk - firstChunk + 1)
+
+        var chunkIdx = firstChunk
+        while chunkIdx < sealed.count {
+            let chunkStart = chunkIdx * Self.chunkSamples
+            if chunkStart >= hi { break }
+            let localStart = max(0, lo - chunkStart)
+            let localEnd = min(Self.chunkSamples, hi - chunkStart)
+            if localStart < localEnd {
+                pieces.append(sealed[chunkIdx][localStart..<localEnd])
+            }
+            chunkIdx += 1
+        }
+
+        let tailStart = sealed.count * Self.chunkSamples
+        if hi > tailStart {
+            let localStart = max(0, lo - tailStart)
+            let localEnd = min(tail.count, hi - tailStart)
+            if localStart < localEnd {
+                var tailCopy: [Float] = []
+                tailCopy.reserveCapacity(localEnd - localStart)
+                tailCopy.append(contentsOf: tail[localStart..<localEnd])
+                pieces.append(tailCopy[...])
+            }
+        }
+        return AudioChunkSlice(pieces: pieces)
+    }
+
+    mutating func drain() -> AudioChunkSlice {
+        let oldSealed = sealed
+        let oldTail = tail
+        sealed = []
+        tail = []
+        count = 0
+        guard !oldSealed.isEmpty || !oldTail.isEmpty else { return .empty }
+        var pieces: [ArraySlice<Float>] = []
+        pieces.reserveCapacity(oldSealed.count + (oldTail.isEmpty ? 0 : 1))
+        for chunk in oldSealed {
+            pieces.append(chunk[...])
+        }
+        if !oldTail.isEmpty {
+            pieces.append(oldTail[...])
+        }
+        return AudioChunkSlice(pieces: pieces)
     }
 }

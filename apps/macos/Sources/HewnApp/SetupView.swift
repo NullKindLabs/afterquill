@@ -162,15 +162,27 @@ struct SetupView: View {
 
             VStack(spacing: 0) {
                 rule
-                gestureRow("Hold ⌥ Option", "Speak, then release to paste.")
+                gestureRow("Hold ⌥ Option", "Speak, then release to insert.")
                 rule
                 gestureRow("Double-tap ⌥ Option", "Talk hands-free. Tap once more to finish.")
                 rule
                 gestureRow("Esc", "Cancel the recording.")
                 rule
+                gestureRow("Local history", onboardingHistoryDetail)
+                rule
             }
         }
         .padding(.top, 20)
+    }
+
+    private var onboardingHistoryDetail: String {
+        if state.settingsReadFailed {
+            return "Your existing settings file could not be read, so history stays off and settings are left unchanged."
+        }
+        if state.appSettingsMigration?.saveHistoryNeedsChoice == true && !state.appSettings.saveHistory {
+            return "This profile had no saved history choice, so history stays off until you choose in Settings → Privacy. Audio is never saved."
+        }
+        return "New Mac setups save transcript text and source app locally for 7 days. Audio is never saved. Turn it off anytime in Settings → Privacy (turning it off deletes saved history)."
     }
 
     private func gestureRow(_ gesture: String, _ result: String) -> some View {
@@ -213,7 +225,7 @@ struct SetupView: View {
             permissionRow(
                 icon: "hand.point.up.left",
                 title: "Accessibility",
-                detail: "Verifies the focused field and caret before pasting once. Without it, Afterquill copies the transcript for manual ⌘V.",
+                detail: "Verifies the focused field and caret before inserting once. Without it, your clipboard stays unchanged unless Copy dictation to clipboard is turned on; copy drafts anytime from Dictation or Review.",
                 statusText: state.permissions.accessibility ? "Granted" : "Off",
                 isGranted: state.permissions.accessibility,
                 primaryTitle: state.permissions.accessibility ? nil : "Allow Accessibility",
@@ -325,7 +337,7 @@ struct SetupView: View {
                 rule
                 HStack(spacing: 14) {
                     KeyCap(text: "⌥ Option")
-                    Text("Hold to speak, release to paste")
+                    Text("Hold to speak, release to insert")
                         .font(.system(size: 13.5))
                     Spacer()
                     Label(

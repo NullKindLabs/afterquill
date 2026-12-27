@@ -1018,7 +1018,7 @@ do {
 
     // Idle AudioRecorder cancel/stop/reads never touch mic or retain audio.
     recorder.cancel()
-    expect(recorder.stopCaptureChunks().isEmpty, "idle stopCaptureChunks is empty")
+    expect(recorder.stopCapture().isEmpty, "idle stopCapture is empty")
     expect(recorder.audio(from: 0).isEmpty, "idle audio(from: 0) is empty")
     expect(recorder.audio(from: 10_000).isEmpty, "idle audio(from: 10_000) is empty")
     expect(recorder.nextStableSegmentEnd(after: 0) == nil, "idle nextStableSegmentEnd is nil")

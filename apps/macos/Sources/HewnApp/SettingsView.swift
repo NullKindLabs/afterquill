@@ -9,64 +9,29 @@ struct SettingsView: View {
     @State private var newOverrideLang: SpokenLanguage? = nil
     @State private var newOverrideOutputMode: OutputMode? = nil
     @AppStorage("afterquill.reviewBeforeInsert") private var reviewBeforeInsert = false
-    @AppStorage(PromptPanel.enabledKey) private var promptEnabled = true
-    @AppStorage("hewn.recordingStartSound") private var recordingStartSound = true
-    @AppStorage(AudioInputDevices.defaultsKey) private var preferredMicrophoneUID = ""
-    @State private var inputDevices: [AudioInputDevice] = []
-    @State private var bluetoothDefaultMic = false
     @State private var showAppOverrides = false
-    @State private var compactTabs = false
     @State private var newGlossaryTerm = ""
     @State private var newGlossaryNote = ""
     @State private var showClearHistoryConfirmation = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                ForEach(AppState.SettingsTab.allCases) { tab in
-                    Button {
-                        state.settingsTab = tab
-                    } label: {
-                        tabLabel(tab)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .font(.system(size: 12.5, weight: state.settingsTab == tab ? .semibold : .regular))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
-                            .background { if state.settingsTab == tab { GlassLens() } }
+        Group {
+            if let section = state.settingsSection {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        switch section {
+                        case .languages: languagesTab
+                        case .models: modelsTab
+                        case .appearance: appearanceTab
+                        case .privacy: privacyTab
+                        }
                     }
-                    .buttonStyle(QuillControlStyle())
-                    .accessibilityLabel(tab.title)
-                    .accessibilityAddTraits(state.settingsTab == tab ? .isSelected : [])
+                    .frame(maxWidth: 780, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .background(
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { compactTabs = proxy.size.width < 640 }
-                        .onChange(of: proxy.size.width) { compactTabs = $0 < 640 }
-                }
-            )
-
-            Divider().opacity(0.45)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    switch state.settingsTab {
-                    case .dictation: dictationTab
-                    case .languages: languagesTab
-                    case .models: modelsTab
-                    case .appearance: appearanceTab
-                    case .privacy: privacyTab
-                    }
-                }
-                .frame(maxWidth: 780, alignment: .leading)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
+                .id(section)
             }
         }
         .alert("Clear all dictation history?", isPresented: $showClearHistoryConfirmation) {
@@ -77,215 +42,7 @@ struct SettingsView: View {
         }
     }
 
-    /// Five icon-and-title tabs do not fit the minimum window width, so narrow windows drop icons.
-    @ViewBuilder
-    private func tabLabel(_ tab: AppState.SettingsTab) -> some View {
-        if compactTabs {
-            Text(tab.title)
-        } else {
-            Label(tab.title, systemImage: tab.systemImage)
-        }
-    }
-
-    // MARK: - Dictation
-
-    private var dictationTab: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Dictation").font(.system(size: 24, weight: .semibold))
-            GlassCard {
-                HStack(spacing: 14) {
-                    KeyCap(text: "⌥ Option")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Push-to-talk shortcut")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("Hold Option on its own to talk and release to paste once. Two quick clean taps lock hands-free recording until one more clean tap finishes or Esc cancels. Option combinations pass through.")
-                            .font(.system(size: 12.5))
-                            .quietInk()
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                    if state.hotkeyActive {
-                        StatusBadge(text: "Active", tone: .ok)
-                    } else {
-                        HewnPrimaryButton("Enable Option shortcut") {
-                            state.enableOptionShortcut()
-                        }
-                        .controlSize(.small)
-                    }
-                }
-            }
-
-            GlassCard {
-                Toggle(isOn: $promptEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Make your prompts ambitious").font(.system(size: 13.5, weight: .semibold))
-                        Text("Show Prompt after pasting. Click it to sharpen your draft before you send it.")
-                            .font(.system(size: 12)).quietInk().fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .onChange(of: promptEnabled) { if !$0 { state.promptPanel.dismiss() } }
-            }
-
-            GlassCard {
-                Toggle(isOn: $recordingStartSound) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Recording start sound")
-                            .font(.system(size: 13.5, weight: .semibold))
-                        Text("Play a short sound when dictation starts so you know Afterquill is listening.")
-                            .font(.system(size: 12))
-                            .quietInk()
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Microphone")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text(microphoneHelpText)
-                                .font(.system(size: 12))
-                                .quietInk()
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        HStack(spacing: 6) {
-                            Picker("Microphone", selection: Binding(
-                                get: { preferredMicrophoneUID },
-                                set: { uid in
-                                    preferredMicrophoneUID = uid
-                                    state.setPreferredMicrophoneUID(uid)
-                                }
-                            )) {
-                                Text("System default").tag("")
-                                ForEach(inputDevices) { device in
-                                    Text(device.displayLabel).tag(device.uid)
-                                }
-                                if !preferredMicrophoneUID.isEmpty && !inputDevices.contains(where: { $0.uid == preferredMicrophoneUID }) {
-                                    Text("Disconnected device").tag(preferredMicrophoneUID)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(minWidth: 190, maxWidth: 260)
-
-                            Button {
-                                refreshInputDevices()
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .help("Refresh microphones")
-                            .accessibilityLabel("Refresh microphones")
-                        }
-                    }
-                }
-                .onAppear { refreshInputDevices() }
-            }
-
-            GlassCard {
-                Toggle(isOn: Binding(
-                    get: { state.appSettings.rewriteEnabled },
-                    set: { enabled in
-                        var next = state.appSettings
-                        next.rewriteEnabled = enabled
-                        state.saveAppSettings(next)
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Optional local rewrites")
-                            .font(.system(size: 13.5, weight: .semibold))
-                        Text("When enabled with a local rewrite model, Review always opens so you can inspect changes before inserting.")
-                            .font(.system(size: 12))
-                            .quietInk()
-                    }
-                }
-            }
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Clipboard behavior")
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text("Afterquill writes the transcript to the clipboard once to paste and does not automatically restore your previous clipboard, preventing races with newer copies. Explicit Copy in Dictation or Review writes once on demand.")
-                        .font(.system(size: 12.5))
-                        .quietInk()
-                }
-            }
-
-            GlassCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle(isOn: Binding(
-                        get: { state.appSettings.warmSpeechHelper },
-                        set: { state.setWarmSpeechHelper($0) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Warm speech helper (experimental)")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text("Keeps the local speech model loaded between dictations to reduce release-to-text time. On by default. It uses the same pinned whisper.cpp build and weights and falls back once to whisper-cli on failure.")
-                                .font(.system(size: 12))
-                                .quietInk()
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .disabled(state.speechModelInstalled == nil)
-
-                    if state.appSettings.warmSpeechHelper {
-                        Divider().opacity(0.45)
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Keep model loaded")
-                                    .font(.system(size: 13, weight: .medium))
-                                Text("By default, the model stays loaded after dictation until memory pressure, a model change, or quit. Choose a timer to free memory sooner.")
-                                    .font(.system(size: 11.5))
-                                    .quietInk()
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer()
-                            Picker("Keep model loaded", selection: Binding(
-                                get: { state.appSettings.effectiveWarmHelperIdleSecs },
-                                set: { state.setWarmHelperIdleSecs($0) }
-                            )) {
-                                Text("Until memory pressure").tag(0)
-                                Text("30 seconds").tag(30)
-                                Text("90 seconds").tag(90)
-                                Text("5 minutes").tag(300)
-                            }
-                            .labelsHidden()
-                            .fixedSize()
-                        }
-                        .disabled(state.speechModelInstalled == nil)
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Languages
-
-    private var microphoneHelpText: String {
-        let selected = inputDevices.first { $0.uid == preferredMicrophoneUID }
-        let hasBuiltIn = inputDevices.contains { $0.isBuiltIn }
-        if !preferredMicrophoneUID.isEmpty && selected == nil {
-            return "Selected microphone is disconnected — using System default until it reconnects."
-        }
-        if selected?.isBuiltIn == true {
-            return "Using your Built-in mic — Bluetooth headphones stay in stereo playback without switching delay."
-        }
-        if bluetoothDefaultMic && preferredMicrophoneUID.isEmpty {
-            return hasBuiltIn
-                ? "Bluetooth is your system mic — pick your Built-in mic to keep headphone playback clear and avoid switching delay."
-                : "Bluetooth is your system mic — pick a wired or USB mic to keep headphone playback clear and avoid switching delay."
-        }
-        return hasBuiltIn
-            ? "Pick your Built-in mic to keep Bluetooth headphones in stereo playback without switching delay."
-            : "Choose which microphone Afterquill uses for dictation."
-    }
-
-    private func refreshInputDevices() {
-        let devices = AudioInputDevices.available()
-        inputDevices = devices
-        bluetoothDefaultMic = AudioInputDevices.isBluetoothDefault(in: devices)
-    }
 
     private func saveOutputToggle(_ toggle: OutputModeToggle, _ isOn: Bool) {
         let next = applyingOutputModeToggle(state.preferences, toggle: toggle, isOn: isOn)
@@ -317,8 +74,7 @@ struct SettingsView: View {
         let ink = accent.palette(isDark: colorScheme == .dark).primaryFill
 
         return VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Languages").font(.system(size: 24, weight: .semibold))
+            SettingsPageHeader("Languages") {
                 Text(languageSummary(spoken: spoken, mode: mode))
                     .font(.system(size: 16.5, design: .serif))
                     .quietInk()
@@ -337,7 +93,7 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer()
-                        Button("Open local models") { state.settingsTab = .models }
+                        Button("Open local models") { state.selectDestination(.models) }
                             .controlSize(.small)
                     }
                 }
@@ -386,8 +142,6 @@ struct SettingsView: View {
 
                 if state.isEnglishOnly {
                     languageNote(parakeetLanguageNote)
-                    Button("Open local models") { state.settingsTab = .models }
-                        .controlSize(.small)
                 } else if spoken == .auto {
                     languageNote(
                         "If Auto guesses wrong, choose your language above."
@@ -422,7 +176,7 @@ struct SettingsView: View {
                     .quietInk()
                     .fixedSize(horizontal: false, vertical: true)
                 if needsModel {
-                    Button("Open local models") { state.settingsTab = .models }
+                    Button("Open local models") { state.selectDestination(.models) }
                         .controlSize(.small)
                 }
             }
@@ -600,8 +354,7 @@ struct SettingsView: View {
 
     private var modelsTab: some View {
         VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Local models").font(.system(size: 24, weight: .semibold))
+            SettingsPageHeader("Local models") {
                 SpeechSummaryText(markdown: state.speechStatus.summary)
             }
 
@@ -617,7 +370,7 @@ struct SettingsView: View {
 
     private var appearanceTab: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Appearance").font(.system(size: 24, weight: .semibold))
+            SettingsPageHeader("Appearance")
 
             GlassCard { StudioPicker(state: state) }
 
@@ -649,7 +402,7 @@ struct SettingsView: View {
 
     private var privacyTab: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Privacy").font(.system(size: 24, weight: .semibold))
+            SettingsPageHeader("Privacy")
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 8) {
@@ -665,6 +418,44 @@ struct SettingsView: View {
                 }
             }
 
+            if state.settingsReadFailed {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Existing settings file could not be read")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("History stays off and changes won’t overwrite your existing settings file or delete saved history. Fix or remove the unreadable file in the local data folder above, then relaunch Afterquill.")
+                            .font(.system(size: 12))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if !state.settingsReadFailed,
+               state.appSettingsMigration?.saveHistoryNeedsChoice == true,
+               !state.appSettings.saveHistory {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Choose whether to save local history")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("This profile has no saved history choice. History stays off until you choose. Turning it on saves transcript text and source app (never audio) on this Mac for 7 days.")
+                            .font(.system(size: 12))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            HewnPrimaryButton("Turn on 7-day history") {
+                                state.setSaveHistory(true)
+                            }
+                            .controlSize(.small)
+                            Button("Keep history off") {
+                                state.acknowledgeLegacyHistoryOff()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle(isOn: Binding(
@@ -674,12 +465,13 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Save local dictation history")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("Opt-in and stored only on this Mac: transcript text and source app, never audio. Turning this off deletes saved history.")
+                            Text("When enabled, this Mac stores transcripts and source app names for 7 days by default. Audio is never saved in history. Turning this off deletes saved history and does not enable automatic clipboard copying.")
                                 .font(.system(size: 12))
                                 .quietInk()
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    .disabled(state.settingsReadFailed)
                     if state.appSettings.saveHistory {
                         HStack(spacing: 12) {
                             Text("Retention")
@@ -696,8 +488,9 @@ struct SettingsView: View {
                             .labelsHidden()
                             .frame(maxWidth: 220)
                             Spacer()
-                            Button("Open History") { state.destination = .history }
-                                .controlSize(.small)
+                            Text("View entries in History")
+                                .font(.system(size: 12))
+                                .quietInk()
                         }
                         Text(state.appSettings.effectiveHistoryRetention == .sevenDays
                              ? "Entries older than seven days are removed automatically."

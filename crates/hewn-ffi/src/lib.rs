@@ -36,9 +36,9 @@ use hewn_runtime::models::{
 use hewn_runtime::paths::HewnPaths;
 use hewn_runtime::store::{
     append_history_entry, delete_history, delete_history_entry_report, load_app_settings,
-    load_glossary, load_history_with_settings_report, load_overrides, load_preferences, now_unix,
-    prune_history_by_retention, reset_app_override, save_app_settings, save_glossary,
-    save_preferences, set_app_override,
+    load_app_settings_report, load_glossary, load_history_with_settings_report, load_overrides,
+    load_preferences, now_unix, prune_history_by_retention, reset_app_override, save_app_settings,
+    save_glossary, save_preferences, set_app_override,
 };
 use hewn_runtime::speech_helper::{
     WarmSpeechManager, HELPER_BIN, HELPER_IDLE_TIMEOUT, HELPER_PREPARE_TIMEOUT,
@@ -355,6 +355,20 @@ fn err_json(msg: impl Into<String>) -> *mut c_char {
     to_c_string(json!({ "ok": false, "error": msg.into() }).to_string())
 }
 
+fn load_app_settings_fail_closed(paths: &HewnPaths) -> AppSettings {
+    match load_app_settings(paths) {
+        Ok(settings) => settings,
+        Err(_) => {
+            let mut settings = AppSettings::default();
+            // Fail closed on unreadable or newer-schema settings files so history is never
+            // silently enabled, exposed, or purged.
+            settings.save_history = false;
+            settings.history_retention = None;
+            settings
+        }
+    }
+}
+
 fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, String> {
     match method {
         "bootstrap" => {
@@ -362,7 +376,18 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             let _ = cleanup_stale_files(&handle.paths.tmp_dir());
             let prefs = load_preferences(&handle.paths).unwrap_or_default();
             let overrides = load_overrides(&handle.paths).unwrap_or_default();
-            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            let (settings, settings_migration) = match load_app_settings_report(&handle.paths) {
+                Ok(loaded) => {
+                    let migration = loaded.migration();
+                    (loaded.settings, Some(migration))
+                }
+                Err(_) => {
+                    let mut fallback = AppSettings::default();
+                    fallback.save_history = false;
+                    fallback.history_retention = None;
+                    (fallback, None)
+                }
+            };
             let glossary = load_glossary(&handle.paths).unwrap_or_default();
             let history = {
                 let _guard = lock_history(handle)?;
@@ -399,6 +424,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                 "preferences": prefs,
                 "overrides": overrides,
                 "appSettings": settings,
+                "appSettingsMigration": settings_migration,
                 "glossary": glossary,
                 "history": history,
                 "catalog": {
@@ -422,7 +448,11 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
         "save_app_settings" => {
             let mut settings: AppSettings = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let _history_guard = lock_history(handle)?;
-            let previous = load_app_settings(&handle.paths).unwrap_or_default();
+            // Refuse to overwrite an unreadable or newer-schema app-settings.json file (and
+            // never risk deleting history against unknown persisted state).
+            let previous = load_app_settings_report(&handle.paths)
+                .map_err(|e| format!("refusing to overwrite unreadable or newer settings: {e}"))?
+                .settings;
             // Any fresh opt-in (off -> on) defaults to seven-day retention, even for callers
             // that do not explicitly set historyRetention. Existing opted-in records without
             // an explicit choice remain legacy KeepAll.
@@ -519,7 +549,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
 
         "history_state" => {
             let _guard = lock_history(handle)?;
-            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            let settings = load_app_settings_fail_closed(&handle.paths);
             let (entries, changed) =
                 load_history_with_settings_report(&handle.paths, &settings, now_unix())
                     .map_err(|e| e.to_string())?;
@@ -535,7 +565,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
 
         "list_history" => {
             let _guard = lock_history(handle)?;
-            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            let settings = load_app_settings_fail_closed(&handle.paths);
             let (entries, changed) =
                 load_history_with_settings_report(&handle.paths, &settings, now_unix())
                     .map_err(|e| e.to_string())?;
@@ -547,7 +577,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
 
         "append_history" => {
             let _guard = lock_history(handle)?;
-            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            let settings = load_app_settings_fail_closed(&handle.paths);
             if !settings.save_history {
                 return Ok(json!([]));
             }
@@ -596,7 +626,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                 .and_then(Value::as_str)
                 .ok_or("missing history entry id")?;
             let _guard = lock_history(handle)?;
-            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            let settings = load_app_settings_fail_closed(&handle.paths);
             let (entries, changed) =
                 delete_history_entry_report(&handle.paths, id).map_err(|e| e.to_string())?;
             if changed {
@@ -2079,5 +2109,196 @@ esac
         assert!(dispatch(&handle, "set_speech_helper_idle_paused", json!({"paused": "yes"})).is_err());
         drop(handle);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffi_bootstrap_and_save_app_settings_preserve_legacy_and_explicit_preferences() {
+        use hewn_runtime::store::{save_history, HistoryEntry};
+
+        // Fresh profile: no files written on bootstrap; platform defaults surfaced accurately.
+        let (fresh_handle, fresh_root) = history_test_handle("migration-fresh");
+        let boot = dispatch(&fresh_handle, "bootstrap", json!({})).unwrap();
+        assert!(!fresh_handle.paths.app_settings_file().exists());
+        assert!(!fresh_handle.paths.history_file().exists());
+        assert_eq!(boot["appSettings"]["copyDictationToClipboard"], false);
+        assert_eq!(boot["appSettings"]["saveHistory"], false);
+        if cfg!(target_os = "macos") {
+            assert_eq!(boot["appSettings"]["historyRetention"], "sevenDays");
+        } else {
+            assert!(boot["appSettings"].get("historyRetention").is_none());
+        }
+        assert_eq!(
+            boot["appSettingsMigration"],
+            json!({
+                "source": "freshProfile",
+                "saveHistoryNeedsChoice": false,
+                "legacyKeepAllRetention": false,
+                "missingCopyDictationToClipboard": false,
+            })
+        );
+        drop(fresh_handle);
+        let _ = std::fs::remove_dir_all(&fresh_root);
+
+        // Legacy missing saveHistory stays off, reports saveHistoryNeedsChoice, never rewrites
+        // app-settings.json or history.json, and toggling clipboard leaves saveHistory off.
+        let (missing_handle, missing_root) = history_test_handle("migration-missing");
+        let missing_raw = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"shortcut":"Option"}"#;
+        std::fs::write(missing_handle.paths.app_settings_file(), missing_raw).unwrap();
+        save_history(
+            &missing_handle.paths,
+            vec![HistoryEntry {
+                id: "stale-id".into(),
+                created_at_unix: now_unix(),
+                app_name: Some("Notes".into()),
+                text: "preexisting".into(),
+            }],
+        )
+        .unwrap();
+        let history_before = std::fs::read_to_string(missing_handle.paths.history_file()).unwrap();
+        let boot = dispatch(&missing_handle, "bootstrap", json!({})).unwrap();
+        assert_eq!(boot["appSettings"]["saveHistory"], false);
+        assert_eq!(boot["appSettings"]["copyDictationToClipboard"], false);
+        assert_eq!(boot["history"], json!([]));
+        assert_eq!(
+            boot["appSettingsMigration"],
+            json!({
+                "source": "legacyMissingSaveHistory",
+                "saveHistoryNeedsChoice": true,
+                "legacyKeepAllRetention": false,
+                "missingCopyDictationToClipboard": true,
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(missing_handle.paths.app_settings_file()).unwrap(),
+            missing_raw
+        );
+        assert_eq!(
+            std::fs::read_to_string(missing_handle.paths.history_file()).unwrap(),
+            history_before
+        );
+        let appended = dispatch(
+            &missing_handle,
+            "append_history",
+            json!({"text": "must not save", "appName": "Notes"}),
+        )
+        .unwrap();
+        assert_eq!(appended, json!([]));
+        assert_eq!(
+            std::fs::read_to_string(missing_handle.paths.history_file()).unwrap(),
+            history_before
+        );
+        let mut next_settings = boot["appSettings"].clone();
+        next_settings["copyDictationToClipboard"] = json!(true);
+        let saved = dispatch(&missing_handle, "save_app_settings", next_settings).unwrap();
+        assert_eq!(saved["saveHistory"], false);
+        assert_eq!(saved["copyDictationToClipboard"], true);
+        assert_eq!(
+            std::fs::read_to_string(missing_handle.paths.history_file()).unwrap(),
+            history_before
+        );
+        drop(missing_handle);
+        let _ = std::fs::remove_dir_all(&missing_root);
+
+        // Legacy explicit false stays off without saveHistoryNeedsChoice.
+        let (false_handle, false_root) = history_test_handle("migration-false");
+        let false_raw = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":false,"shortcut":"Option"}"#;
+        std::fs::write(false_handle.paths.app_settings_file(), false_raw).unwrap();
+        let boot = dispatch(&false_handle, "bootstrap", json!({})).unwrap();
+        assert_eq!(boot["appSettings"]["saveHistory"], false);
+        assert_eq!(boot["appSettings"]["copyDictationToClipboard"], false);
+        assert_eq!(
+            boot["appSettingsMigration"],
+            json!({
+                "source": "existingExplicit",
+                "saveHistoryNeedsChoice": false,
+                "legacyKeepAllRetention": false,
+                "missingCopyDictationToClipboard": true,
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(false_handle.paths.app_settings_file()).unwrap(),
+            false_raw
+        );
+        drop(false_handle);
+        let _ = std::fs::remove_dir_all(&false_root);
+
+        // Legacy explicit true without historyRetention keeps KeepAll even after toggling
+        // copyDictationToClipboard on.
+        let (true_handle, true_root) = history_test_handle("migration-true");
+        let true_raw = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"shortcut":"Option"}"#;
+        std::fs::write(true_handle.paths.app_settings_file(), true_raw).unwrap();
+        save_history(
+            &true_handle.paths,
+            vec![HistoryEntry {
+                id: "old-id".into(),
+                created_at_unix: now_unix().saturating_sub(14 * 24 * 60 * 60),
+                app_name: Some("TextEdit".into()),
+                text: "keep legacy".into(),
+            }],
+        )
+        .unwrap();
+        let boot = dispatch(&true_handle, "bootstrap", json!({})).unwrap();
+        assert_eq!(boot["appSettings"]["saveHistory"], true);
+        assert!(boot["appSettings"].get("historyRetention").is_none());
+        assert_eq!(boot["appSettings"]["copyDictationToClipboard"], false);
+        assert_eq!(boot["history"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["history"][0]["text"], "keep legacy");
+        assert_eq!(
+            boot["appSettingsMigration"],
+            json!({
+                "source": "existingExplicit",
+                "saveHistoryNeedsChoice": false,
+                "legacyKeepAllRetention": true,
+                "missingCopyDictationToClipboard": true,
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(true_handle.paths.app_settings_file()).unwrap(),
+            true_raw
+        );
+        let mut toggle_copy = boot["appSettings"].clone();
+        toggle_copy["copyDictationToClipboard"] = json!(true);
+        let saved = dispatch(&true_handle, "save_app_settings", toggle_copy).unwrap();
+        assert_eq!(saved["saveHistory"], true);
+        assert!(saved.get("historyRetention").is_none());
+        assert_eq!(saved["copyDictationToClipboard"], true);
+        assert_eq!(dispatch(&true_handle, "list_history", json!({})).unwrap().as_array().unwrap().len(), 1);
+        // Disabling history deletes history.json and keeps copyDictationToClipboard unchanged.
+        let mut turn_off = saved.clone();
+        turn_off["saveHistory"] = json!(false);
+        let saved_off = dispatch(&true_handle, "save_app_settings", turn_off).unwrap();
+        assert_eq!(saved_off["saveHistory"], false);
+        assert_eq!(saved_off["copyDictationToClipboard"], true);
+        assert!(!true_handle.paths.history_file().exists());
+        drop(true_handle);
+        let _ = std::fs::remove_dir_all(&true_root);
+
+        // Unreadable/future-schema settings fail closed for history in bootstrap and append_history,
+        // and save_app_settings refuses to overwrite the file.
+        let (future_handle, future_root) = history_test_handle("migration-future");
+        let future_raw = r#"{"schemaVersion":9,"saveHistory":true}"#;
+        std::fs::write(future_handle.paths.app_settings_file(), future_raw).unwrap();
+        let boot = dispatch(&future_handle, "bootstrap", json!({})).unwrap();
+        assert_eq!(boot["appSettings"]["saveHistory"], false);
+        assert_eq!(boot["history"], json!([]));
+        assert!(boot["appSettingsMigration"].is_null());
+        assert_eq!(
+            dispatch(&future_handle, "append_history", json!({"text": "nope"})).unwrap(),
+            json!([])
+        );
+        let err = dispatch(
+            &future_handle,
+            "save_app_settings",
+            json!({"schemaVersion":1,"saveHistory":false,"copyDictationToClipboard":true}),
+        )
+        .unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(future_handle.paths.app_settings_file()).unwrap(),
+            future_raw
+        );
+        assert!(!future_handle.paths.history_file().exists());
+        drop(future_handle);
+        let _ = std::fs::remove_dir_all(&future_root);
     }
 }

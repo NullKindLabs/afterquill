@@ -1,6 +1,7 @@
 import AudioToolbox
 import AVFoundation
 import CoreAudio
+import Dispatch
 import Foundation
 #if canImport(HewnAudioShim)
 import HewnAudioShim
@@ -13,6 +14,7 @@ struct AudioInputDevice: Identifiable, Equatable, Sendable {
     let name: String
     let isBuiltIn: Bool
     let isBluetooth: Bool
+    let transport: AudioInputTransport
 
     var id: String { uid }
 
@@ -21,32 +23,38 @@ struct AudioInputDevice: Identifiable, Equatable, Sendable {
         if isBluetooth { return "\(name) (Bluetooth)" }
         return name
     }
+
+    init(
+        uid: String,
+        deviceID: AudioDeviceID,
+        name: String,
+        isBuiltIn: Bool,
+        isBluetooth: Bool,
+        transport: AudioInputTransport? = nil
+    ) {
+        self.uid = uid
+        self.deviceID = deviceID
+        self.name = name
+        self.isBuiltIn = isBuiltIn
+        self.isBluetooth = isBluetooth
+        if let transport {
+            self.transport = transport
+        } else if isBuiltIn {
+            self.transport = .builtIn
+        } else if isBluetooth {
+            self.transport = .bluetooth
+        } else {
+            self.transport = .unknown
+        }
+    }
 }
 
 enum AudioInputDevices {
     static let defaultsKey = "hewn.preferredMicrophoneUID"
 
     static func available() -> [AudioInputDevice] {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size
-        ) == noErr, size > 0 else {
-            return []
-        }
-        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
-        var ids = Array(repeating: AudioDeviceID(0), count: count)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids
-        ) == noErr else {
-            return []
-        }
         var result: [AudioInputDevice] = []
-        for id in ids where hasInputChannels(id) {
+        for id in allDeviceIDs() where hasInputChannels(id) {
             guard let uid = stringProperty(id, selector: kAudioDevicePropertyDeviceUID),
                   !uid.isEmpty,
                   let name = stringProperty(id, selector: kAudioObjectPropertyName),
@@ -55,20 +63,66 @@ enum AudioInputDevices {
                   !name.hasPrefix("CADefaultDeviceAggregate") else {
                 continue
             }
-            let transport = transportType(id)
+            let transport = transport(forRawType: transportType(id))
             result.append(AudioInputDevice(
                 uid: uid,
                 deviceID: id,
                 name: name,
-                isBuiltIn: transport == kAudioDeviceTransportTypeBuiltIn,
-                isBluetooth: transport == kAudioDeviceTransportTypeBluetooth
-                    || transport == kAudioDeviceTransportTypeBluetoothLE
+                isBuiltIn: transport == .builtIn,
+                isBluetooth: transport == .bluetooth,
+                transport: transport
             ))
         }
         return result.sorted { lhs, rhs in
             if lhs.isBuiltIn != rhs.isBuiltIn { return lhs.isBuiltIn }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    static func builtInDevice(in devices: [AudioInputDevice] = available()) -> AudioInputDevice? {
+        devices.first { $0.isBuiltIn }
+    }
+
+    static func resolvedDevices() -> [AudioResolvedDevice] {
+        let defaultID = defaultInputDeviceID()
+        return available().map { device in
+            AudioResolvedDevice(
+                deviceID: device.deviceID,
+                transport: device.transport,
+                hasInputChannels: true,
+                isDefaultInput: device.deviceID == defaultID
+            )
+        }
+    }
+
+    static func defaultResolvedInputDevice() -> AudioResolvedDevice? {
+        guard let id = defaultInputDeviceID() else { return nil }
+        return AudioResolvedDevice(
+            deviceID: id,
+            transport: transport(forRawType: transportType(id)),
+            hasInputChannels: hasInputChannels(id),
+            isDefaultInput: true
+        )
+    }
+
+    /// Resolves a device UID even if it has zero input channels so the session controller can
+    /// distinguish `.noInputChannels` from `.deviceUnavailable`.
+    static func resolvedDevice(uid: String) -> AudioResolvedDevice? {
+        guard !uid.isEmpty else { return nil }
+        let defaultID = defaultInputDeviceID()
+        for id in allDeviceIDs() {
+            guard let deviceUID = stringProperty(id, selector: kAudioDevicePropertyDeviceUID),
+                  deviceUID == uid else {
+                continue
+            }
+            return AudioResolvedDevice(
+                deviceID: id,
+                transport: transport(forRawType: transportType(id)),
+                hasInputChannels: hasInputChannels(id),
+                isDefaultInput: id == defaultID
+            )
+        }
+        return nil
     }
 
     static func defaultInputDeviceID() -> AudioDeviceID? {
@@ -102,6 +156,29 @@ enum AudioInputDevices {
         return devices.first { $0.deviceID == defaultID }?.isBluetooth ?? false
     }
 
+    static func transport(forDeviceID deviceID: AudioDeviceID) -> AudioInputTransport {
+        transport(forRawType: transportType(deviceID))
+    }
+
+    static func transport(forRawType value: UInt32) -> AudioInputTransport {
+        switch value {
+        case kAudioDeviceTransportTypeBuiltIn:
+            return .builtIn
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return .bluetooth
+        case kAudioDeviceTransportTypeUSB:
+            return .usb
+        case kAudioDeviceTransportTypeAggregate:
+            return .aggregate
+        case kAudioDeviceTransportTypeVirtual:
+            return .virtual
+        case 0:
+            return .unknown
+        default:
+            return .other
+        }
+    }
+
     /// Reads the live hardware input stream format directly from the AudioUnit because
     /// `AVAudioInputNode.outputFormat(forBus: 0)` can stay stale after switching devices.
     static func inputHardwareFormat(for inputNode: AVAudioInputNode) -> AVAudioFormat? {
@@ -117,11 +194,29 @@ enum AudioInputDevices {
             &size
         )
         guard status == noErr,
+              asbd.mSampleRate.isFinite,
               asbd.mSampleRate > 0,
               asbd.mChannelsPerFrame > 0 else {
             return nil
         }
         return AVAudioFormat(streamDescription: &asbd)
+    }
+
+    /// Reads back the AudioDeviceID currently bound to the input AudioUnit.
+    static func effectiveDeviceID(for inputNode: AVAudioInputNode) -> AudioDeviceID? {
+        guard let audioUnit = inputNode.audioUnit else { return nil }
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioUnitGetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            &size
+        )
+        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        return deviceID
     }
 
     @discardableResult
@@ -136,6 +231,28 @@ enum AudioInputDevices {
             &id,
             UInt32(MemoryLayout<AudioDeviceID>.size)
         )
+    }
+
+    private static func allDeviceIDs() -> [AudioDeviceID] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size
+        ) == noErr, size > 0 else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = Array(repeating: AudioDeviceID(0), count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids
+        ) == noErr else {
+            return []
+        }
+        return ids
     }
 
     private static func hasInputChannels(_ deviceID: AudioDeviceID) -> Bool {
@@ -190,7 +307,22 @@ enum AudioInputDevices {
     }
 }
 
+/// Read-only CoreAudio enumeration snapshot. Run `discover()` off the main actor.
+struct AudioInputDeviceSnapshot: Equatable, Sendable {
+    let devices: [AudioInputDevice]
+    let bluetoothDefaultMic: Bool
+
+    static func discover() -> AudioInputDeviceSnapshot {
+        let devices = AudioInputDevices.available()
+        return AudioInputDeviceSnapshot(
+            devices: devices,
+            bluetoothDefaultMic: AudioInputDevices.isBluetoothDefault(in: devices)
+        )
+    }
+}
+
 /// Runs slow audio engine teardown away from the caller.
+/// Retained for existing `RecordingSegmentsTests` compatibility.
 final class EngineTeardown: Sendable {
     private let pending = DispatchGroup()
 
@@ -206,309 +338,61 @@ final class EngineTeardown: Sendable {
     }
 }
 
-/// Captures microphone audio into a bounded 120-second 16 kHz mono Float32 buffer and writes
-/// a private 0600 temporary WAV file when stopped. RMS amplitude is emitted only while recording.
-final class AudioRecorder: @unchecked Sendable {
-    struct CaptureHealth: Sendable {
-        let isRecording: Bool
-        let isRestarting: Bool
-        let hasReceivedBuffer: Bool
-        let lastBufferTime: TimeInterval
-    }
-
-    /// Fixed 1 s (64 KB) immutable chunks prevent full-buffer CoW copies on the audio tap thread
-    /// and avoid doubling allocations as a recording grows up to 120 s.
-    struct SampleBuffer {
-        static let chunkSamples = 16_000
-        private var sealed: [[Float]] = []
-        private var tail: [Float] = []
-        private(set) var count = 0
-
-        mutating func reset(reserveFirstChunk: Bool, maxSamples: Int) {
-            sealed.removeAll(keepingCapacity: false)
-            tail.removeAll(keepingCapacity: false)
-            count = 0
-            if reserveFirstChunk {
-                let maxChunks = max(1, (maxSamples + Self.chunkSamples - 1) / Self.chunkSamples)
-                sealed.reserveCapacity(maxChunks)
-                tail.reserveCapacity(Self.chunkSamples)
-            }
-        }
-
-        mutating func append(_ buffer: UnsafeBufferPointer<Float>, limit: Int) {
-            let remaining = limit - count
-            guard remaining > 0, let base = buffer.baseAddress else { return }
-            var copied = 0
-            let toCopy = min(buffer.count, remaining)
-            while copied < toCopy {
-                if tail.isEmpty && tail.capacity < Self.chunkSamples {
-                    tail.reserveCapacity(Self.chunkSamples)
-                }
-                let space = Self.chunkSamples - tail.count
-                let take = min(space, toCopy - copied)
-                tail.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: copied), count: take))
-                copied += take
-                count += take
-                if tail.count == Self.chunkSamples {
-                    let full = tail
-                    tail = []
-                    sealed.append(full)
-                }
-            }
-        }
-
-        /// Returns immutable references to full chunks plus a copy of only the overlapping active
-        /// tail (<= 64 KB), so callers never share a CoW reference with the tap thread.
-        func slice(in range: Range<Int>) -> AudioChunkSlice {
-            let lo = max(0, min(count, range.lowerBound))
-            let hi = max(lo, min(count, range.upperBound))
-            guard lo < hi else { return .empty }
-
-            let firstChunk = lo / Self.chunkSamples
-            let lastChunk = (hi - 1) / Self.chunkSamples
-            var pieces: [ArraySlice<Float>] = []
-            pieces.reserveCapacity(lastChunk - firstChunk + 1)
-
-            var chunkIdx = firstChunk
-            while chunkIdx < sealed.count {
-                let chunkStart = chunkIdx * Self.chunkSamples
-                if chunkStart >= hi { break }
-                let localStart = max(0, lo - chunkStart)
-                let localEnd = min(Self.chunkSamples, hi - chunkStart)
-                if localStart < localEnd {
-                    pieces.append(sealed[chunkIdx][localStart..<localEnd])
-                }
-                chunkIdx += 1
-            }
-
-            let tailStart = sealed.count * Self.chunkSamples
-            if hi > tailStart {
-                let localStart = max(0, lo - tailStart)
-                let localEnd = min(tail.count, hi - tailStart)
-                if localStart < localEnd {
-                    var tailCopy: [Float] = []
-                    tailCopy.reserveCapacity(localEnd - localStart)
-                    tailCopy.append(contentsOf: tail[localStart..<localEnd])
-                    pieces.append(tailCopy[...])
-                }
-            }
-            return AudioChunkSlice(pieces: pieces)
-        }
-
-        mutating func drain() -> AudioChunkSlice {
-            let oldSealed = sealed
-            let oldTail = tail
-            sealed = []
-            tail = []
-            count = 0
-            guard !oldSealed.isEmpty || !oldTail.isEmpty else { return .empty }
-            var pieces: [ArraySlice<Float>] = []
-            pieces.reserveCapacity(oldSealed.count + (oldTail.isEmpty ? 0 : 1))
-            for chunk in oldSealed {
-                pieces.append(chunk[...])
-            }
-            if !oldTail.isEmpty {
-                pieces.append(oldTail[...])
-            }
-            return AudioChunkSlice(pieces: pieces)
-        }
-    }
-
-    private let maxDurationSeconds = 120.0
-    private let targetSampleRate = 16_000.0
-    private let maxConfigRestarts = 3
-    private let configRestartDelaySeconds = 0.2
-    private let configResetSeconds = 3.0
+/// AVAudioEngine-backed engine adapter for `AudioCaptureSessionController`.
+private final class AVAudioCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
+    private let engine = AVAudioEngine()
+    private let targetFormat: AVAudioFormat
     private let lock = NSLock()
-    private let lifecycleQueue = DispatchQueue(label: "dev.nullkind.hewn.audio.lifecycle")
-    private let teardown = EngineTeardown()
-    private var engine: AVAudioEngine?
+    private var observer: NSObjectProtocol?
     private var tapInstalled = false
-    private var samples = SampleBuffer()
-    private var recording = false
-    private var isRestarting = false
-    private var hasReceivedBuffer = false
-    private var steadyAudioStart: TimeInterval?
-    private var captureGeneration: UInt64 = 0
-    private var configRestarts = 0
-    private var lastLevelEmit: TimeInterval = 0
-    private var currentLevel: Float = 0
-    private var lastBufferUptime: TimeInterval = 0
-    private var maxDurationNotified = false
-    private var configObserver: NSObjectProtocol?
-    private var activeHardwareFormat: AVAudioFormat?
-    private var preferredDeviceUID: String?
 
-    var onLevel: (@Sendable (Float) -> Void)?
-    var onCaptureLost: (@Sendable () -> Void)?
-    var onMaxDurationReached: (@Sendable () -> Void)?
-
-    func setPreferredDeviceUID(_ uid: String?) {
-        lock.lock()
-        preferredDeviceUID = (uid?.isEmpty == true) ? nil : uid
-        lock.unlock()
+    init(targetSampleRate: Double) {
+        self.targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: targetSampleRate,
+            channels: 1,
+            interleaved: false
+        )!
     }
 
-    private let targetFormat: AVAudioFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32,
-        sampleRate: 16_000.0,
-        channels: 1,
-        interleaved: false
-    )!
-
-    func isRecording() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return recording
-    }
-
-    func latestLevel() -> Float {
-        lock.lock()
-        defer { lock.unlock() }
-        return recording ? currentLevel : 0
-    }
-
-    /// Monotonic uptime of the most recent audio buffer (or recording start before the first
-    /// buffer). Used by AppState to detect a stalled capture safely.
-    func lastBufferTime() -> TimeInterval {
-        lock.lock()
-        defer { lock.unlock() }
-        return lastBufferUptime
-    }
-
-    /// Atomic snapshot of capture state for the stall watchdog.
-    func captureHealth() -> CaptureHealth {
-        lock.lock()
-        defer { lock.unlock() }
-        return CaptureHealth(
-            isRecording: recording,
-            isRestarting: isRestarting,
-            hasReceivedBuffer: hasReceivedBuffer,
-            lastBufferTime: lastBufferUptime
-        )
-    }
-
-    func start() throws {
-        lock.lock()
-        if recording {
-            lock.unlock()
-            return
-        }
-        samples.reset(reserveFirstChunk: true, maxSamples: Int(targetSampleRate * maxDurationSeconds))
-        currentLevel = 0
-        lastLevelEmit = 0
-        maxDurationNotified = false
-        configRestarts = 0
-        isRestarting = false
-        hasReceivedBuffer = false
-        steadyAudioStart = nil
-        activeHardwareFormat = nil
-        tapInstalled = false
-        captureGeneration &+= 1
-        let generation = captureGeneration
-        let requestedUID = preferredDeviceUID
-        lock.unlock()
-
-        // The previous engine must let go of the microphone first. It almost always has by now.
-        teardown.wait(atMost: 0.5)
-        let engine = AVAudioEngine()
-        // Register before applying a device or starting so self-triggered or fast
-        // configuration-change notifications are never missed.
+    func setConfigurationChangeHandler(_ handler: @escaping @Sendable () -> Void) {
+        removeConfigurationChangeHandler()
         let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.lifecycleQueue.async { [weak self] in
-                self?.handleConfigurationChange(for: engine, generation: generation)
-            }
+        ) { _ in
+            handler()
         }
-
         lock.lock()
-        if captureGeneration != generation {
-            lock.unlock()
-            NotificationCenter.default.removeObserver(observer)
-            return
-        }
-        self.engine = engine
-        self.configObserver = observer
+        self.observer = observer
         lock.unlock()
+    }
 
-        if let device = AudioInputDevices.resolve(preferredUID: requestedUID),
-           device.deviceID != AudioInputDevices.defaultInputDeviceID() {
-            let status = AudioInputDevices.apply(deviceID: device.deviceID, to: engine.inputNode)
-            if status != noErr {
-                NSLog("Afterquill: failed to select microphone %@ (OSStatus %d); falling back to system default", device.name, status)
-            }
-        }
-
-        do {
-            try installTapAndStart(engine: engine, generation: generation)
-            let started = ProcessInfo.processInfo.systemUptime
-            var aborted = false
-            lock.lock()
-            if captureGeneration != generation || self.engine !== engine {
-                aborted = true
-            } else {
-                self.lastBufferUptime = started
-                self.recording = true
-            }
-            lock.unlock()
-            if aborted {
-                tearDown(engine: engine, observer: observer)
-            } else {
-                // Re-check once in case a Bluetooth config change fired while engine.start() was
-                // blocking (before `recording` became true). No-op when the engine is healthy.
-                lifecycleQueue.async { [weak self] in
-                    self?.handleConfigurationChange(for: engine, generation: generation)
-                }
-            }
-        } catch let error as NSError where error.domain == "HewnAudio" && error.code == 5 {
-            // Device sample rate is mid-switch right after selecting a non-default microphone.
-            // Keep the session active and let the lifecycle retry loop attach once formats align.
-            let started = ProcessInfo.processInfo.systemUptime
-            var aborted = false
-            lock.lock()
-            if captureGeneration != generation || self.engine !== engine {
-                aborted = true
-            } else {
-                self.lastBufferUptime = started
-                self.recording = true
-                self.isRestarting = true
-                self.configRestarts = 1
-            }
-            lock.unlock()
-            if aborted {
-                tearDown(engine: engine, observer: observer)
-                return
-            }
-            lifecycleQueue.asyncAfter(deadline: .now() + configRestartDelaySeconds) { [weak self] in
-                self?.attemptRestart(engine: engine, generation: generation, attempt: 1)
-            }
-        } catch {
-            lock.lock()
-            if captureGeneration == generation && self.engine === engine {
-                recording = false
-                isRestarting = false
-                samples.reset(reserveFirstChunk: false, maxSamples: 0)
-                self.engine = nil
-                self.configObserver = nil
-                self.tapInstalled = false
-                self.activeHardwareFormat = nil
-            }
-            lock.unlock()
-            tearDown(engine: engine, observer: observer)
-            throw error
+    func removeConfigurationChangeHandler() {
+        lock.lock()
+        let existing = observer
+        observer = nil
+        lock.unlock()
+        if let existing {
+            NotificationCenter.default.removeObserver(existing)
         }
     }
 
-    private func installTapAndStart(engine: AVAudioEngine, generation: UInt64) throws {
-        lock.lock()
-        let stillCurrent = captureGeneration == generation && self.engine === engine
-        lock.unlock()
-        guard stillCurrent else { return }
+    func applyInputDevice(deviceID: UInt32) -> Int32 {
+        AudioInputDevices.apply(deviceID: deviceID, to: engine.inputNode)
+    }
 
+    func effectiveInputDeviceID() -> UInt32? {
+        AudioInputDevices.effectiveDeviceID(for: engine.inputNode)
+    }
+
+    func effectiveInputTransport() -> AudioInputTransport {
+        guard let deviceID = effectiveInputDeviceID() else { return .unknown }
+        return AudioInputDevices.transport(forDeviceID: deviceID)
+    }
+
+    func inputFormat() -> AudioStreamSpec? {
         let input = engine.inputNode
         let hwFormat = AudioInputDevices.inputHardwareFormat(for: input)
         let busFormat = input.outputFormat(forBus: 0)
@@ -525,290 +409,298 @@ final class AudioRecorder: @unchecked Sendable {
         // Build the tap from the live hardware format (not the potentially stale bus format)
         // because installing the tap is what updates AVAudioInputNode's bus format after a switch.
         let source = hwFormat ?? busFormat
-        guard source.sampleRate > 0 && source.channelCount > 0 else {
-            throw NSError(
+        let spec = AudioStreamSpec(sampleRate: source.sampleRate, channelCount: Int(source.channelCount))
+        return spec.isValid ? spec : nil
+    }
+
+    func isRunning() -> Bool {
+        engine.isRunning
+    }
+
+    func installTap(
+        format: AudioStreamSpec,
+        bufferHandler: @escaping @Sendable (UnsafeBufferPointer<Float>, AudioStreamSpec) -> Void
+    ) throws {
+        guard format.isValid else {
+            throw AudioBackendError.failure(
+                reason: .invalidFormat,
+                message: "No microphone input device is available.",
                 domain: "HewnAudio",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "No microphone input device is available."]
+                recoverable: true
             )
         }
-
         // Cap at stereo so 3/4/8-channel interfaces produce a valid standard PCM format.
         guard let tapFormat = AVAudioFormat(
-            standardFormatWithSampleRate: source.sampleRate,
-            channels: min(source.channelCount, 2)
+            standardFormatWithSampleRate: format.sampleRate,
+            channels: AVAudioChannelCount(min(format.channelCount, 2))
         ) else {
-            throw NSError(
+            throw AudioBackendError.failure(
+                reason: .invalidFormat,
+                message: "Could not negotiate microphone format.",
                 domain: "HewnAudio",
                 code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "Could not negotiate microphone format."]
+                recoverable: true
             )
         }
 
-        let targetFormat = self.targetFormat
-        let maxSamples = Int(targetSampleRate * maxDurationSeconds)
-        let tapConverter = TapConverter(targetFormat: targetFormat)
+        // Remove any prior tap exactly once before installing a replacement.
+        removeTap()
 
-        input.removeTap(onBus: 0)
+        let input = engine.inputNode
+        let tapConverter = AudioRecorder.TapConverter(targetFormat: targetFormat)
         var tapError: NSError?
-        let installed = HewnInstallTapSafely(input, 0, 1024, tapFormat, { [weak self] buffer, _ in
-            guard let self else { return }
-            var emitLevel: Float?
-            var notifyMaxDuration = false
-            tapConverter.withConvertedSamples(from: buffer) { monoSamples in
-                guard !monoSamples.isEmpty else { return }
-
-                // Compute RMS amplitude.
-                var sumSq: Float = 0
-                for s in monoSamples {
-                    sumSq += s * s
-                }
-                let rms = sqrt(sumSq / Float(monoSamples.count))
-                let normalized = min(1.0, max(0.0, rms * 6.5))
-
-                let now = ProcessInfo.processInfo.systemUptime
-                self.lock.lock()
-                if self.recording && self.captureGeneration == generation {
-                    self.lastBufferUptime = now
-                    self.hasReceivedBuffer = true
-                    if let steadyStart = self.steadyAudioStart {
-                        if self.configRestarts > 0 && now - steadyStart >= self.configResetSeconds {
-                            self.configRestarts = 0
-                        }
-                    } else {
-                        self.steadyAudioStart = now
-                    }
-                    if self.samples.count < maxSamples {
-                        self.samples.append(monoSamples, limit: maxSamples)
-                    }
-                    if self.samples.count >= maxSamples && !self.maxDurationNotified {
-                        self.maxDurationNotified = true
-                        notifyMaxDuration = true
-                    }
-                    self.currentLevel = normalized
-                    if now - self.lastLevelEmit >= 0.05 {
-                        self.lastLevelEmit = now
-                        emitLevel = normalized
-                    }
-                }
-                self.lock.unlock()
+        let installed = HewnInstallTapSafely(input, 0, 1024, tapFormat, { buffer, _ in
+            let bufFormat = buffer.format
+            guard buffer.frameLength > 0,
+                  bufFormat.sampleRate.isFinite,
+                  bufFormat.sampleRate > 0,
+                  bufFormat.channelCount > 0 else {
+                return
             }
-
-            if let emitLevel {
-                self.onLevel?(emitLevel)
-            }
-            if notifyMaxDuration {
-                DispatchQueue.main.async { [weak self] in
-                    self?.onMaxDurationReached?()
-                }
-            }
+            let spec = AudioStreamSpec(
+                sampleRate: bufFormat.sampleRate,
+                channelCount: Int(bufFormat.channelCount)
+            )
+            guard spec.isValid else { return }
+            tapConverter.withConvertedSamples(from: buffer) { bufferHandler($0, spec) }
         }, &tapError)
         guard installed else {
-            throw tapError ?? NSError(
+            let ns = tapError ?? NSError(
                 domain: "HewnAudio",
                 code: 5,
                 userInfo: [NSLocalizedDescriptionKey: "Audio device format changed while starting capture."]
             )
+            throw AudioBackendError.failure(
+                reason: .tapInstallFailed,
+                message: ns.localizedDescription,
+                domain: ns.domain,
+                code: ns.code,
+                recoverable: ns.domain == "HewnAudio" && ns.code == 5
+            )
         }
 
         lock.lock()
-        if captureGeneration == generation && self.engine === engine {
-            self.tapInstalled = true
-            self.activeHardwareFormat = hwFormat ?? tapFormat
-        }
+        tapInstalled = true
         lock.unlock()
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            lock.lock()
-            if captureGeneration == generation && self.engine === engine {
-                self.tapInstalled = false
-            }
-            lock.unlock()
-            throw error
-        }
     }
 
-    /// Bluetooth headphones routinely trigger a configuration change while switching from A2DP to
-    /// HFP/SCO, and `AudioUnitSetProperty` itself posts one ~120 ms later. Ignore no-op
-    /// notifications and otherwise reinstall the tap on the same engine without re-applying the
-    /// device property.
-    private func handleConfigurationChange(for changedEngine: AVAudioEngine, generation: UInt64) {
+    func removeTap() {
         lock.lock()
-        guard recording, captureGeneration == generation, engine === changedEngine, !isRestarting else {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-
-        // Read CoreAudio/engine state outside the lock so slow audio calls cannot block the tap
-        // callback or main-thread status checks.
-        let isRunning = changedEngine.isRunning
-        let hwFormat = AudioInputDevices.inputHardwareFormat(for: changedEngine.inputNode)
-
-        lock.lock()
-        guard recording, captureGeneration == generation, engine === changedEngine, !isRestarting else {
-            lock.unlock()
-            return
-        }
-        if isRunning, Self.hardwareFormatsMatch(hwFormat, activeHardwareFormat) {
-            lock.unlock()
-            return
-        }
-        guard configRestarts < maxConfigRestarts else {
-            recording = false
-            isRestarting = false
-            currentLevel = 0
-            let oldObserver = configObserver
-            let hadTap = tapInstalled
-            configObserver = nil
-            engine = nil
-            tapInstalled = false
-            activeHardwareFormat = nil
-            lock.unlock()
-            tearDown(engine: changedEngine, observer: oldObserver, removeTap: hadTap)
-            onCaptureLost?()
-            return
-        }
-        configRestarts += 1
-        let attempt = configRestarts
-        isRestarting = true
-        hasReceivedBuffer = false
-        steadyAudioStart = nil
-        lastBufferUptime = ProcessInfo.processInfo.systemUptime
-        lock.unlock()
-
-        attemptRestart(engine: changedEngine, generation: generation, attempt: attempt)
-    }
-
-    private func attemptRestart(engine changedEngine: AVAudioEngine, generation: UInt64, attempt: Int) {
-        lock.lock()
-        guard recording, captureGeneration == generation, engine === changedEngine else {
-            lock.unlock()
-            return
-        }
         let hadTap = tapInstalled
         tapInstalled = false
         lock.unlock()
-
         if hadTap {
-            changedEngine.inputNode.removeTap(onBus: 0)
-        }
-        changedEngine.stop()
-
-        do {
-            try installTapAndStart(engine: changedEngine, generation: generation)
-            let now = ProcessInfo.processInfo.systemUptime
-            var shouldTearDown = false
-            var orphanObserver: NSObjectProtocol?
-            lock.lock()
-            if captureGeneration == generation && engine === changedEngine && recording {
-                isRestarting = false
-                hasReceivedBuffer = false
-                steadyAudioStart = nil
-                lastBufferUptime = now
-            } else {
-                shouldTearDown = true
-                orphanObserver = (engine === changedEngine) ? configObserver : nil
-            }
-            lock.unlock()
-            if shouldTearDown {
-                tearDown(engine: changedEngine, observer: orphanObserver)
-            }
-        } catch {
-            lock.lock()
-            guard recording, captureGeneration == generation, engine === changedEngine else {
-                lock.unlock()
-                return
-            }
-            if attempt < maxConfigRestarts {
-                let nextAttempt = attempt + 1
-                configRestarts = nextAttempt
-                lock.unlock()
-                lifecycleQueue.asyncAfter(deadline: .now() + configRestartDelaySeconds) { [weak self] in
-                    self?.attemptRestart(engine: changedEngine, generation: generation, attempt: nextAttempt)
-                }
-                return
-            }
-            recording = false
-            isRestarting = false
-            currentLevel = 0
-            let oldObserver = configObserver
-            let removeTap = tapInstalled
-            configObserver = nil
-            engine = nil
-            tapInstalled = false
-            activeHardwareFormat = nil
-            lock.unlock()
-            tearDown(engine: changedEngine, observer: oldObserver, removeTap: removeTap)
-            onCaptureLost?()
+            engine.inputNode.removeTap(onBus: 0)
         }
     }
 
-    private func tearDown(engine: AVAudioEngine, observer: NSObjectProtocol?, removeTap: Bool = true) {
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
+    func prepare() {
+        engine.prepare()
+    }
+
+    func start() throws {
+        do {
+            try engine.start()
+        } catch {
+            let ns = error as NSError
+            throw AudioBackendError.failure(
+                reason: .engineStartFailed,
+                message: ns.localizedDescription,
+                domain: ns.domain,
+                code: ns.code,
+                recoverable: true
+            )
         }
-        if removeTap {
-            engine.inputNode.removeTap(onBus: 0)
-        }
+    }
+
+    func stop() {
         engine.stop()
+    }
+}
+
+private struct AVAudioEngineCaptureBackend: AudioCaptureBackend {
+    let targetSampleRate: Double
+
+    func availableDevices() -> [AudioResolvedDevice] {
+        AudioInputDevices.resolvedDevices()
+    }
+
+    func defaultInputDevice() -> AudioResolvedDevice? {
+        AudioInputDevices.defaultResolvedInputDevice()
+    }
+
+    func resolveDevice(uid: String) -> AudioResolvedDevice? {
+        AudioInputDevices.resolvedDevice(uid: uid)
+    }
+
+    func makeEngine() -> any AudioCaptureEngine {
+        AVAudioCaptureEngine(targetSampleRate: targetSampleRate)
+    }
+}
+
+/// Captures microphone audio into a bounded 120-second 16 kHz mono Float32 buffer and writes
+/// a private 0600 temporary WAV file when stopped. RMS amplitude is emitted only while recording.
+///
+/// All session identity, route validation, configuration-change coalescing, startup/recovery
+/// deadlines, and exact-once teardown are owned by `AudioCaptureSessionController`.
+final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
+    struct CaptureHealth: Sendable {
+        let isRecording: Bool
+        let isRestarting: Bool
+        let hasReceivedBuffer: Bool
+        let lastBufferTime: TimeInterval
+    }
+
+    private let targetSampleRate = 16_000.0
+    private let lock = NSLock()
+    private let sessionController: AudioCaptureSessionController
+    private var preferredDeviceUID: String?
+
+    var onLevel: (@Sendable (Float) -> Void)? {
+        get { sessionController.onLevel }
+        set { sessionController.onLevel = newValue }
+    }
+
+    var onCaptureLost: (@Sendable () -> Void)? {
+        get { sessionController.onCaptureLost }
+        set { sessionController.onCaptureLost = newValue }
+    }
+
+    var onMaxDurationReached: (@Sendable () -> Void)? {
+        get { sessionController.onMaxDurationReached }
+        set { sessionController.onMaxDurationReached = newValue }
+    }
+
+    var onSessionEvent: (@Sendable (AudioCaptureEvent) -> Void)? {
+        get { sessionController.onSessionEvent }
+        set { sessionController.onSessionEvent = newValue }
+    }
+
+    init(
+        backend: (any AudioCaptureBackend)? = nil,
+        config: AudioCaptureConfig = AudioCaptureConfig(),
+        clock: any AudioCaptureClock = SystemAudioCaptureClock(),
+        lifecycleScheduler: any AudioCaptureScheduler = DispatchAudioCaptureScheduler(
+            queue: DispatchQueue(label: "dev.nullkind.hewn.audio.lifecycle")
+        ),
+        deadlineScheduler: any AudioCaptureScheduler = DispatchAudioCaptureScheduler(
+            queue: DispatchQueue(label: "dev.nullkind.hewn.audio.deadline")
+        ),
+        eventDispatcher: AudioCaptureSessionController.EventDispatcher? = nil
+    ) {
+        let resolvedBackend = backend ?? AVAudioEngineCaptureBackend(targetSampleRate: config.targetSampleRate)
+        self.sessionController = AudioCaptureSessionController(
+            backend: resolvedBackend,
+            config: config,
+            clock: clock,
+            lifecycleScheduler: lifecycleScheduler,
+            deadlineScheduler: deadlineScheduler,
+            eventDispatcher: eventDispatcher
+        )
+    }
+
+    func setPreferredDeviceUID(_ uid: String?) {
+        lock.lock()
+        preferredDeviceUID = (uid?.isEmpty == true) ? nil : uid
+        lock.unlock()
+    }
+
+    private func currentPreferredDeviceUID() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return preferredDeviceUID
+    }
+
+    func isRecording() -> Bool {
+        sessionController.isRecording()
+    }
+
+    func latestLevel() -> Float {
+        sessionController.latestLevel()
+    }
+
+    /// Monotonic uptime of the most recent audio buffer (or recording start before the first
+    /// buffer). Used by AppState to detect a stalled capture safely.
+    func lastBufferTime() -> TimeInterval {
+        sessionController.lastBufferTime()
+    }
+
+    /// Atomic snapshot of capture state for the stall watchdog.
+    func captureHealth() -> CaptureHealth {
+        let snap = sessionController.snapshot()
+        return CaptureHealth(
+            isRecording: snap.phase.isActive,
+            isRestarting: snap.phase == .recovering || (snap.phase == .starting && snap.retryCount > 0),
+            hasReceivedBuffer: snap.hasReceivedBuffer,
+            lastBufferTime: snap.lastBufferTime
+        )
+    }
+
+    func sessionSnapshot() -> AudioCaptureSnapshot {
+        sessionController.snapshot()
+    }
+
+    /// Non-blocking session start using the currently configured preferred microphone UID.
+    @discardableResult
+    func startSession(gestureID: String? = nil) -> AudioCaptureSessionHandle {
+        sessionController.startSession(gestureID: gestureID, requestedUID: currentPreferredDeviceUID())
+    }
+
+    /// Non-blocking session start with an explicit requested UID (`nil` or `""` means System default).
+    @discardableResult
+    func startSession(gestureID: String?, requestedUID: String?) -> AudioCaptureSessionHandle {
+        sessionController.startSession(gestureID: gestureID, requestedUID: requestedUID)
+    }
+
+    @discardableResult
+    func stopSession(
+        reason: AudioCaptureCancelReason = .releasedDuringStartup,
+        waitForTeardown: Bool = false
+    ) -> AudioCaptureOutcome? {
+        sessionController.stopSession(reason: reason, waitForTeardown: waitForTeardown)
+    }
+
+    @discardableResult
+    func cancelSession(waitForTeardown: Bool = false) -> AudioCaptureOutcome? {
+        sessionController.cancelSession(waitForTeardown: waitForTeardown)
+    }
+
+    /// Legacy synchronous start wrapper kept build-compatible with callers not yet migrated to
+    /// `startSession(...)`. Runs device binding and engine startup on `lifecycleQueue` and enforces
+    /// the startup deadline even if `AVAudioEngine.start()` blocks.
+    func start() throws {
+        try sessionController.startSynchronously(gestureID: nil, requestedUID: currentPreferredDeviceUID())
     }
 
     /// Polls for the next stable audio chunk ending inside a natural speech pause, leaving
     /// a trailing reserve in the live buffer. `offset` is the sum of previously consumed
     /// sample counts. Performs no I/O and never touches the audio callback path.
-    func nextStableSegmentEnd(after offset: Int) -> Int? {
-        guard offset >= 0 else { return nil }
-        lock.lock()
-        let snapshot = (recording && offset < samples.count) ? samples.slice(in: offset..<samples.count) : .empty
-        lock.unlock()
-        guard let relEnd = RecordingSegments.findStableSegmentEnd(in: snapshot, after: 0),
-              snapshot.contains(from: relEnd, where: { abs($0) > 0.025 }) else { return nil }
-        return offset + relEnd
-    }
-
     func nextStableSegment(after offset: Int) -> [Float]? {
-        guard offset >= 0 else { return nil }
-        lock.lock()
-        let snapshot = (recording && offset < samples.count) ? samples.slice(in: offset..<samples.count) : .empty
-        lock.unlock()
-        guard let relEnd = RecordingSegments.findStableSegmentEnd(in: snapshot, after: 0),
-              snapshot.contains(from: relEnd, where: { abs($0) > 0.025 }) else { return nil }
-        let segment = snapshot.dropFirst(0)
-        var out: [Float] = []
-        out.reserveCapacity(relEnd)
-        var remaining = relEnd
-        for piece in segment.pieces where remaining > 0 {
-            let take = min(remaining, piece.count)
-            out.append(contentsOf: piece.prefix(take))
-            remaining -= take
-        }
-        return out
+        let snapshot = isRecording() ? sessionController.audio(from: 0) : []
+        guard let end = RecordingSegments.findStableSegmentEnd(in: snapshot, after: offset),
+              snapshot[end...].contains(where: { abs($0) > 0.025 }) else { return nil }
+        return Array(snapshot[offset..<end])
     }
 
     /// A copy of the live recording from `offset` on.
     func audio(from offset: Int) -> [Float] {
-        let start = max(0, offset)
-        lock.lock()
-        let snapshot = start < samples.count ? samples.slice(in: start..<samples.count) : .empty
-        lock.unlock()
-        return snapshot.toArray()
+        sessionController.audio(from: offset)
     }
 
-    /// Immutable chunked snapshot covering `range` without flattening or holding a CoW reference
-    /// to the active tail.
+    typealias SampleBuffer = CaptureSampleBuffer
+
     func sampleSlice(in range: Range<Int>) -> AudioChunkSlice? {
-        lock.lock()
-        let snapshot = recording ? samples.slice(in: range) : nil
-        lock.unlock()
-        return snapshot
+        sessionController.sampleSlice(in: range)
     }
 
-    /// Writes a segment of 16 kHz mono Float32 samples as a private 0600 temporary WAV file.
+    func nextStableSegmentEnd(after offset: Int) -> Int? {
+        guard offset >= 0, let snapshot = sessionController.sampleSlice(from: offset),
+              let end = RecordingSegments.findStableSegmentEnd(in: snapshot, after: 0),
+              snapshot.contains(from: end, where: { abs($0) > 0.025 }) else { return nil }
+        return offset + end
+    }
+
     func writeSegment(_ samples: [Float], in directory: URL) throws -> URL {
         try writeSegment(AudioChunkSlice(samples), in: directory)
     }
@@ -842,7 +734,13 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     func cancel() {
-        _ = stopCapture(waitForTeardown: true)
+        _ = sessionController.cancelSession(waitForTeardown: true)
+    }
+
+    /// Returns the audio at once. Stopping and releasing the engine runs in the background by
+    /// default while transcription starts, serialized behind the single session controller.
+    func stopCapture(waitForTeardown: Bool = false) -> [Float] {
+        sessionController.stopCapture(waitForTeardown: waitForTeardown)
     }
 
     private func writeWav(samples: AudioChunkSlice, in directory: URL, prefix: String) throws -> URL {
@@ -933,46 +831,6 @@ final class AudioRecorder: @unchecked Sendable {
         }
         return url
     }
-
-    /// Returns the audio at once without flattening chunks. Stopping and releasing the engine
-    /// takes tens of milliseconds and adds no audio, so by default it runs in the background while
-    /// transcription starts.
-    func stopCaptureChunks(waitForTeardown: Bool = false) -> AudioChunkSlice {
-        lock.lock()
-        captureGeneration &+= 1
-        let eng = engine
-        let hadTap = tapInstalled
-        engine = nil
-        tapInstalled = false
-        let obs = configObserver
-        configObserver = nil
-        activeHardwareFormat = nil
-        recording = false
-        isRestarting = false
-        hasReceivedBuffer = false
-        steadyAudioStart = nil
-        currentLevel = 0
-        let captured = samples.drain()
-        lock.unlock()
-
-        if let eng {
-            if waitForTeardown {
-                tearDown(engine: eng, observer: obs, removeTap: hadTap)
-            } else {
-                teardown.run(on: lifecycleQueue) { self.tearDown(engine: eng, observer: obs, removeTap: hadTap) }
-            }
-        } else if let obs {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        return captured
-    }
-
-    func stopCapture(waitForTeardown: Bool = false) -> [Float] {
-        stopCaptureChunks(waitForTeardown: waitForTeardown).toArray()
-    }
-
-    /// Per-tap converter so a late callback from a removed tap can never share mutable state
-    /// with a newly installed tap.
     final class TapConverter: @unchecked Sendable {
         private let targetFormat: AVAudioFormat
         private var converter: AVAudioConverter?
@@ -991,7 +849,7 @@ final class AudioRecorder: @unchecked Sendable {
             _ body: (UnsafeBufferPointer<Float>) -> Void
         ) {
             let format = buffer.format
-            guard buffer.frameLength > 0, format.sampleRate > 0, format.channelCount > 0 else {
+            guard buffer.frameLength > 0, format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount > 0 else {
                 return
             }
             if format.commonFormat == .pcmFormatFloat32,
@@ -1051,11 +909,6 @@ final class AudioRecorder: @unchecked Sendable {
                 body(UnsafeBufferPointer(start: ch, count: Int(out.frameLength)))
             }
         }
-    }
-
-    private static func hardwareFormatsMatch(_ a: AVAudioFormat?, _ b: AVAudioFormat?) -> Bool {
-        guard let a, let b else { return false }
-        return abs(a.sampleRate - b.sampleRate) < 1.0 && a.channelCount == b.channelCount
     }
 
     private static func formatsMatch(_ a: AVAudioFormat, _ b: AVAudioFormat) -> Bool {
