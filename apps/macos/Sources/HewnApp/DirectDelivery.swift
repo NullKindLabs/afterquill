@@ -201,7 +201,8 @@ struct DirectDeliveryEnvironment {
     var currentClipboardChangeCount: () -> Int
     var copyTextOnce: (_ text: String) -> (success: Bool, changeCount: Int)
     var clipboardHasText: (_ changeCount: Int) -> Bool
-    var postCommandV: () -> Void
+    /// Returns false when the key press could not be created, so nothing was sent.
+    var postCommandV: () -> Bool
     var sleep: (_ seconds: TimeInterval) -> Void
     var onEvent: ((DirectDeliveryEvent) -> Void)?
     /// Required for `.restore`; without it that policy never writes to the clipboard.
@@ -217,6 +218,13 @@ enum DirectDeliveryEngine {
     static let allowedRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
     static let editableContainerRoles: Set<String> = ["AXGroup", "AXWebArea"]
     static let placeholderRoles: Set<String> = ["AXWindow", "AXWebArea", "AXApplication"]
+    /// Native controls that never take text. Tables and custom roles are left out on purpose, because
+    /// spreadsheets and custom editors do accept a paste there.
+    static let nonTextRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXRadioGroup", "AXPopUpButton", "AXMenuButton",
+        "AXMenu", "AXMenuBar", "AXMenuBarItem", "AXMenuItem", "AXSlider", "AXIncrementor", "AXColorWell",
+        "AXDisclosureTriangle", "AXImage", "AXLink", "AXList", "AXOutline", "AXBrowser", "AXTabGroup", "AXToolbar",
+    ]
 
     /// Apps whose unreadable focus is most likely a password field.
     private static let passwordManagerBundlePrefixes = [
@@ -727,13 +735,21 @@ enum DirectDeliveryEngine {
         guard env.clipboardHasText(changeCount) else { return stop(nil) }
         guard !env.isCancelled() else { return stop("Dictation cancelled.") }
 
-        env.onEvent?(.pasteDispatch)
-        env.postCommandV()
-
+        let couldNotPost = "macOS could not create the ⌘V key press."
         if let borrowed {
-            borrowed.lease.pasteDispatched(borrowed.token, canReadBack: expected != nil)
-            if let expected { env.confirmPasteInBackground?(expected, borrowed.token) }
+            switch borrowed.lease.dispatchPaste(borrowed.token, canReadBack: expected != nil, post: env.postCommandV) {
+            case .sent:
+                break
+            case .notOwned:
+                return stop(nil)
+            case .postFailed:
+                return stop(couldNotPost)
+            }
+        } else {
+            guard env.postCommandV() else { return stop(couldNotPost) }
         }
+        env.onEvent?(.pasteDispatch)
+        if let borrowed, let expected { env.confirmPasteInBackground?(expected, borrowed.token) }
         let ifMissing = "If text is missing, copy it from Dictation."
         let clipboardStatus: ClipboardWriteStatus = borrowed != nil
             ? .temporary
@@ -758,7 +774,7 @@ enum DirectDeliveryEngine {
         switch reason {
         case .concealed:
             return "Your clipboard holds private or temporary content that Afterquill does not read, so it did not paste."
-        case .filePromise, .remote, .incomplete, .tooSlow, .changedDuringRead:
+        case .filePromise, .remote, .incomplete, .tooSlow, .changedDuringRead, .closed:
             return "Afterquill could not save your current clipboard, so it did not paste."
         case .tooLarge:
             return "Your clipboard is too large to save and put back, so Afterquill did not paste."
@@ -1041,7 +1057,11 @@ enum DirectDeliveryEngine {
     ) -> String? {
         if check.isEnabled == false { return "The target field is disabled." }
         if check.isEditable == false { return "The target field is not editable." }
-        if !check.hasFocusedElement {
+        if let role = check.role, nonTextRoles.contains(role), check.isEditable != true, !check.ignoresSelectedTextWrites {
+            return "The focused control does not take text."
+        }
+        // Electron's window or page says as little about the focused field as no element at all.
+        if !check.hasFocusedElement || isPlaceholder(role: check.role, isEditable: check.isEditable) {
             if request.secureInputActive {
                 return "Secure keyboard entry is on, so a password field may be focused."
             }

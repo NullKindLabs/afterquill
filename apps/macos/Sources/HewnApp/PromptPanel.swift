@@ -126,7 +126,13 @@ final class PromptPanel {
     func offer(target: CapturedTarget, pasted: String) {
         dismiss()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return }
-        DraftField.prepareEditor(target)
+        let ticket = generation
+        Task { [weak self] in
+            // Building Electron's tree while it still has to paste could delay the paste too long.
+            await ClipboardLease.shared.waitUntilReturned()
+            guard let self, self.generation == ticket else { return }
+            DraftField.prepareEditor(target)
+        }
         let rect = TargetDisplay.fieldFrame(for: target)
         guard let screen = TargetDisplay.screen(near: rect) else { return }
         let area = screen.visibleFrame.insetBy(dx: 10, dy: 10)
@@ -166,9 +172,7 @@ final class PromptPanel {
     /// it to be returned, and do not mistake that for a newer user copy.
     private static func settledClipboardCount(since baseline: Int) async -> Int {
         let lease = ClipboardLease.shared
-        for _ in 0..<30 where lease.hasPendingRestore {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
+        await lease.waitUntilReturned()
         return lease.currentBaseline(from: baseline)
     }
 

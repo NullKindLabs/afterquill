@@ -92,7 +92,8 @@ final class FakeBoard: @unchecked Sendable {
                 return (true, self.changeCount)
             },
             schedule: { delay, work in self.timers.append((self.time + delay, work)) },
-            now: { self.time }
+            now: { self.time },
+            sleep: { self.time += $0 }
         ))
     }
 }
@@ -104,6 +105,12 @@ final class FakeBoard: @unchecked Sendable {
         exit(1)
     }
     return token
+}
+
+func finishes(_ work: DispatchSemaphore) -> Bool { work.wait(timeout: .now() + 5) == .success }
+
+@MainActor func send(_ token: ClipboardLease.Token, on lease: ClipboardLease, canReadBack: Bool) {
+    _ = lease.dispatchPaste(token, canReadBack: canReadBack) { true }
 }
 
 let rich: [Item] = [
@@ -121,7 +128,7 @@ do {
     let lease = board.makeLease()
     let token = acquire(lease, "dictated", "one paste")
     expect(board.items == text("dictated") && token.changeCount == 11 && lease.hasPendingRestore, "text is on the clipboard for the paste")
-    lease.pasteDispatched(token, canReadBack: true)
+    send(token, on: lease, canReadBack: true)
     board.advance(by: 0.85)
     expect(board.items == text("dictated"), "target app has time to read the clipboard")
     board.advance(by: 0.1)
@@ -132,11 +139,11 @@ do {
 do {
     let board = FakeBoard(rich)
     let lease = board.makeLease()
-    lease.pasteDispatched(acquire(lease, "dictated", "unreadable"), canReadBack: false)
-    board.advance(by: 0.45)
-    expect(board.items == text("dictated"), "unreadable field: text stays until 500 ms")
+    send(acquire(lease, "dictated", "unreadable"), on: lease, canReadBack: false)
+    board.advance(by: 0.95)
+    expect(board.items == text("dictated"), "unreadable field: text stays for a full second")
     board.advance(by: 0.1)
-    expect(board.items == rich, "unreadable field: restored after 500 ms")
+    expect(board.items == rich, "unreadable field: restored after one second")
 }
 
 do {
@@ -160,16 +167,15 @@ do {
     let board = FakeBoard(rich)
     let lease = board.makeLease()
     let token = acquire(lease, "dictated", "copy after paste")
-    lease.pasteDispatched(token, canReadBack: true)
+    send(token, on: lease, canReadBack: true)
     board.advance(by: 0.2)
     board.userCopies("USER")
     lease.pasteConfirmed(token)
     board.advance(by: 5)
-    lease.flush()
     expect(board.items == text("USER") && board.restores == 0 && !lease.hasPendingRestore, "user copy after Command-V is never overwritten")
 
     // The next paste must save that copy instead of the older original.
-    lease.pasteDispatched(acquire(lease, "second", "after user copy"), canReadBack: true)
+    send(acquire(lease, "second", "after user copy"), on: lease, canReadBack: true)
     board.advance(by: 1)
     expect(board.items == text("USER") && board.restores == 1, "a user copy replaces the saved original")
 }
@@ -180,11 +186,11 @@ do {
     let board = FakeBoard(rich)
     let lease = board.makeLease()
     let first = acquire(lease, "first", "back to back")
-    lease.pasteDispatched(first, canReadBack: true)
+    send(first, on: lease, canReadBack: true)
     board.advance(by: 0.6)
     let second = acquire(lease, "second", "back to back")
     expect(board.captures == 1, "second paste does not save the first dictation as the original")
-    lease.pasteDispatched(second, canReadBack: true)
+    send(second, on: lease, canReadBack: true)
     board.advance(by: 0.5)
     expect(board.items == text("second") && board.restores == 0, "the first timer does not cut the second paste short")
     expect(!lease.abort(first), "the first token no longer controls the clipboard")
@@ -224,7 +230,7 @@ do {
     let token = acquire(lease, "dictated", "abort")
     expect(lease.abort(token) && board.items == rich && !lease.hasPendingRestore, "stopping before Command-V restores at once")
     expect(!lease.abort(token) && board.restores == 1, "a second abort does nothing")
-    lease.pasteDispatched(token, canReadBack: true)
+    send(token, on: lease, canReadBack: true)
     board.advance(by: 5)
     expect(board.restores == 1, "a finished lease schedules nothing")
 }
@@ -232,19 +238,82 @@ do {
 do {
     let board = FakeBoard(rich)
     let lease = board.makeLease()
-    lease.pasteDispatched(acquire(lease, "dictated", "flush"), canReadBack: true)
+    send(acquire(lease, "dictated", "flush"), on: lease, canReadBack: true)
+    board.advance(by: 0.3)
     lease.flush()
-    expect(board.items == rich && board.restores == 1 && board.time == 100, "flush restores synchronously")
+    expect(board.items == rich && board.restores == 1 && board.time == 100.3, "flush restores synchronously")
     board.advance(by: 5)
     lease.flush()
     expect(board.restores == 1, "nothing runs again after flush")
+
+    expect(lease.acquire("late") == .unavailable(.closed) && board.items == rich, "nothing is borrowed after flush")
+    let captures = board.captures
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
+    expect(board.captures == captures, "nothing is saved after flush")
+}
+
+do {
+    let board = FakeBoard(rich)
+    let lease = board.makeLease()
+    send(acquire(lease, "dictated", "quick quit"), on: lease, canReadBack: false)
+    board.advance(by: 0.04)
+    lease.flush()
+    expect(board.items == rich && abs(board.time - 100.1) < 1e-6, "quitting right after Command-V waits for the 100 ms floor only")
+}
+
+do {
+    // Quitting between the last ownership check and Command-V.
+    let board = FakeBoard(rich)
+    let lease = board.makeLease()
+    let token = acquire(lease, "dictated", "flush before paste")
+    lease.flush()
+    var posted = false
+    let result = lease.dispatchPaste(token, canReadBack: true) { posted = true; return true }
+    expect(result == .notOwned && !posted && board.items == rich && board.time == 100, "no Command-V after flush gave the clipboard back")
+}
+
+do {
+    // A quit that arrives while Command-V is being posted waits for it.
+    let board = FakeBoard(rich)
+    let lease = board.makeLease()
+    let token = acquire(lease, "dictated", "flush during paste")
+    let flushed = DispatchSemaphore(value: 0)
+    var stillThere = false
+    _ = lease.dispatchPaste(token, canReadBack: true) {
+        DispatchQueue.global().async { lease.flush(); flushed.signal() }
+        Thread.sleep(forTimeInterval: 0.05)
+        stillThere = board.items == text("dictated")
+        return true
+    }
+    expect(finishes(flushed) && stillThere && board.items == rich, "flush cannot swap the clipboard while Command-V is posted")
+}
+
+do {
+    let board = FakeBoard(rich)
+    let lease = board.makeLease()
+    let failed = acquire(lease, "dictated", "post failed")
+    expect(lease.dispatchPaste(failed, canReadBack: true) { false } == .postFailed && lease.abort(failed) && board.items == rich, "a key press that failed leaves the clipboard to abort")
+    let copied = acquire(lease, "dictated", "copied before post")
+    board.userCopies("USER")
+    expect(lease.dispatchPaste(copied, canReadBack: true) { true } == .notOwned, "a user copy just before Command-V is not pasted")
+}
+
+do {
+    let board = FakeBoard(rich)
+    let lease = board.makeLease()
+    let token = acquire(lease, "dictated", "wait")
+    let waiter = Task { await lease.waitUntilReturned(); return board.items == rich }
+    try? await Task.sleep(nanoseconds: 80_000_000)
+    lease.abort(token)
+    let sawOriginal = await waiter.value
+    expect(sawOriginal, "waiting ends only after the clipboard was given back")
 }
 
 do {
     let board = FakeBoard(rich)
     let lease = board.makeLease()
     let token = acquire(lease, "dictated", "early restore")
-    lease.pasteDispatched(token, canReadBack: true)
+    send(token, on: lease, canReadBack: true)
     board.advance(by: 0.03)
     lease.pasteConfirmed(token)
     board.advance(by: 0.06)
@@ -257,7 +326,7 @@ do {
     let late = acquire(lease, "dictated", "late confirmation")
     lease.pasteConfirmed(late)
     expect(board.items == text("dictated"), "confirmation without a paste is ignored")
-    lease.pasteDispatched(late, canReadBack: true)
+    send(late, on: lease, canReadBack: true)
     board.advance(by: 0.3)
     lease.pasteConfirmed(late)
     expect(board.items == rich, "confirmation after the floor restores at once")
@@ -269,7 +338,7 @@ for reason: ClipboardSnapshotUnavailableReason in [.concealed, .filePromise, .re
     let board = FakeBoard(rich)
     board.refusal = reason
     let lease = board.makeLease()
-    lease.prefetchSnapshot()
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
     expect(lease.acquire("dictated") == .unavailable(reason) && board.changeCount == 10 && board.items == rich && !lease.hasPendingRestore,
            "unsaved clipboard (\(reason.rawValue)) is left alone")
 }
@@ -306,22 +375,33 @@ do {
 do {
     let board = FakeBoard(rich)
     let lease = board.makeLease()
-    lease.prefetchSnapshot()
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
     let token = acquire(lease, "dictated", "prefetched")
     expect(board.captures == 1, "a snapshot saved while recording is reused")
-    lease.prefetchSnapshot()
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
     expect(board.captures == 1, "own temporary text is never saved as an original")
     lease.abort(token)
 
-    lease.prefetchSnapshot()
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
     board.userCopies("USER")
     lease.abort(acquire(lease, "dictated", "stale prefetch"))
     expect(board.items == text("USER") && board.captures == 3, "a stale snapshot is taken again")
 
-    lease.prefetchSnapshot()
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
     lease.discardPrefetchedSnapshot()
     lease.abort(acquire(lease, "dictated", "discarded prefetch"))
     expect(board.captures == 5, "a discarded snapshot is not used")
+
+    // The dictation is cancelled while its clipboard read is still running.
+    board.onCapture = { board.onCapture = nil; lease.discardPrefetchedSnapshot() }
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
+    lease.abort(acquire(lease, "dictated", "late prefetch"))
+    expect(board.captures == 7, "a read that ends after the discard is not stored")
+
+    let ticket = lease.prefetchTicket()
+    lease.discardPrefetchedSnapshot()
+    lease.prefetchSnapshot(ticket: ticket)
+    expect(board.captures == 7, "a read that had not started before the discard never starts")
 }
 
 // MARK: - Reading a snapshot
@@ -382,9 +462,10 @@ expect(readSnapshot([[plain, ("com.example.lazy", nil)]]).result == .unavailable
 expect(readSnapshot([[plain]], changesDuringRead: true).result == .unavailable(.changedDuringRead), "a change during the read is noticed")
 expect(readSnapshot([[plain], [plain], [plain]], secondsPerRead: 0.04).result == .unavailable(.tooSlow), "the 50 ms budget is enforced")
 do {
+    expect(ClipboardSnapshotLimits.delivery.maxTotalBytes == 64 * 1_024 * 1_024, "large copied images fit")
     let half = Data(count: ClipboardSnapshotLimits.delivery.maxTotalBytes / 2)
-    expect(readSnapshot([[("public.png", half)], [("public.tiff", half)]]).result != .unavailable(.tooLarge), "exactly 5 MiB can be saved")
-    expect(readSnapshot([[("public.png", half)], [("public.tiff", half + Data([1]))]]).result == .unavailable(.tooLarge), "more than 5 MiB in total is refused")
+    expect(readSnapshot([[("public.png", half)], [("public.tiff", half)]]).result != .unavailable(.tooLarge), "exactly 64 MiB can be saved")
+    expect(readSnapshot([[("public.png", half)], [("public.tiff", half + Data([1]))]]).result == .unavailable(.tooLarge), "more than 64 MiB in total is refused")
 }
 
 print("ClipboardLeaseTests: \(passed) passed, \(failures) failed")

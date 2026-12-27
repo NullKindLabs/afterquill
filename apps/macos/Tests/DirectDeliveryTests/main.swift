@@ -91,7 +91,8 @@ final class FakePasteboard: @unchecked Sendable {
             return (true, changeCount)
         },
         schedule: { [unowned self] delay, work in timers.append((time + delay, work)) },
-        now: { [unowned self] in time }
+        now: { [unowned self] in time },
+        sleep: { [unowned self] in time += $0 }
     ))
 
     func advance(by seconds: TimeInterval) {
@@ -145,6 +146,7 @@ final class FakeField {
     var dropCommandVMutation = false
     var ignoresSelectedTextWrites = false
     var windowMatch: DirectMatch = .unreadable
+    var failCommandV = false
     var accessibilityTimedOut = false
     /// Expected text of each paste handed over for background confirmation.
     private(set) var backgroundConfirmations: [String] = []
@@ -374,11 +376,13 @@ final class FakeField {
                 pasteboard.hasText(changeCount: count)
             },
             postCommandV: { [self] in
+                guard !failCommandV else { return false }
                 commandVCount += 1
                 beginLag()
                 if !dropCommandVMutation, case .plainText(let pbText) = pasteboard.payload {
                     _ = applyReplacement(pbText, recordUndo: true)
                 }
+                return true
             },
             sleep: { [self] seconds in
                 sleepCount += 1
@@ -1279,6 +1283,14 @@ func unreadableField() -> FakeField {
     return field
 }
 
+/// Electron reporting its window or page as focused instead of the field.
+func placeholderField(_ role: String) -> FakeField {
+    let field = unreadableField()
+    field.hasFocusedElement = true
+    field.role = role
+    return field
+}
+
 expect(ClipboardPolicy.dictation(keepOnClipboard: true) == .keep && ClipboardPolicy.dictation(keepOnClipboard: false) == .restore,
        "the saved setting maps to keep or restore")
 
@@ -1305,7 +1317,9 @@ for (label, text) in [("short", webShort), ("long", webLong), ("multiline", webM
     expect(res.detail == "If text is missing, copy it from Dictation.", "restore, never-readable \(label): tells what to do", res.detail)
     assertNoClipboardPromise(res, "restore, never-readable \(label)")
     expect(pb.payload == .plainText(text), "restore, never-readable \(label): text stays until the app read it")
-    pb.advance(by: 0.6)
+    pb.advance(by: 0.95)
+    expect(pb.restoreCount == 0, "restore, never-readable \(label): slow apps get a full second")
+    pb.advance(by: 0.1)
     expect(pb.payload == richSeed && pb.restoreCount == 1, "restore, never-readable \(label): clipboard put back")
 }
 
@@ -1372,6 +1386,13 @@ let restoreBlocks: [(String, DirectTargetSnapshot?, Bool, () -> FakeField, (Fake
     ("non-editable field", makeTarget(), true, { webField() }, { $0.isEditable = false }),
     ("password manager without a field", makeTarget(bundleId: "com.1password.1password", hadElement: false, hadSelectedRange: false), true,
      unreadableField, { $0.frontmostBundleId = "com.1password.1password" }),
+    ("password manager showing its window", makeTarget(bundleId: "com.1password.1password", hadElement: false, hadSelectedRange: false), true,
+     { placeholderField("AXWindow") }, { $0.frontmostBundleId = "com.1password.1password" }),
+    ("password manager showing its page", makeTarget(bundleId: "com.1password.1password", hadElement: false, hadSelectedRange: false), true,
+     { placeholderField("AXWebArea") }, { $0.frontmostBundleId = "com.1password.1password" }),
+    ("button", neverReadable, true, { placeholderField("AXButton") }, { _ in }),
+    ("outline", neverReadable, true, { placeholderField("AXOutline") }, { _ in }),
+    ("list", neverReadable, true, { placeholderField("AXList") }, { _ in }),
 ]
 for (name, target, allow, makeField, mutate) in restoreBlocks {
     let field = makeField()
@@ -1385,9 +1406,20 @@ for (name, target, allow, makeField, mutate) in restoreBlocks {
 
 do {
     let pb = FakePasteboard(payload: richSeed)
-    let blocked = unreadableField()
-    let res = deliver(webShort, into: blocked, pasteboard: pb, target: neverReadable, policy: .restore, secureInputActive: true)
-    expect(res.outcome == .manualOnly && blocked.commandVCount == 0 && pb.writeCount == 0, "secure keyboard entry without a readable field: nothing sent", res.detail)
+    for (label, blocked) in [("no field", unreadableField()), ("window", placeholderField("AXWindow")), ("page", placeholderField("AXWebArea"))] {
+        let res = deliver(webShort, into: blocked, pasteboard: pb, target: neverReadable, policy: .restore, secureInputActive: true)
+        expect(res.outcome == .manualOnly && blocked.commandVCount == 0 && pb.writeCount == 0, "secure keyboard entry, \(label) readable: nothing sent", res.detail)
+    }
+    for role in ["AXWindow", "AXWebArea", "AXTable"] {
+        let field = placeholderField(role)
+        let res = deliver(webShort, into: field, pasteboard: pb, target: neverReadable, policy: .restore)
+        expect(res.insertionMethod == .commandV && field.commandVCount == 1, "\(role) focused without secure entry: pasted", res.detail)
+        pb.advance(by: 2)
+    }
+    let webButton = webField()
+    webButton.role = "AXButton"
+    webButton.isEditable = nil
+    expect(deliver(webShort, into: webButton, pasteboard: pb, policy: .restore).insertionMethod == .commandV, "web content roles are not trusted to rule out text")
 
     // Some apps leave secure entry on. A field known not to be secure is still fine.
     let readable = webField()
@@ -1428,6 +1460,15 @@ do {
     let request = DirectDeliveryRequest(text: webShort, target: makeTarget(), allowAutoInsert: true, clipboardPolicy: .restore)
     let res = DirectDeliveryEngine.deliver(request: request, env: env)
     expect(!res.inserted && field.commandVCount == 0 && pb.payload == richSeed && pb.restoreCount == 1, "restore + cancel before Command-V: clipboard put back", "\(res)")
+
+    for policy in [ClipboardPolicy.restore, .keep] {
+        let noKey = webField()
+        noKey.failCommandV = true
+        let board = FakePasteboard(payload: richSeed)
+        let noKeyRes = deliver(webShort, into: noKey, pasteboard: board, policy: policy)
+        expect(noKeyRes.insertionStatus == .notAttempted && noKeyRes.manualPasteRequired && !noKey.events.contains(.pasteDispatch), "\(policy), no key press: not reported as sent", "\(noKeyRes)")
+        expect(board.payload == (policy == .keep ? .plainText(webShort) : richSeed), "\(policy), no key press: clipboard as the policy says")
+    }
 
     let copied = webField()
     copied.onBeforeSleep = { _, pb, _ in pb.simulateExternalCopy("USER-COPY") }

@@ -32,6 +32,8 @@ enum ClipboardSnapshotUnavailableReason: String, Equatable, Sendable {
     case incomplete
     case denied
     case changedDuringRead
+    /// Afterquill is quitting, so nothing could put the clipboard back later.
+    case closed
 }
 
 enum ClipboardSnapshotResult: Equatable, Sendable {
@@ -43,10 +45,13 @@ struct ClipboardSnapshotLimits: Equatable, Sendable {
     var maxTotalBytes: Int
     var maxSeconds: TimeInterval
 
+    /// Copied images are often uncompressed: a 1600 × 1000 TIFF is already more than 6 MB.
+    private static let maxBytes = 64 * 1_024 * 1_024
+
     /// Read on the delivery path, so it must stay unnoticeable.
-    static let delivery = ClipboardSnapshotLimits(maxTotalBytes: 5 * 1_024 * 1_024, maxSeconds: 0.05)
+    static let delivery = ClipboardSnapshotLimits(maxTotalBytes: maxBytes, maxSeconds: 0.05)
     /// Read in the background while the user is still speaking.
-    static let whileRecording = ClipboardSnapshotLimits(maxTotalBytes: 5 * 1_024 * 1_024, maxSeconds: 0.5)
+    static let whileRecording = ClipboardSnapshotLimits(maxTotalBytes: maxBytes, maxSeconds: 0.5)
 }
 
 enum ClipboardFlavors {
@@ -139,13 +144,15 @@ struct ClipboardLeaseIO: Sendable {
     var restore: @Sendable (ClipboardSnapshot) -> (success: Bool, changeCount: Int)
     var schedule: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
     var now: @Sendable () -> TimeInterval
+    var sleep: @Sendable (TimeInterval) -> Void
 }
 
 struct ClipboardLeaseTiming: Equatable, Sendable {
     /// Time the target app gets to read the clipboard after Command-V.
     var restoreDelay: TimeInterval = 0.9
-    /// Used when the field cannot be read back, so nothing could confirm the paste earlier.
-    var unreadableRestoreDelay: TimeInterval = 0.5
+    /// Used when the field cannot be read back. Nothing can show that such an app is slow to paste,
+    /// and restoring too early would paste the old clipboard, so this is the longest delay.
+    var unreadableRestoreDelay: TimeInterval = 1.0
     /// A confirmed paste still keeps the text on the clipboard for at least this long.
     var earlyRestoreFloor: TimeInterval = 0.1
 }
@@ -164,6 +171,13 @@ final class ClipboardLease: @unchecked Sendable {
         case writeFailed
     }
 
+    enum Dispatch: Equatable, Sendable {
+        case sent
+        /// The clipboard no longer holds this text, so Command-V was not posted.
+        case notOwned
+        case postFailed
+    }
+
     private struct Active {
         var generation: UInt64
         var writtenChangeCount: Int
@@ -179,6 +193,10 @@ final class ClipboardLease: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var active: Active?
     private var prefetched: ClipboardSnapshot?
+    /// Moves on with every discard, so a read that was still running then is not stored.
+    private var prefetchGeneration: UInt64 = 0
+    /// Set by `flush()`. Nothing is borrowed or pasted any more.
+    private var closed = false
     private var ownWrites: [Int] = []
 
     init(io: ClipboardLeaseIO, timing: ClipboardLeaseTiming = ClipboardLeaseTiming()) {
@@ -187,6 +205,14 @@ final class ClipboardLease: @unchecked Sendable {
     }
 
     var hasPendingRestore: Bool { lock.withLock { active != nil } }
+
+    /// Waits until the clipboard was given back. Until then the target app may still be reading it,
+    /// so do not give that app other work. Returns early when the task is cancelled.
+    func waitUntilReturned() async {
+        while hasPendingRestore, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
 
     // MARK: Own writes
 
@@ -226,16 +252,31 @@ final class ClipboardLease: @unchecked Sendable {
 
     // MARK: Borrowing
 
+    /// Take this when the dictation starts, before handing `prefetchSnapshot` to another thread.
+    func prefetchTicket() -> UInt64 {
+        lock.withLock { prefetchGeneration }
+    }
+
     /// Saves the clipboard ahead of time. Call off the main thread, after recording has started.
-    func prefetchSnapshot() {
-        let borrowed = lock.withLock { active.map { $0.writtenChangeCount == io.changeCount() } ?? false }
-        guard !borrowed, case .available(let snapshot) = io.captureSnapshot(.whileRecording) else { return }
-        lock.withLock { prefetched = snapshot }
+    /// Does nothing when its dictation already ended.
+    func prefetchSnapshot(ticket: UInt64) {
+        let wanted = lock.withLock {
+            ticket == prefetchGeneration && !closed && active?.writtenChangeCount != io.changeCount()
+        }
+        guard wanted, case .available(let snapshot) = io.captureSnapshot(.whileRecording) else { return }
+        lock.withLock {
+            if ticket == prefetchGeneration, !closed { prefetched = snapshot }
+        }
     }
 
     /// Forgets an unused snapshot so clipboard contents are not kept in memory between dictations.
     func discardPrefetchedSnapshot() {
-        lock.withLock { prefetched = nil }
+        lock.withLock { forgetPrefetched() }
+    }
+
+    private func forgetPrefetched() {
+        prefetched = nil
+        prefetchGeneration &+= 1
     }
 
     /// Puts `text` on the clipboard for one paste, or leaves the clipboard alone.
@@ -257,6 +298,7 @@ final class ClipboardLease: @unchecked Sendable {
 
     /// Returns nil when the clipboard as it is now has not been saved yet.
     private func writeIfSaved(_ text: String) -> Acquisition? {
+        guard !closed else { return .unavailable(.closed) }
         let current = io.changeCount()
         let original: ClipboardSnapshot
         if let active, active.writtenChangeCount == current {
@@ -292,15 +334,22 @@ final class ClipboardLease: @unchecked Sendable {
         }
     }
 
-    /// Command-V was sent: put the previous clipboard back after the target app had time to read it.
-    func pasteDispatched(_ token: Token, canReadBack: Bool) {
-        let isCurrent = lock.withLock {
-            guard active?.generation == token.generation else { return false }
+    /// Posts Command-V if this text is still on the clipboard, and puts the previous contents back
+    /// after the target app had time to read it. `post` runs with the lock held, so `flush()` cannot
+    /// swap the clipboard between the check and the key press. It must not call back into the lease.
+    func dispatchPaste(_ token: Token, canReadBack: Bool, post: () -> Bool) -> Dispatch {
+        let result: Dispatch = lock.withLock {
+            guard !closed, active?.generation == token.generation, io.changeCount() == token.changeCount else {
+                return .notOwned
+            }
+            guard post() else { return .postFailed }
             active?.pastedAt = io.now()
-            return true
+            return .sent
         }
-        guard isCurrent else { return }
-        scheduleRestore(token, after: canReadBack ? timing.restoreDelay : timing.unreadableRestoreDelay)
+        if result == .sent {
+            scheduleRestore(token, after: canReadBack ? timing.restoreDelay : timing.unreadableRestoreDelay)
+        }
+        return result
     }
 
     /// The pasted text was seen in the field, so the clipboard can go back early.
@@ -315,10 +364,16 @@ final class ClipboardLease: @unchecked Sendable {
         if let remaining { scheduleRestore(token, after: remaining) }
     }
 
-    /// Restores synchronously, for quitting while a restore is still pending.
+    /// Restores synchronously and ends the lease for good, for quitting. Waits for the rest of
+    /// `earlyRestoreFloor` after a paste, so that quitting does not paste the previous clipboard.
     func flush() {
         lock.withLock {
-            prefetched = nil
+            closed = true
+            forgetPrefetched()
+            if let pastedAt = active?.pastedAt {
+                let left = timing.earlyRestoreFloor - (io.now() - pastedAt)
+                if left > 0 { io.sleep(left) }
+            }
             restoreNow()
         }
     }

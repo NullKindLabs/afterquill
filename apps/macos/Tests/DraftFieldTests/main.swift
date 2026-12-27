@@ -14,7 +14,7 @@ enum TextInserter {
     static var onCommandV: () -> Void = {}
     static func selectEditorText(in pid: pid_t) { fatalError() }
     static func postCommandV(to pid: pid_t) { commandVCount += 1; onCommandV() }
-    static func copyTextOnce(_ text: String) -> (success: Bool, changeCount: Int) {
+    static func copyOwnTextOnce(_ text: String) -> (success: Bool, changeCount: Int) {
         copied.append(text)
         return (true, copied.count)
     }

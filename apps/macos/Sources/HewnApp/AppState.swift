@@ -1675,7 +1675,10 @@ final class AppState: ObservableObject {
             }
             if clipboardPolicy == .restore, let target = capturedTarget {
                 // The microphone is running, so this can no longer delay it.
-                Task.detached(priority: .utility) { TextInserter.saveClipboardIfPasteIsLikely(for: target) }
+                let ticket = ClipboardLease.shared.prefetchTicket()
+                Task.detached(priority: .utility) {
+                    TextInserter.saveClipboardIfPasteIsLikely(for: target, ticket: ticket)
+                }
             }
             refreshIndicatorVisibility()
         case .markRecovering:

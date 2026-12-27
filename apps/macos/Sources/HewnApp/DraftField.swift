@@ -284,7 +284,7 @@ struct DraftField {
             guard io.clipboardChangeCount() == baselineClipboardCount else {
                 return .skippedClipboardChanged
             }
-            let copy = TextInserter.copyTextOnce(replacement)
+            let copy = TextInserter.copyOwnTextOnce(replacement)
             copiedForPaste = copy
             guard copy.success else { return .failed }
             guard TextInserter.clipboardHasText(copy.changeCount) else {
@@ -354,7 +354,7 @@ struct DraftField {
                 clipboardPreservedExternalCopy: true
             )
         }
-        let copy = TextInserter.copyTextOnce(replacement)
+        let copy = TextInserter.copyOwnTextOnce(replacement)
         guard copy.success else {
             return .applied(
                 copiedToClipboard: false,

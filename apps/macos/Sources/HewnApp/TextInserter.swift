@@ -138,12 +138,19 @@ enum TextInserter {
         return (ok, changeCount)
     }
 
+    /// For text Afterquill copies on its own, so the write is not taken for a user copy later.
+    static func copyOwnTextOnce(_ text: String) -> (success: Bool, changeCount: Int) {
+        let copy = copyTextOnce(text)
+        ClipboardLease.shared.recordOwnWrite(copy.changeCount)
+        return copy
+    }
+
     /// Saves the clipboard while the user speaks when delivery will probably paste. Reads nothing for
     /// native fields, whose delivery does not need the clipboard. Call off the main thread.
-    static func saveClipboardIfPasteIsLikely(for target: CapturedTarget) {
+    static func saveClipboardIfPasteIsLikely(for target: CapturedTarget, ticket: UInt64) {
         guard !target.isSelfApp, !target.isSecure, AXIsProcessTrusted() else { return }
         if target.hasIdentifiedField, let element = target.element, !ignoresSelectedTextWrites(element) { return }
-        ClipboardLease.shared.prefetchSnapshot()
+        ClipboardLease.shared.prefetchSnapshot(ticket: ticket)
     }
 
     static func clipboardHasText(_ changeCount: Int) -> Bool {
@@ -486,8 +493,8 @@ enum TextInserter {
             copyTextOnce: { copyTextOnce($0) },
             clipboardHasText: { clipboardHasText($0) },
             postCommandV: {
-                guard let pid = target?.pid else { return }
-                postCommandV(to: pid)
+                guard let pid = target?.pid else { return false }
+                return postCommandV(to: pid)
             },
             sleep: { Thread.sleep(forTimeInterval: $0) },
             onEvent: { event in
@@ -537,13 +544,15 @@ enum TextInserter {
 
     /// Asks an app that exposed no field to build its Accessibility tree, so that the next dictation
     /// can identify the field. Building the tree is slow in Electron, so call this only after
-    /// delivery, never before capture or microphone start. Works once per process, off the main thread.
+    /// delivery, never before capture or microphone start. It then waits until the clipboard was given
+    /// back, because a busy app could otherwise read it too late. Works once per process.
     static func wakeAccessibilityTreeIfNeeded(for target: CapturedTarget?) {
         guard let target, target.pid > 0, !target.isSelfApp, !target.isSecure, !target.hasIdentifiedField,
               AXIsProcessTrusted(),
               wokenApps.withLock({ $0.insert(target.pid).inserted }) else { return }
         let pid = target.pid
-        DispatchQueue.global(qos: .utility).async {
+        Task.detached(priority: .utility) {
+            await ClipboardLease.shared.waitUntilReturned()
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, axTimeout)
             let status = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -675,21 +684,25 @@ enum TextInserter {
         postCommand(key: 0, to: pid)
     }
 
-    static func postCommandV(to pid: pid_t? = nil) {
+    /// Returns false when the key press could not be created, so nothing was sent.
+    @discardableResult
+    static func postCommandV(to pid: pid_t? = nil) -> Bool {
         postCommand(key: 9, to: pid)
     }
 
-    private static func postCommand(key: CGKeyCode, to pid: pid_t?) {
+    @discardableResult
+    private static func postCommand(key: CGKeyCode, to pid: pid_t?) -> Bool {
         guard let source = CGEventSource(stateID: .hidSystemState)
-            ?? CGEventSource(stateID: .combinedSessionState) else { return }
-        let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
+            ?? CGEventSource(stateID: .combinedSessionState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
         // Explicitly set only Command so any lingering Option modifier bit from releasing ⌥ is cleared.
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        if let pid { down?.postToPid(pid) } else { down?.post(tap: .cghidEventTap) }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        if let pid { down.postToPid(pid) } else { down.post(tap: .cghidEventTap) }
         Thread.sleep(forTimeInterval: 0.005)
-        if let pid { up?.postToPid(pid) } else { up?.post(tap: .cghidEventTap) }
+        if let pid { up.postToPid(pid) } else { up.post(tap: .cghidEventTap) }
+        return true
     }
 }
 
@@ -721,7 +734,8 @@ private enum GeneralPasteboard {
                 ProcessInfo.processInfo.endActivity(activity.token)
             }
         },
-        now: { ProcessInfo.processInfo.systemUptime }
+        now: { ProcessInfo.processInfo.systemUptime },
+        sleep: { Thread.sleep(forTimeInterval: $0) }
     )
 
     private struct SendableActivity: @unchecked Sendable {
@@ -750,9 +764,10 @@ private enum GeneralPasteboard {
         return value
     }
 
-    /// macOS 15.4 and later can ask the user about each programmatic read, or refuse it. Never raise
-    /// that prompt in the middle of a dictation: read only when macOS allows it without asking. Read
-    /// by name so this builds with SDKs that do not declare the property.
+    /// macOS 15.4 and later can ask the user about each programmatic read, or refuse it. Do not read
+    /// when it is set to ask or to deny. `default` is still read: macOS currently allows that without a
+    /// prompt, but where it enforces this privacy setting, the first read can ask the user once and
+    /// then changes `default` to `ask`. Read by name so this builds with SDKs without the property.
     private static func mayRead() -> Bool {
         guard #available(macOS 15.4, *) else { return true }
         let key = "accessBehavior"
