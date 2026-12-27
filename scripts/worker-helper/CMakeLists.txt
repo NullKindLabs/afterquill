@@ -1,24 +1,7 @@
-# Optional warm local speech helper target added to the pinned whisper.cpp build tree.
-# It links the same static whisper/ggml libraries and decode defaults as whisper-cli.
-set(TARGET hewn-whisper-helper)
-add_executable(${TARGET} hewn-whisper-helper.cpp)
-
-include(DefaultTargetOptions)
-
-target_include_directories(${TARGET} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/..
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-)
-
-target_link_libraries(${TARGET} PRIVATE whisper Threads::Threads)
-
-set_target_properties(${TARGET} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
-
 # Whisper asks its abort callback only after the whole encoder, which is most of the time of a short
 # dictation. Ask it after every fourth layer as well. Without an abort callback, as in whisper-cli,
 # nothing changes.
+# This comes first, because later steps may compile a copy of whisper.cpp.
 set(WHISPER_CPP "${CMAKE_CURRENT_SOURCE_DIR}/../../src/whisper.cpp")
 set(ENCODER_GRAPH "        ggml_cgraph * gf = whisper_build_graph_encoder(wctx, wstate);\n")
 set(ENCODER_STOP [==[
@@ -44,3 +27,21 @@ if (PATCHED EQUAL -1)
     endif()
     file(WRITE "${WHISPER_CPP}" "${PATCHED_SOURCE}")
 endif()
+
+# Optional warm local speech helper target added to the pinned whisper.cpp build tree.
+# It links the same static whisper/ggml libraries and decode defaults as whisper-cli.
+set(TARGET hewn-whisper-helper)
+add_executable(${TARGET} hewn-whisper-helper.cpp)
+
+include(DefaultTargetOptions)
+
+target_include_directories(${TARGET} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+
+target_link_libraries(${TARGET} PRIVATE whisper Threads::Threads)
+
+set_target_properties(${TARGET} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
