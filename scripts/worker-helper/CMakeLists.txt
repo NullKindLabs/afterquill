@@ -1,6 +1,10 @@
 # Optional warm local speech helper target added to the pinned whisper.cpp build tree.
 # It links the same static whisper/ggml libraries and decode defaults as whisper-cli.
 set(TARGET hewn-whisper-helper)
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/reuse-detected-encoding.cmake)
+hewn_reuse_detected_encoding(whisper)
+
 add_executable(${TARGET} hewn-whisper-helper.cpp)
 
 include(DefaultTargetOptions)
