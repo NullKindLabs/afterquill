@@ -714,6 +714,74 @@ expect(HistoryQuery.filter(sampleHistory, search: "release").map(\.id) == ["h2"]
 expect(HistoryQuery.filter(sampleHistory, search: "zzz").isEmpty, "search with no match returns empty")
 expect(HistoryQuery.filter(sampleHistory, search: "  meeting  ").map(\.id) == ["h2"], "search trims surrounding whitespace")
 
+// Unicode and boundary edge cases for the ASCII fast path in HistoryQuery.filter
+let edgeHistory: [HistoryEntry] = [
+    HistoryEntry(id: "e1", createdAtUnix: 100, appName: "Notes", text: "भाई कल meeting है। ನಾಳೆ meeting ಇದೆ."),
+    HistoryEntry(id: "e2", createdAtUnix: 101, appName: nil, text: "कलmatchहै"),
+    HistoryEntry(id: "e3", createdAtUnix: 102, appName: nil, text: "cafe\u{0301}"),
+    HistoryEntry(id: "e4", createdAtUnix: 103, appName: nil, text: "20\u{212A} resistor"),
+    HistoryEntry(id: "e5", createdAtUnix: 104, appName: nil, text: "abc\u{212A}"),
+    HistoryEntry(id: "e6", createdAtUnix: 105, appName: nil, text: "\u{0130}stanbul"),
+    HistoryEntry(id: "e7", createdAtUnix: 106, appName: nil, text: "line1\r\nline2"),
+    HistoryEntry(id: "e8", createdAtUnix: 107, appName: nil, text: "\u{0600}lead"),
+    HistoryEntry(id: "e9", createdAtUnix: 108, appName: "App\u{212A}", text: "plain"),
+    HistoryEntry(id: "e10", createdAtUnix: 109, appName: nil, text: ""),
+]
+for probe in [
+    "", "   ", "meeting", "MEETING", "match", "cafe", "café", "cafe\u{0301}",
+    "20k", "abck", "k", "K", "i", "istanbul", "\u{0130}", "line1\r", "\nline2",
+    "lead", "appk", "भाई", "ನಾಳೆ", "zzz", "line1\r\nline2", "1\r\n",
+] {
+    let q = probe.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let expected = q.isEmpty ? edgeHistory : edgeHistory.filter {
+        $0.text.lowercased().contains(q) || ($0.appName ?? "").lowercased().contains(q)
+    }
+    expect(
+        HistoryQuery.filter(edgeHistory, search: probe).map(\.id) == expected.map(\.id),
+        "HistoryQuery.filter matches reference semantics for \(probe.debugDescription)"
+    )
+}
+
+// DST spring-forward (23h) and fall-back (25h) + equal-timestamp tie-breaking + epoch 0 in UTC-8
+var nyCalendar = Calendar(identifier: .gregorian)
+nyCalendar.timeZone = TimeZone(identifier: "America/New_York")!
+let dstEntries: [HistoryEntry] = [
+    // 2026-03-08 (spring-forward, 23h day in New York): 00:30 EST, 03:30 EDT, 23:30 EDT
+    HistoryEntry(id: "sf-1", createdAtUnix: 1_772_947_800, appName: nil, text: "before spring"),
+    HistoryEntry(id: "sf-2", createdAtUnix: 1_772_955_000, appName: nil, text: "after spring"),
+    HistoryEntry(id: "sf-3", createdAtUnix: 1_773_027_000, appName: nil, text: "late spring"),
+    // 2026-03-09 00:30 EDT (next day)
+    HistoryEntry(id: "sf-next", createdAtUnix: 1_773_030_600, appName: nil, text: "next day"),
+    // 2026-11-01 (fall-back, 25h day in New York): 00:30 EDT, 01:30 EDT, 01:30 EST, 23:30 EST
+    HistoryEntry(id: "fb-1", createdAtUnix: 1_793_507_400, appName: nil, text: "before fallback"),
+    HistoryEntry(id: "fb-2", createdAtUnix: 1_793_511_000, appName: nil, text: "first 0130"),
+    HistoryEntry(id: "fb-3", createdAtUnix: 1_793_514_600, appName: nil, text: "second 0130"),
+    HistoryEntry(id: "fb-4", createdAtUnix: 1_793_593_800, appName: nil, text: "late fallback"),
+    // 2026-11-02 00:30 EST (next day)
+    HistoryEntry(id: "fb-next", createdAtUnix: 1_793_597_400, appName: nil, text: "after fallback"),
+    // Equal timestamp tie-breaker (descending id)
+    HistoryEntry(id: "tie-a", createdAtUnix: 1_793_597_400, appName: nil, text: "tie a"),
+    HistoryEntry(id: "tie-b", createdAtUnix: 1_793_597_400, appName: nil, text: "tie b"),
+]
+let dstGroups = HistoryQuery.groupedByDay(dstEntries, calendar: nyCalendar)
+expect(dstGroups.count == 4, "DST entries group into 4 exact New York calendar days")
+expect(dstGroups[0].entries.map(\.id) == ["tie-b", "tie-a", "fb-next"], "fall-back next day and equal-timestamp tie order")
+expect(dstGroups[1].entries.map(\.id) == ["fb-4", "fb-3", "fb-2", "fb-1"], "25-hour fall-back day keeps all four entries together")
+expect(dstGroups[2].entries.map(\.id) == ["sf-next"], "spring-forward next day separates cleanly")
+expect(dstGroups[3].entries.map(\.id) == ["sf-3", "sf-2", "sf-1"], "23-hour spring-forward day keeps all three entries together")
+
+var laCalendar = Calendar(identifier: .gregorian)
+laCalendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+let epochGroups = HistoryQuery.groupedByDay([
+    HistoryEntry(id: "e0", createdAtUnix: 0, appName: nil, text: "epoch"),
+    HistoryEntry(id: "e1", createdAtUnix: 10, appName: nil, text: "ten"),
+    HistoryEntry(id: "e2", createdAtUnix: 30_000, appName: nil, text: "next LA day"),
+    HistoryEntry(id: "emax", createdAtUnix: 1 << 53, appName: nil, text: "far future"),
+], calendar: laCalendar)
+expect(epochGroups.count == 3, "epoch 0 in UTC-8 and far-future timestamps group without trapping")
+expect(epochGroups.last?.entries.map(\.id) == ["e1", "e0"], "negative local startOfDay stays grouped cleanly")
+expect(HistoryQuery.groupedByDay([], calendar: nyCalendar).isEmpty, "empty history produces no day groups")
+
 var utcCalendar = Calendar(identifier: .gregorian)
 utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
 let groups = HistoryQuery.groupedByDay(sampleHistory, calendar: utcCalendar)

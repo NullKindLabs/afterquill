@@ -137,12 +137,34 @@ export function formatTime(unixSeconds: number): string {
   }
 }
 
-export function formatClock(unixSeconds: number): string {
-  try {
-    return new Date(unixSeconds * 1000).toLocaleTimeString(undefined, {
+let clockFormatter: Intl.DateTimeFormat | null = null;
+let historyDayFormatter: Intl.DateTimeFormat | null = null;
+
+function getClockFormatter(): Intl.DateTimeFormat {
+  if (!clockFormatter) {
+    clockFormatter = new Intl.DateTimeFormat(undefined, {
       hour: "2-digit",
       minute: "2-digit",
     });
+  }
+  return clockFormatter;
+}
+
+function getHistoryDayFormatter(): Intl.DateTimeFormat {
+  if (!historyDayFormatter) {
+    historyDayFormatter = new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+  }
+  return historyDayFormatter;
+}
+
+export function formatClock(unixSeconds: number): string {
+  if (!Number.isFinite(unixSeconds)) return "";
+  try {
+    return getClockFormatter().format(unixSeconds * 1000);
   } catch {
     return "";
   }
@@ -186,7 +208,9 @@ export function groupHistoryByDay(entries: HistoryEntry[], now = new Date()): Hi
           ? "Today"
           : key === yesterdayKey
             ? "Yesterday"
-            : d.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+            : Number.isFinite(d.getTime())
+              ? getHistoryDayFormatter().format(d)
+              : "Invalid Date";
       group = { key, title, entries: [] };
       groups.set(key, group);
     }
