@@ -137,12 +137,17 @@ export function formatTime(unixSeconds: number): string {
   }
 }
 
-export function formatClock(unixSeconds: number): string {
+export function createClockFormatter(): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function formatClock(unixSeconds: number, formatter?: Intl.DateTimeFormat): string {
+  if (!Number.isFinite(unixSeconds)) return "";
   try {
-    return new Date(unixSeconds * 1000).toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    return (formatter ?? createClockFormatter()).format(unixSeconds * 1000);
   } catch {
     return "";
   }
@@ -175,18 +180,32 @@ export function groupHistoryByDay(entries: HistoryEntry[], now = new Date()): Hi
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
   const yesterdayKey = dayKey(yesterday);
+  // Scoped to this call so locale/timezone changes take effect immediately while still
+  // constructing Intl.DateTimeFormat at most once across all day groups.
+  let dayFormatter: Intl.DateTimeFormat | null = null;
   const groups = new Map<string, HistoryDayGroup>();
   for (const entry of sorted) {
     const d = new Date(entry.createdAtUnix * 1000);
     const key = dayKey(d);
     let group = groups.get(key);
     if (!group) {
-      const title =
-        key === todayKey
-          ? "Today"
-          : key === yesterdayKey
-            ? "Yesterday"
-            : d.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+      let title: string;
+      if (key === todayKey) {
+        title = "Today";
+      } else if (key === yesterdayKey) {
+        title = "Yesterday";
+      } else if (Number.isFinite(d.getTime())) {
+        if (!dayFormatter) {
+          dayFormatter = new Intl.DateTimeFormat(undefined, {
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+          });
+        }
+        title = dayFormatter.format(d);
+      } else {
+        title = "Invalid Date";
+      }
       group = { key, title, entries: [] };
       groups.set(key, group);
     }
