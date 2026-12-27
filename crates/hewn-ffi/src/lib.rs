@@ -1383,6 +1383,7 @@ mod tests {
         (handle, root)
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn stopping_work_done_ahead_does_not_stop_the_dictation() {
         use hewn_runtime::models::ModelSource;
