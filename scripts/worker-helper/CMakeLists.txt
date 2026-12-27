@@ -35,6 +35,9 @@ set(TARGET hewn-whisper-helper)
 include(${CMAKE_CURRENT_SOURCE_DIR}/reuse-detected-encoding.cmake)
 hewn_reuse_detected_encoding(whisper)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/reduce-inference-memory.cmake)
+hewn_reduce_inference_memory(whisper)
+
 add_executable(${TARGET} hewn-whisper-helper.cpp)
 
 include(DefaultTargetOptions)
