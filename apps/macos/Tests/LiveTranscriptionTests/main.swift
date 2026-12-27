@@ -185,5 +185,85 @@ do {
     expect(helper.state.withLock(\.running) == 0, "its request is stopped")
 }
 
+// Chunked LiveAudio path avoids audio(from: 0) over-copy and nextStableSegment array return.
+do {
+    final class ChunkedReplay: LiveAudio {
+        private struct State {
+            var heard = 0
+            var recording = true
+            var audioFromZeroCount = 0
+            var nextSegArrayCount = 0
+            var sliceCount = 0
+            var writeSliceCount = 0
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        let samples: [Float]
+        init(_ samples: [Float]) { self.samples = samples }
+        func isRecording() -> Bool {
+            state.withLock { s in
+                guard s.recording else { return false }
+                s.heard = min(samples.count, s.heard + rate / 20)
+                return true
+            }
+        }
+        func audio(from offset: Int) -> [Float] {
+            state.withLock { s in
+                if offset == 0 { s.audioFromZeroCount += 1 }
+                return Array(samples[..<s.heard].dropFirst(offset))
+            }
+        }
+        func nextStableSegment(after offset: Int) -> [Float]? {
+            state.withLock { $0.nextSegArrayCount += 1 }
+            return nil
+        }
+        func nextStableSegmentEnd(after offset: Int) -> Int? {
+            let heard = state.withLock(\.heard)
+            guard let end = RecordingSegments.findStableSegmentEnd(in: Array(samples[..<heard]), after: offset),
+                  samples[end..<heard].contains(where: { abs($0) > 0.025 }) else { return nil }
+            return end
+        }
+        func sampleSlice(in range: Range<Int>) -> AudioChunkSlice? {
+            state.withLock { s in
+                guard range.lowerBound >= 0, range.upperBound <= s.heard else { return nil }
+                s.sliceCount += 1
+                return AudioChunkSlice(pieces: [samples[range]])
+            }
+        }
+        func writeSegment(_ samples: [Float], in directory: URL) throws -> URL {
+            directory.appending(path: "\(samples.count)")
+        }
+        func writeSegment(_ samples: AudioChunkSlice, in directory: URL) throws -> URL {
+            state.withLock { $0.writeSliceCount += 1 }
+            return directory.appending(path: "\(samples.count)")
+        }
+        func releaseChunked() async -> AudioChunkSlice {
+            while state.withLock(\.heard) < samples.count { try? await Task.sleep(for: .milliseconds(1)) }
+            state.withLock { $0.recording = false }
+            var pieces: [ArraySlice<Float>] = []
+            for start in stride(from: 0, to: samples.count, by: 16_000) {
+                pieces.append(samples[start..<min(samples.count, start + 16_000)])
+            }
+            return AudioChunkSlice(pieces: pieces)
+        }
+        var counts: (Int, Int, Int, Int) {
+            state.withLock { ($0.audioFromZeroCount, $0.nextSegArrayCount, $0.sliceCount, $0.writeSliceCount) }
+        }
+    }
+
+    let audio = recording(10, words: [0.5...7, 7.8...9.2])
+    let replay = ChunkedReplay(audio)
+    let helper = Helper()
+    let session = LiveTranscription(
+        recorder: replay, directory: FileManager.default.temporaryDirectory, joinsParts: true, poll: .milliseconds(2),
+        transcribe: { try helper.transcribe($0) }, stopRequest: { helper.stop() }
+    )
+    let ready = try await session.finish(await replay.releaseChunked())
+    let (_, nextSegArrayCount, sliceCount, writeSliceCount) = replay.counts
+    expect(ready.prefix.count > 7 * rate && ready.prefix.count < Int(7.8 * Double(rate)), "chunked path joins part")
+    expect(ready.tail?.start == ready.prefix.count, "chunked path finishes tail")
+    expect(nextSegArrayCount == 0, "nextStableSegment array overload is unused when end overload exists")
+    expect(sliceCount > 0 && writeSliceCount == sliceCount, "chunked slice and write overloads are used")
+}
+
 print("LiveTranscriptionTests: \(Tally.passed) passed, \(Tally.failed) failed")
 if Tally.failed > 0 { exit(1) }

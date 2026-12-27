@@ -216,6 +216,104 @@ final class AudioRecorder: @unchecked Sendable {
         let lastBufferTime: TimeInterval
     }
 
+    /// Fixed 1 s (64 KB) immutable chunks prevent full-buffer CoW copies on the audio tap thread
+    /// and avoid doubling allocations as a recording grows up to 120 s.
+    struct SampleBuffer {
+        static let chunkSamples = 16_000
+        private var sealed: [[Float]] = []
+        private var tail: [Float] = []
+        private(set) var count = 0
+
+        mutating func reset(reserveFirstChunk: Bool, maxSamples: Int) {
+            sealed.removeAll(keepingCapacity: false)
+            tail.removeAll(keepingCapacity: false)
+            count = 0
+            if reserveFirstChunk {
+                let maxChunks = max(1, (maxSamples + Self.chunkSamples - 1) / Self.chunkSamples)
+                sealed.reserveCapacity(maxChunks)
+                tail.reserveCapacity(Self.chunkSamples)
+            }
+        }
+
+        mutating func append(_ buffer: UnsafeBufferPointer<Float>, limit: Int) {
+            let remaining = limit - count
+            guard remaining > 0, let base = buffer.baseAddress else { return }
+            var copied = 0
+            let toCopy = min(buffer.count, remaining)
+            while copied < toCopy {
+                if tail.isEmpty && tail.capacity < Self.chunkSamples {
+                    tail.reserveCapacity(Self.chunkSamples)
+                }
+                let space = Self.chunkSamples - tail.count
+                let take = min(space, toCopy - copied)
+                tail.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: copied), count: take))
+                copied += take
+                count += take
+                if tail.count == Self.chunkSamples {
+                    let full = tail
+                    tail = []
+                    sealed.append(full)
+                }
+            }
+        }
+
+        /// Returns immutable references to full chunks plus a copy of only the overlapping active
+        /// tail (<= 64 KB), so callers never share a CoW reference with the tap thread.
+        func slice(in range: Range<Int>) -> AudioChunkSlice {
+            let lo = max(0, min(count, range.lowerBound))
+            let hi = max(lo, min(count, range.upperBound))
+            guard lo < hi else { return .empty }
+
+            let firstChunk = lo / Self.chunkSamples
+            let lastChunk = (hi - 1) / Self.chunkSamples
+            var pieces: [ArraySlice<Float>] = []
+            pieces.reserveCapacity(lastChunk - firstChunk + 1)
+
+            var chunkIdx = firstChunk
+            while chunkIdx < sealed.count {
+                let chunkStart = chunkIdx * Self.chunkSamples
+                if chunkStart >= hi { break }
+                let localStart = max(0, lo - chunkStart)
+                let localEnd = min(Self.chunkSamples, hi - chunkStart)
+                if localStart < localEnd {
+                    pieces.append(sealed[chunkIdx][localStart..<localEnd])
+                }
+                chunkIdx += 1
+            }
+
+            let tailStart = sealed.count * Self.chunkSamples
+            if hi > tailStart {
+                let localStart = max(0, lo - tailStart)
+                let localEnd = min(tail.count, hi - tailStart)
+                if localStart < localEnd {
+                    var tailCopy: [Float] = []
+                    tailCopy.reserveCapacity(localEnd - localStart)
+                    tailCopy.append(contentsOf: tail[localStart..<localEnd])
+                    pieces.append(tailCopy[...])
+                }
+            }
+            return AudioChunkSlice(pieces: pieces)
+        }
+
+        mutating func drain() -> AudioChunkSlice {
+            let oldSealed = sealed
+            let oldTail = tail
+            sealed = []
+            tail = []
+            count = 0
+            guard !oldSealed.isEmpty || !oldTail.isEmpty else { return .empty }
+            var pieces: [ArraySlice<Float>] = []
+            pieces.reserveCapacity(oldSealed.count + (oldTail.isEmpty ? 0 : 1))
+            for chunk in oldSealed {
+                pieces.append(chunk[...])
+            }
+            if !oldTail.isEmpty {
+                pieces.append(oldTail[...])
+            }
+            return AudioChunkSlice(pieces: pieces)
+        }
+    }
+
     private let maxDurationSeconds = 120.0
     private let targetSampleRate = 16_000.0
     private let maxConfigRestarts = 3
@@ -226,7 +324,7 @@ final class AudioRecorder: @unchecked Sendable {
     private let teardown = EngineTeardown()
     private var engine: AVAudioEngine?
     private var tapInstalled = false
-    private var samples: [Float] = []
+    private var samples = SampleBuffer()
     private var recording = false
     private var isRestarting = false
     private var hasReceivedBuffer = false
@@ -296,8 +394,7 @@ final class AudioRecorder: @unchecked Sendable {
             lock.unlock()
             return
         }
-        samples.removeAll(keepingCapacity: true)
-        samples.reserveCapacity(Int(targetSampleRate * 15))
+        samples.reset(reserveFirstChunk: true, maxSamples: Int(targetSampleRate * maxDurationSeconds))
         currentLevel = 0
         lastLevelEmit = 0
         maxDurationNotified = false
@@ -394,6 +491,7 @@ final class AudioRecorder: @unchecked Sendable {
             if captureGeneration == generation && self.engine === engine {
                 recording = false
                 isRestarting = false
+                samples.reset(reserveFirstChunk: false, maxSamples: 0)
                 self.engine = nil
                 self.configObserver = nil
                 self.tapInstalled = false
@@ -455,50 +553,46 @@ final class AudioRecorder: @unchecked Sendable {
         var tapError: NSError?
         let installed = HewnInstallTapSafely(input, 0, 1024, tapFormat, { [weak self] buffer, _ in
             guard let self else { return }
-            let monoSamples = tapConverter.convert(buffer)
-            guard !monoSamples.isEmpty else { return }
-
-            // Compute RMS amplitude.
-            var sumSq: Float = 0
-            for s in monoSamples {
-                sumSq += s * s
-            }
-            let rms = sqrt(sumSq / Float(monoSamples.count))
-            let normalized = min(1.0, max(0.0, rms * 6.5))
-
-            let now = ProcessInfo.processInfo.systemUptime
             var emitLevel: Float?
             var notifyMaxDuration = false
-            self.lock.lock()
-            if self.recording && self.captureGeneration == generation {
-                self.lastBufferUptime = now
-                self.hasReceivedBuffer = true
-                if let steadyStart = self.steadyAudioStart {
-                    if self.configRestarts > 0 && now - steadyStart >= self.configResetSeconds {
-                        self.configRestarts = 0
-                    }
-                } else {
-                    self.steadyAudioStart = now
+            tapConverter.withConvertedSamples(from: buffer) { monoSamples in
+                guard !monoSamples.isEmpty else { return }
+
+                // Compute RMS amplitude.
+                var sumSq: Float = 0
+                for s in monoSamples {
+                    sumSq += s * s
                 }
-                let remaining = maxSamples - self.samples.count
-                if remaining > 0 {
-                    if monoSamples.count <= remaining {
-                        self.samples.append(contentsOf: monoSamples)
+                let rms = sqrt(sumSq / Float(monoSamples.count))
+                let normalized = min(1.0, max(0.0, rms * 6.5))
+
+                let now = ProcessInfo.processInfo.systemUptime
+                self.lock.lock()
+                if self.recording && self.captureGeneration == generation {
+                    self.lastBufferUptime = now
+                    self.hasReceivedBuffer = true
+                    if let steadyStart = self.steadyAudioStart {
+                        if self.configRestarts > 0 && now - steadyStart >= self.configResetSeconds {
+                            self.configRestarts = 0
+                        }
                     } else {
-                        self.samples.append(contentsOf: monoSamples[0..<remaining])
+                        self.steadyAudioStart = now
+                    }
+                    if self.samples.count < maxSamples {
+                        self.samples.append(monoSamples, limit: maxSamples)
+                    }
+                    if self.samples.count >= maxSamples && !self.maxDurationNotified {
+                        self.maxDurationNotified = true
+                        notifyMaxDuration = true
+                    }
+                    self.currentLevel = normalized
+                    if now - self.lastLevelEmit >= 0.05 {
+                        self.lastLevelEmit = now
+                        emitLevel = normalized
                     }
                 }
-                if self.samples.count >= maxSamples && !self.maxDurationNotified {
-                    self.maxDurationNotified = true
-                    notifyMaxDuration = true
-                }
-                self.currentLevel = normalized
-                if now - self.lastLevelEmit >= 0.05 {
-                    self.lastLevelEmit = now
-                    emitLevel = normalized
-                }
+                self.lock.unlock()
             }
-            self.lock.unlock()
 
             if let emitLevel {
                 self.onLevel?(emitLevel)
@@ -667,24 +761,59 @@ final class AudioRecorder: @unchecked Sendable {
     /// Polls for the next stable audio chunk ending inside a natural speech pause, leaving
     /// a trailing reserve in the live buffer. `offset` is the sum of previously consumed
     /// sample counts. Performs no I/O and never touches the audio callback path.
-    func nextStableSegment(after offset: Int) -> [Float]? {
+    func nextStableSegmentEnd(after offset: Int) -> Int? {
+        guard offset >= 0 else { return nil }
         lock.lock()
-        let snapshot = recording ? samples : []
+        let snapshot = (recording && offset < samples.count) ? samples.slice(in: offset..<samples.count) : .empty
         lock.unlock()
-        guard let end = RecordingSegments.findStableSegmentEnd(in: snapshot, after: offset),
-              snapshot[end...].contains(where: { abs($0) > 0.025 }) else { return nil }
-        return Array(snapshot[offset..<end])
+        guard let relEnd = RecordingSegments.findStableSegmentEnd(in: snapshot, after: 0),
+              snapshot.contains(from: relEnd, where: { abs($0) > 0.025 }) else { return nil }
+        return offset + relEnd
+    }
+
+    func nextStableSegment(after offset: Int) -> [Float]? {
+        guard offset >= 0 else { return nil }
+        lock.lock()
+        let snapshot = (recording && offset < samples.count) ? samples.slice(in: offset..<samples.count) : .empty
+        lock.unlock()
+        guard let relEnd = RecordingSegments.findStableSegmentEnd(in: snapshot, after: 0),
+              snapshot.contains(from: relEnd, where: { abs($0) > 0.025 }) else { return nil }
+        let segment = snapshot.dropFirst(0)
+        var out: [Float] = []
+        out.reserveCapacity(relEnd)
+        var remaining = relEnd
+        for piece in segment.pieces where remaining > 0 {
+            let take = min(remaining, piece.count)
+            out.append(contentsOf: piece.prefix(take))
+            remaining -= take
+        }
+        return out
     }
 
     /// A copy of the live recording from `offset` on.
     func audio(from offset: Int) -> [Float] {
+        let start = max(0, offset)
         lock.lock()
-        defer { lock.unlock() }
-        return Array(samples.dropFirst(offset))
+        let snapshot = start < samples.count ? samples.slice(in: start..<samples.count) : .empty
+        lock.unlock()
+        return snapshot.toArray()
+    }
+
+    /// Immutable chunked snapshot covering `range` without flattening or holding a CoW reference
+    /// to the active tail.
+    func sampleSlice(in range: Range<Int>) -> AudioChunkSlice? {
+        lock.lock()
+        let snapshot = recording ? samples.slice(in: range) : nil
+        lock.unlock()
+        return snapshot
     }
 
     /// Writes a segment of 16 kHz mono Float32 samples as a private 0600 temporary WAV file.
     func writeSegment(_ samples: [Float], in directory: URL) throws -> URL {
+        try writeSegment(AudioChunkSlice(samples), in: directory)
+    }
+
+    func writeSegment(_ samples: AudioChunkSlice, in directory: URL) throws -> URL {
         guard !samples.isEmpty else {
             throw NSError(
                 domain: "HewnAudio",
@@ -692,12 +821,16 @@ final class AudioRecorder: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "Recording segment was empty."]
             )
         }
-        return try writeWav(samples: samples[...], in: directory, prefix: "hewn-rec")
+        return try writeWav(samples: samples, in: directory, prefix: "hewn-rec")
     }
 
     func writeRecording(_ captured: [Float], in directory: URL, droppingFirst: Int = 0) throws -> URL {
+        try writeRecording(AudioChunkSlice(captured), in: directory, droppingFirst: droppingFirst)
+    }
+
+    func writeRecording(_ captured: AudioChunkSlice, in directory: URL, droppingFirst: Int = 0) throws -> URL {
         let start = min(captured.count, max(0, droppingFirst))
-        let slice = captured[start...]
+        let slice = captured.dropFirst(start)
         guard slice.count >= Int(targetSampleRate * 0.15) else {
             throw NSError(
                 domain: "HewnAudio",
@@ -712,11 +845,15 @@ final class AudioRecorder: @unchecked Sendable {
         _ = stopCapture(waitForTeardown: true)
     }
 
-    private func writeWav(samples: ArraySlice<Float>, in directory: URL, prefix: String) throws -> URL {
+    private func writeWav(samples: AudioChunkSlice, in directory: URL, prefix: String) throws -> URL {
+        let numSamples = samples.count
+        let sampleRate = Int(targetSampleRate)
+        precondition(sampleRate > 0 && sampleRate <= Int(UInt32.max / 2), "Invalid WAV sample rate")
+        precondition(numSamples <= Int((UInt32.max - 36) / 2), "WAV sample count exceeds RIFF size limit")
+
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let filename = "\(prefix)-\(UUID().uuidString).wav"
         let url = directory.appendingPathComponent(filename)
-        let wavData = Self.encodePCM16Wav(samples: samples, sampleRate: Int(targetSampleRate))
 
         let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else {
@@ -727,21 +864,67 @@ final class AudioRecorder: @unchecked Sendable {
             )
         }
         defer { close(fd) }
+
+        func writeAll(_ base: UnsafeRawPointer, count: Int) throws {
+            var written = 0
+            while written < count {
+                let n = write(fd, base.advanced(by: written), count - written)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 {
+                    throw NSError(
+                        domain: "HewnAudio",
+                        code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "Failed writing temporary local audio file."]
+                    )
+                }
+                written += n
+            }
+        }
+
+        // Stream PCM16 bytes through a fixed 64 KB buffer so long recordings avoid allocating a
+        // second multi-MB contiguous WAV buffer on the heap.
+        let maxChunkSamples = 32_768
+        let chunkCap = max(1, min(numSamples, maxChunkSamples))
+        let bufBytes = (numSamples <= maxChunkSamples) ? (44 + chunkCap * 2) : (chunkCap * 2)
+        guard let raw = malloc(bufBytes) else {
+            preconditionFailure("Failed to allocate WAV encode buffer")
+        }
+        defer { free(raw) }
+        let base = raw.bindMemory(to: UInt8.self, capacity: bufBytes)
+
         do {
-            try wavData.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let n = write(fd, base.advanced(by: written), raw.count - written)
-                    if n < 0 && errno == EINTR { continue }
-                    if n <= 0 {
-                        throw NSError(
-                            domain: "HewnAudio",
-                            code: 4,
-                            userInfo: [NSLocalizedDescriptionKey: "Failed writing temporary local audio file."]
-                        )
+            Self.writeWavHeader(to: base, numSamples: numSamples, sampleRate: sampleRate)
+            if numSamples <= maxChunkSamples {
+                var out = base + 44
+                for piece in samples.pieces {
+                    piece.withUnsafeBufferPointer { src in
+                        Self.encodePCM16Samples(src: src, to: out)
+                        out += src.count * 2
                     }
-                    written += n
+                }
+                try writeAll(raw, count: 44 + numSamples * 2)
+            } else {
+                try writeAll(raw, count: 44)
+                var buffered = 0
+                for piece in samples.pieces {
+                    try piece.withUnsafeBufferPointer { src in
+                        guard let srcBase = src.baseAddress else { return }
+                        var offset = 0
+                        while offset < src.count {
+                            let take = min(src.count - offset, chunkCap - buffered)
+                            let slice = UnsafeBufferPointer(start: srcBase.advanced(by: offset), count: take)
+                            Self.encodePCM16Samples(src: slice, to: base + buffered * 2)
+                            buffered += take
+                            offset += take
+                            if buffered == chunkCap {
+                                try writeAll(raw, count: buffered * 2)
+                                buffered = 0
+                            }
+                        }
+                    }
+                }
+                if buffered > 0 {
+                    try writeAll(raw, count: buffered * 2)
                 }
             }
         } catch {
@@ -751,9 +934,10 @@ final class AudioRecorder: @unchecked Sendable {
         return url
     }
 
-    /// Returns the audio at once. Stopping and releasing the engine takes tens of milliseconds and
-    /// adds no audio, so by default it runs in the background while transcription starts.
-    func stopCapture(waitForTeardown: Bool = false) -> [Float] {
+    /// Returns the audio at once without flattening chunks. Stopping and releasing the engine
+    /// takes tens of milliseconds and adds no audio, so by default it runs in the background while
+    /// transcription starts.
+    func stopCaptureChunks(waitForTeardown: Bool = false) -> AudioChunkSlice {
         lock.lock()
         captureGeneration &+= 1
         let eng = engine
@@ -768,8 +952,7 @@ final class AudioRecorder: @unchecked Sendable {
         hasReceivedBuffer = false
         steadyAudioStart = nil
         currentLevel = 0
-        let captured = samples
-        samples.removeAll(keepingCapacity: false)
+        let captured = samples.drain()
         lock.unlock()
 
         if let eng {
@@ -784,27 +967,41 @@ final class AudioRecorder: @unchecked Sendable {
         return captured
     }
 
+    func stopCapture(waitForTeardown: Bool = false) -> [Float] {
+        stopCaptureChunks(waitForTeardown: waitForTeardown).toArray()
+    }
+
     /// Per-tap converter so a late callback from a removed tap can never share mutable state
     /// with a newly installed tap.
-    private final class TapConverter: @unchecked Sendable {
+    final class TapConverter: @unchecked Sendable {
         private let targetFormat: AVAudioFormat
         private var converter: AVAudioConverter?
         private var inputFormat: AVAudioFormat?
+        private var outBuffer: AVAudioPCMBuffer?
 
         init(targetFormat: AVAudioFormat) {
             self.targetFormat = targetFormat
         }
 
-        func convert(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        /// Scopes the borrowed sample pointer to `body` while explicitly extending the owning
+        /// `AVAudioPCMBuffer`'s lifetime (either `buffer` on passthrough or the reused `outBuffer`
+        /// on conversion), avoiding per-callback `[Float]` allocations on the audio tap thread.
+        func withConvertedSamples(
+            from buffer: AVAudioPCMBuffer,
+            _ body: (UnsafeBufferPointer<Float>) -> Void
+        ) {
             let format = buffer.format
             guard buffer.frameLength > 0, format.sampleRate > 0, format.channelCount > 0 else {
-                return []
+                return
             }
             if format.commonFormat == .pcmFormatFloat32,
                format.channelCount == 1,
                format.sampleRate == targetFormat.sampleRate,
                let ch = buffer.floatChannelData?[0] {
-                return Array(UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength)))
+                withExtendedLifetime(buffer) {
+                    body(UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength)))
+                }
+                return
             }
 
             let activeConverter: AVAudioConverter?
@@ -819,17 +1016,25 @@ final class AudioRecorder: @unchecked Sendable {
                 activeConverter = created
             }
 
-            guard let activeConverter else { return [] }
+            guard let activeConverter else { return }
             let ratio = targetFormat.sampleRate / format.sampleRate
-            guard ratio.isFinite, ratio > 0 else { return [] }
+            guard ratio.isFinite, ratio > 0 else { return }
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
-            guard capacity > 0,
-                  let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
-                return []
+            guard capacity > 0 else { return }
+            let out: AVAudioPCMBuffer
+            if let existing = outBuffer, existing.frameCapacity >= capacity {
+                out = existing
+            } else {
+                guard let created = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(capacity, 1024)) else {
+                    return
+                }
+                outBuffer = created
+                out = created
             }
+            out.frameLength = 0
             var provided = false
             var error: NSError?
-            activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
+            activeConverter.convert(to: out, error: &error) { _, outStatus in
                 if provided {
                     outStatus.pointee = .noDataNow
                     return nil
@@ -838,11 +1043,13 @@ final class AudioRecorder: @unchecked Sendable {
                 outStatus.pointee = .haveData
                 return buffer
             }
-            if error != nil || outBuffer.frameLength == 0 {
-                return []
+            if error != nil || out.frameLength == 0 {
+                return
             }
-            guard let ch = outBuffer.floatChannelData?[0] else { return [] }
-            return Array(UnsafeBufferPointer(start: ch, count: Int(outBuffer.frameLength)))
+            guard let ch = out.floatChannelData?[0] else { return }
+            withExtendedLifetime(out) {
+                body(UnsafeBufferPointer(start: ch, count: Int(out.frameLength)))
+            }
         }
     }
 
@@ -858,18 +1065,10 @@ final class AudioRecorder: @unchecked Sendable {
         a.isInterleaved == b.isInterleaved
     }
 
-    static func encodePCM16Wav(samples: ArraySlice<Float>, sampleRate: Int) -> Data {
-        let numSamples = samples.count
-        precondition(sampleRate > 0 && sampleRate <= Int(UInt32.max / 2), "Invalid WAV sample rate")
-        precondition(numSamples <= Int((UInt32.max - 36) / 2), "WAV sample count exceeds RIFF size limit")
-
+    @inline(__always)
+    private static func writeWavHeader(to base: UnsafeMutablePointer<UInt8>, numSamples: Int, sampleRate: Int) {
         let dataSize = UInt32(numSamples * 2)
         let fileSize = UInt32(36) + dataSize
-        let totalBytes = 44 + Int(dataSize)
-        guard let raw = malloc(totalBytes) else {
-            preconditionFailure("Failed to allocate WAV buffer")
-        }
-        let base = raw.bindMemory(to: UInt8.self, capacity: totalBytes)
 
         @inline(__always) func putU32(_ offset: Int, _ value: UInt32) {
             base[offset] = UInt8(truncatingIfNeeded: value)
@@ -882,8 +1081,7 @@ final class AudioRecorder: @unchecked Sendable {
             base[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
         }
 
-        // Write header and PCM16 samples as explicit little-endian bytes to stay alignment-safe
-        // and endian-independent while avoiding per-sample Data.append calls.
+        // Write header as explicit little-endian bytes to stay alignment-safe and endian-independent.
         base[0] = 0x52; base[1] = 0x49; base[2] = 0x46; base[3] = 0x46 // "RIFF"
         putU32(4, fileSize)
         base[8] = 0x57; base[9] = 0x41; base[10] = 0x56; base[11] = 0x45 // "WAVE"
@@ -897,17 +1095,34 @@ final class AudioRecorder: @unchecked Sendable {
         putU16(34, 16) // bits per sample
         base[36] = 0x64; base[37] = 0x61; base[38] = 0x74; base[39] = 0x61 // "data"
         putU32(40, dataSize)
+    }
 
+    @inline(__always)
+    private static func encodePCM16Samples(src: UnsafeBufferPointer<Float>, to dst: UnsafeMutablePointer<UInt8>) {
+        guard let srcBase = src.baseAddress else { return }
+        var out = dst
+        for i in 0..<src.count {
+            let clamped = max(-1.0, min(1.0, srcBase[i]))
+            let bits = UInt16(bitPattern: Int16(clamped * 32767.0))
+            out[0] = UInt8(truncatingIfNeeded: bits)
+            out[1] = UInt8(truncatingIfNeeded: bits >> 8)
+            out += 2
+        }
+    }
+
+    static func encodePCM16Wav(samples: ArraySlice<Float>, sampleRate: Int) -> Data {
+        let numSamples = samples.count
+        precondition(sampleRate > 0 && sampleRate <= Int(UInt32.max / 2), "Invalid WAV sample rate")
+        precondition(numSamples <= Int((UInt32.max - 36) / 2), "WAV sample count exceeds RIFF size limit")
+
+        let totalBytes = 44 + numSamples * 2
+        guard let raw = malloc(totalBytes) else {
+            preconditionFailure("Failed to allocate WAV buffer")
+        }
+        let base = raw.bindMemory(to: UInt8.self, capacity: totalBytes)
+        writeWavHeader(to: base, numSamples: numSamples, sampleRate: sampleRate)
         samples.withUnsafeBufferPointer { src in
-            guard let srcBase = src.baseAddress else { return }
-            var out = base + 44
-            for i in 0..<src.count {
-                let clamped = max(-1.0, min(1.0, srcBase[i]))
-                let bits = UInt16(bitPattern: Int16(clamped * 32767.0))
-                out[0] = UInt8(truncatingIfNeeded: bits)
-                out[1] = UInt8(truncatingIfNeeded: bits >> 8)
-                out += 2
-            }
+            encodePCM16Samples(src: src, to: base + 44)
         }
         return Data(bytesNoCopy: raw, count: totalBytes, deallocator: .free)
     }

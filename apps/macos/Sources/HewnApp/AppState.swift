@@ -1019,16 +1019,28 @@ final class AppState: ObservableObject {
             let work = await Task.detached { () -> DictationPipelineWork in
                 var metrics = TranscriptionMetrics()
                 do {
-                    let captured = recorder.stopCapture()
-                    let ready = try await live?.finish(captured) ?? LiveTranscription.Ready()
+                    var captured: AudioChunkSlice? = recorder.stopCaptureChunks()
+                    let ready = try await live?.finish(captured!) ?? LiveTranscription.Ready()
                     func transcribe(from offset: Int) throws -> TranscriptionResponse {
                         try live?.checkCancellation()
                         if let tail = ready.tail, tail.start == offset {
+                            captured = nil
                             metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
                             metrics.workerStartAt = metrics.wavDoneAt
                             return tail.response
                         }
-                        let url = try recorder.writeRecording(captured, in: tmpDirURL, droppingFirst: offset)
+                        func writeTempWav() throws -> URL {
+                            guard let samples = captured else {
+                                throw NSError(
+                                    domain: "HewnAudio",
+                                    code: 2,
+                                    userInfo: [NSLocalizedDescriptionKey: "Recording was too short to transcribe."]
+                                )
+                            }
+                            defer { if offset == 0 { captured = nil } }
+                            return try recorder.writeRecording(samples, in: tmpDirURL, droppingFirst: offset)
+                        }
+                        let url = try writeTempWav()
                         defer { try? FileManager.default.removeItem(at: url) }
                         metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
                         metrics.workerStartAt = metrics.wavDoneAt
