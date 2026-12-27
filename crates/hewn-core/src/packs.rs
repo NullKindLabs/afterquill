@@ -7,7 +7,6 @@ use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const CATALOG_ENVELOPE_SCHEMA: u32 = 1;
@@ -246,7 +245,7 @@ pub fn verify_envelope(
     let catalog: Catalog = serde_json::from_value(envelope.payload.clone())
         .map_err(|e| CatalogError::Invalid(format!("payload does not match catalog schema: {e}")))?;
     validate_catalog(&catalog)?;
-    let payload_sha256 = hex::encode(Sha256::digest(&canonical));
+    let payload_sha256 = sha256_hex(&canonical);
     Ok(VerifiedCatalog {
         key_id: envelope.key_id.clone(),
         payload_sha256,
@@ -496,14 +495,123 @@ pub fn app_version_supports(app_version: &str, minimum: &str) -> bool {
     version_at_least(app_version, minimum)
 }
 
+/// Incremental SHA-256 hasher backed by Apple's CommonCrypto (`libSystem`) on Apple platforms and
+/// RustCrypto's `sha2` crate elsewhere. Both paths produce identical SHA-256 digests.
+pub struct Sha256Hasher(sha256_backend::Inner);
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(sha256_backend::Inner::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize()
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod sha256_backend {
+    use core::ffi::c_void;
+
+    // Matches `CC_SHA256_CTX` (`CC_SHA256state_st`) in `<CommonCrypto/CommonDigest.h>`,
+    // where `CC_LONG` is `uint32_t` (API available since macOS 10.4 / iOS 2.0).
+    #[repr(C)]
+    struct CcSha256Ctx {
+        count: [u32; 2],
+        hash: [u32; 8],
+        wbuf: [u32; 16],
+    }
+
+    const _: () = assert!(core::mem::size_of::<CcSha256Ctx>() == 104);
+    const _: () = assert!(core::mem::align_of::<CcSha256Ctx>() == 4);
+
+    extern "C" {
+        fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> i32;
+        fn CC_SHA256_Update(c: *mut CcSha256Ctx, data: *const c_void, len: u32) -> i32;
+        fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> i32;
+    }
+
+    pub(super) struct Inner(CcSha256Ctx);
+
+    impl Inner {
+        pub(super) fn new() -> Self {
+            let mut ctx = CcSha256Ctx {
+                count: [0; 2],
+                hash: [0; 8],
+                wbuf: [0; 16],
+            };
+            // SAFETY: `ctx` is a valid, properly aligned, exclusively owned `CC_SHA256_CTX`.
+            let rc = unsafe { CC_SHA256_Init(&mut ctx) };
+            assert_eq!(rc, 1, "CC_SHA256_Init failed");
+            Self(ctx)
+        }
+
+        pub(super) fn update(&mut self, bytes: &[u8]) {
+            for chunk in bytes.chunks(u32::MAX as usize) {
+                // SAFETY: `self.0` was initialized by `CC_SHA256_Init`, `chunk` is valid for
+                // reading `chunk.len()` bytes, and `chunk.len() <= u32::MAX`.
+                let rc = unsafe {
+                    CC_SHA256_Update(&mut self.0, chunk.as_ptr().cast::<c_void>(), chunk.len() as u32)
+                };
+                assert_eq!(rc, 1, "CC_SHA256_Update failed");
+            }
+        }
+
+        pub(super) fn finalize(mut self) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            // SAFETY: `self.0` was initialized by `CC_SHA256_Init` and `out` holds
+            // `CC_SHA256_DIGEST_LENGTH` (32) writable bytes.
+            let rc = unsafe { CC_SHA256_Final(out.as_mut_ptr(), &mut self.0) };
+            assert_eq!(rc, 1, "CC_SHA256_Final failed");
+            out
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+use sha256_portable as sha256_backend;
+
+#[cfg(any(not(target_vendor = "apple"), test))]
+mod sha256_portable {
+    use sha2::{Digest, Sha256};
+
+    pub(super) struct Inner(Sha256);
+
+    impl Inner {
+        pub(super) fn new() -> Self {
+            Self(Sha256::new())
+        }
+
+        pub(super) fn update(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+
+        pub(super) fn finalize(self) -> [u8; 32] {
+            self.0.finalize().into()
+        }
+    }
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 pub fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
@@ -655,5 +763,78 @@ mod tests {
         assert!(app_version_supports("0.2.0", "0.1.0"));
         assert!(!app_version_supports("0.1.0", "0.2.0"));
         assert!(!app_version_supports("0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn sha256_hasher_matches_vectors_and_portable_fallback() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Sha256Hasher>();
+
+        let vectors = [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(),
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(sha256_hex(input), expected);
+            let mut portable = sha256_portable::Inner::new();
+            portable.update(input);
+            assert_eq!(hex::encode(portable.finalize()), expected);
+        }
+
+        // Cross-check one-shot and incremental chunk boundaries against the portable sha2 backend.
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000, 65_535, 65_536, 65_537, 200_000] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(131).wrapping_add(17) ^ (i >> 8)) as u8)
+                .collect();
+            let mut portable = sha256_portable::Inner::new();
+            portable.update(&data);
+            let expected = hex::encode(portable.finalize());
+            assert_eq!(sha256_hex(&data), expected, "one-shot mismatch for len={len}");
+
+            for chunk_size in [1usize, 7, 55, 64, 1024, 65_536] {
+                let mut h = Sha256Hasher::new();
+                for chunk in data.chunks(chunk_size) {
+                    h.update(chunk);
+                }
+                assert_eq!(
+                    hex::encode(h.finalize()),
+                    expected,
+                    "streaming mismatch for len={len} chunk_size={chunk_size}"
+                );
+            }
+        }
+
+        // Verify file hashing across empty, small, and multi-buffer inputs plus missing-file error.
+        let dir = std::env::temp_dir().join(format!(
+            "hewn-sha256-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for len in [0usize, 13, 65_536, 200_000] {
+            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8).collect();
+            let path = dir.join(format!("sample-{len}.bin"));
+            std::fs::write(&path, &data).unwrap();
+            assert_eq!(file_sha256_hex(&path).unwrap(), sha256_hex(&data), "file mismatch for len={len}");
+        }
+        let missing = dir.join("does-not-exist.bin");
+        assert_eq!(
+            file_sha256_hex(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

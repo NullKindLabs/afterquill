@@ -691,8 +691,7 @@ fn import_model_locked(
     };
 
     // Copy into a temporary sibling file while hashing, then atomically move into the blob store.
-    let mut hasher = sha2::Sha256::new();
-    use sha2::Digest as _;
+    let mut hasher = hewn_core::packs::Sha256Hasher::new();
     use std::io::{Read, Write};
     // Exclusive private staging file with a unique name; TempGuard cleans it on error paths.
     let (mut output, staging_guard, tmp) = create_import_staging(paths)?;
