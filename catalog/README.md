@@ -17,30 +17,28 @@
 - `crates/hewn-runtime/src/catalog.rs` embeds the trusted key id and hex public key. Unknown key ids, bad signatures, unsupported schema versions, duplicate ids, invalid SHA-256 values, missing https/allowlisted hosts, size mismatches, runtimes other than `whisper-cli`, `llama-cli` and `parakeet` (speech only), rewrite context below 2,048, translation context below 4,096, or language packs other than exactly en/es/fr/hi/kn are rejected.
 - The signing key is `afterquill-2026`. It replaced `hewn-dev-2026` on 25 December 2026. A maintainer holds the secret key file (mode 0600) outside the repository, with a backup. It is never in CI, in the repository or in the app. If it is lost, generate a new pair, embed the new public key and change the key id in the same commit. Each app version trusts only the catalog it was built with, so a new key does not affect installed apps.
 
-### Signing workflow
+### Add the entries that wait for a signature
+
+`catalog/unsigned/` has entries that are ready but not in the signed catalog, so the app does not offer them. A test checks that they pass validation. To add all of them, run:
 
 ```bash
-# 1. Edit the catalog. To edit a signed file, update payload fields and bump sequence.
-# 2. Re-sign the payload in place:
-cargo run -q -p hewn-cli -- catalog sign \
-  --key /path/outside/the/repository/signing-key.json \
-  --catalog catalog/catalog.json
-# 3. Verify what the build embeds:
-cargo run -q -p hewn-cli -- catalog verify
-# 4. Rebuild the app (catalog is embedded at compile time):
-./apps/macos/scripts/build-dmg.sh
+scripts/sign-catalog.sh /path/outside/the/repository/signing-key.json
 ```
 
-### Entries that wait for a signature
-
-`catalog/unsigned/` has entries that are ready but not in the signed catalog, so the app does not offer them. A test checks that they pass validation. To add Parakeet, run this before step 2, then delete the unsigned file:
-
-```bash
-jq '.payload.models += [input] | .payload.sequence += 1' \
-  catalog/catalog.json catalog/unsigned/parakeet-tdt-0.6b-v3-q8_0.json > /tmp/catalog.json && mv /tmp/catalog.json catalog/catalog.json
-```
+The command adds the entries, increases `sequence` by 1, signs the catalog, checks the signature against the embedded public key and deletes the unsigned files. If a step fails, it puts all files back. Then commit `catalog/` and build the app again, because the catalog is embedded at compile time.
 
 Parakeet runs only in the speech helper (runtime `parakeet`), only on macOS and only for English. Until the entry is signed, import the file from its `url` in Settings, Local models.
+
+### Change an entry that is already signed
+
+Edit the payload in `catalog/catalog.json`, increase `sequence` by 1, then sign and check it:
+
+```bash
+cargo run -q -p hewn-cli -- catalog sign --key /path/outside/the/repository/signing-key.json --catalog catalog/catalog.json
+cargo run -q -p hewn-cli -- catalog verify
+```
+
+### Make a new key
 
 Generate a new key pair, outside the repository:
 
@@ -75,5 +73,5 @@ The catalog exposes exactly five rows: `en`, `es`, `fr` (Latin only, status `pre
 
 1. Confirm license and redistribution rights; record provenance and license URL.
 2. Compute size and SHA-256 of the exact upstream file; use https URLs on approved hosts.
-3. Bump `sequence` and update the payload; re-sign; verify embedded catalog with the CLI; run `cargo test --workspace` (the signed embedded-catalog test checks verification and platform compatibility).
+3. Put a new entry in `catalog/unsigned/` and run `scripts/sign-catalog.sh`, or change a signed entry as shown above. Then run `cargo test --workspace` (the signed embedded-catalog test checks verification and platform compatibility).
 4. Never publish a catalog whose signature does not verify or that lists hosts outside `APPROVED_ASSET_HOSTS`.
