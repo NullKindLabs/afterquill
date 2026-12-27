@@ -66,3 +66,11 @@ if [[ "$(uname -s)" == Darwin ]]; then
     -o "$OUT_DIR/PermissionRefreshTests"
   "$OUT_DIR/PermissionRefreshTests"
 fi
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  swiftc -O -swift-version 6 \
+    "$APP_DIR/Sources/HewnApp/WindowVisibility.swift" \
+    "$APP_DIR/Tests/WindowVisibilityTests/main.swift" \
+    -o "$OUT_DIR/WindowVisibilityTests"
+  "$OUT_DIR/WindowVisibilityTests"
+fi

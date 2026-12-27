@@ -73,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
+        WindowVisibilityMonitor.notifyWindowChanged(sender)
         return false
     }
 
@@ -98,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard mainWindow == nil, let window = findMainWindow() else { return }
         configureMainWindowIfNeeded(window, center: true)
         window.makeKeyAndOrderFront(nil)
+        WindowVisibilityMonitor.notifyWindowChanged(window)
     }
 
     private func configureMainWindowIfNeeded(_ window: NSWindow, center: Bool) {
@@ -127,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
+        WindowVisibilityMonitor.notifyWindowChanged(window)
         NSApp.activate(ignoringOtherApps: true)
         return true
     }
@@ -281,6 +284,7 @@ struct RootView: View {
         }
         .buttonStyle(GlassButtonStyle())
         .glassTracking()
+        .trackWindowVisibility()
         .background(Color.clear)
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.hewnAccent, StudioInk(theme: theme, override: custom || raw.isEmpty ? state.appSettings.accent : nil))
