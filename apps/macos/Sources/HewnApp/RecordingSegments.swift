@@ -1,5 +1,90 @@
 import Foundation
 
+/// Immutable view over one or more contiguous chunks of 16 kHz mono Float32 samples.
+/// Lets capture hand off ranges to live transcription and WAV encoding without flattening
+/// into a contiguous `[Float]` or holding a CoW reference to the active recording tail.
+struct AudioChunkSlice: Sendable {
+    let pieces: [ArraySlice<Float>]
+    let count: Int
+
+    static let empty = AudioChunkSlice(pieces: [])
+
+    init(pieces: [ArraySlice<Float>]) {
+        var nonEmpty: [ArraySlice<Float>] = []
+        var total = 0
+        nonEmpty.reserveCapacity(pieces.count)
+        for piece in pieces where !piece.isEmpty {
+            nonEmpty.append(piece)
+            total += piece.count
+        }
+        self.pieces = nonEmpty
+        self.count = total
+    }
+
+    init(_ samples: [Float]) {
+        if samples.isEmpty {
+            self.pieces = []
+            self.count = 0
+        } else {
+            self.pieces = [samples[...]]
+            self.count = samples.count
+        }
+    }
+
+    var isEmpty: Bool { count == 0 }
+
+    func dropFirst(_ n: Int) -> AudioChunkSlice {
+        guard n > 0 else { return self }
+        guard n < count else { return .empty }
+        var remaining = n
+        var out: [ArraySlice<Float>] = []
+        out.reserveCapacity(pieces.count)
+        for piece in pieces {
+            if remaining >= piece.count {
+                remaining -= piece.count
+                continue
+            }
+            out.append(piece.dropFirst(remaining))
+            remaining = 0
+        }
+        return AudioChunkSlice(pieces: out)
+    }
+
+    func toArray() -> [Float] {
+        guard count > 0 else { return [] }
+        if pieces.count == 1, pieces[0].startIndex == 0 {
+            return Array(pieces[0])
+        }
+        var out: [Float] = []
+        out.reserveCapacity(count)
+        for piece in pieces {
+            out.append(contentsOf: piece)
+        }
+        return out
+    }
+
+    func contains(from offset: Int, where predicate: (Float) -> Bool) -> Bool {
+        var pos = 0
+        for piece in pieces {
+            let pieceEnd = pos + piece.count
+            if pieceEnd <= offset {
+                pos = pieceEnd
+                continue
+            }
+            let localStart = max(0, offset - pos)
+            let found = piece.withUnsafeBufferPointer { buf -> Bool in
+                for i in localStart..<buf.count {
+                    if predicate(buf[i]) { return true }
+                }
+                return false
+            }
+            if found { return true }
+            pos = pieceEnd
+        }
+        return false
+    }
+}
+
 /// Pure speech-pause segmentation for live 16 kHz mono Float32 dictation capture.
 ///
 /// Finds stable split points ending inside natural pauses so the consumer can transcribe
@@ -94,30 +179,117 @@ enum RecordingSegments {
         config: Config = .default
     ) -> Int? {
         guard offset >= 0, offset < samples.count else { return nil }
-
         let available = samples.count - offset
-        let minCutOffset = config.minSegmentSamples
-        let maxCutOffset = available - config.reserveSamples
-        guard minCutOffset > 0, maxCutOffset >= minCutOffset else { return nil }
+        guard var scanner = SegmentScanner(available: available, config: config) else { return nil }
 
         let frameSamples = config.frameSamples
-        let frameCount = available / frameSamples
-        guard frameCount > 0 else { return nil }
+        for frame in 0..<scanner.frameCount {
+            let start = offset + frame * frameSamples
+            let end = start + frameSamples
+            var sumSq: Float = 0
+            for i in start..<end {
+                let s = samples[i]
+                sumSq += s * s
+            }
+            if scanner.step(frame: frame, sumSq: sumSq) {
+                break
+            }
+        }
+        return scanner.finish(offset: offset)
+    }
 
-        let minSilenceFrames = config.minSilenceFrames
-        let preferredMaxCutOffset = max(minCutOffset, config.maxSegmentSamples)
-        let trailingSilence = config.trailingSilenceSamples
-        let leadingSilence = config.leadingSilenceSamples
-        let silenceRMS = config.silenceRMS
-        let minSpeechRMS = config.minSpeechRMS
-        let minSpeechFrames = config.minSpeechFrames
+    /// Zero-copy overload operating directly on chunked audio slices.
+    static func findStableSegmentEnd(
+        in samples: AudioChunkSlice,
+        after offset: Int = 0,
+        config: Config = .default
+    ) -> Int? {
+        guard offset >= 0, offset < samples.count else { return nil }
+        let available = samples.count - offset
+        guard var scanner = SegmentScanner(available: available, config: config) else { return nil }
+
+        let frameSamples = config.frameSamples
+        let pieces = samples.pieces
+        var pieceIdx = 0
+        var piecePos = 0
+
+        // Advance cursor to `offset`.
+        var skip = offset
+        while pieceIdx < pieces.count && skip >= pieces[pieceIdx].count {
+            skip -= pieces[pieceIdx].count
+            pieceIdx += 1
+        }
+        piecePos = skip
+
+        for frame in 0..<scanner.frameCount {
+            var remaining = frameSamples
+            var sumSq: Float = 0
+            while remaining > 0 && pieceIdx < pieces.count {
+                let piece = pieces[pieceIdx]
+                let take = min(remaining, piece.count - piecePos)
+                sumSq += piece.withUnsafeBufferPointer { buf -> Float in
+                    var acc: Float = 0
+                    let end = piecePos + take
+                    for i in piecePos..<end {
+                        let s = buf[i]
+                        acc += s * s
+                    }
+                    return acc
+                }
+                piecePos += take
+                remaining -= take
+                if piecePos == piece.count {
+                    pieceIdx += 1
+                    piecePos = 0
+                }
+            }
+            if scanner.step(frame: frame, sumSq: sumSq) {
+                break
+            }
+        }
+        return scanner.finish(offset: offset)
+    }
+
+    private struct SegmentScanner {
+        let frameSamples: Int
+        let frameCount: Int
+        let minCutOffset: Int
+        let maxCutOffset: Int
+        let minSilenceFrames: Int
+        let preferredMaxCutOffset: Int
+        let trailingSilence: Int
+        let leadingSilence: Int
+        let silenceRMS: Float
+        let minSpeechRMS: Float
+        let minSpeechFrames: Int
 
         var speechFrames = 0
         var silenceRunStart: Int?
         var bestPreferredCut: Int?
         var earliestOverdueCut: Int?
 
-        func considerPause(runStart: Int, runEnd: Int) {
+        init?(available: Int, config: Config) {
+            let minCutOffset = config.minSegmentSamples
+            let maxCutOffset = available - config.reserveSamples
+            guard minCutOffset > 0, maxCutOffset >= minCutOffset else { return nil }
+            let frameSamples = config.frameSamples
+            let frameCount = available / frameSamples
+            guard frameCount > 0 else { return nil }
+
+            self.frameSamples = frameSamples
+            self.frameCount = frameCount
+            self.minCutOffset = minCutOffset
+            self.maxCutOffset = maxCutOffset
+            self.minSilenceFrames = config.minSilenceFrames
+            self.preferredMaxCutOffset = max(minCutOffset, config.maxSegmentSamples)
+            self.trailingSilence = config.trailingSilenceSamples
+            self.leadingSilence = config.leadingSilenceSamples
+            self.silenceRMS = config.silenceRMS
+            self.minSpeechRMS = config.minSpeechRMS
+            self.minSpeechFrames = config.minSpeechFrames
+        }
+
+        mutating func considerPause(runStart: Int, runEnd: Int) {
             guard runEnd - runStart >= minSilenceFrames else { return }
             guard speechFrames >= minSpeechFrames else { return }
 
@@ -143,14 +315,8 @@ enum RecordingSegments {
             }
         }
 
-        for frame in 0..<frameCount {
-            let start = offset + frame * frameSamples
-            let end = start + frameSamples
-            var sumSq: Float = 0
-            for i in start..<end {
-                let s = samples[i]
-                sumSq += s * s
-            }
+        /// Returns `true` when scanning can stop early.
+        mutating func step(frame: Int, sumSq: Float) -> Bool {
             let rms = (sumSq / Float(frameSamples)).squareRoot()
             let isSilent = rms.isFinite && rms <= silenceRMS
 
@@ -171,26 +337,25 @@ enum RecordingSegments {
             // Once we already have a preferred pause in [min, max] and we've moved past the
             // preferred window, no later pause can replace it.
             if bestPreferredCut != nil && frame * frameSamples > preferredMaxCutOffset {
-                break
+                return true
             }
             // If speech ran past maxSegmentSeconds and we found the first valid pause after it,
             // stop scanning immediately.
-            if earliestOverdueCut != nil {
-                break
+            return earliestOverdueCut != nil
+        }
+
+        mutating func finish(offset: Int) -> Int? {
+            if let runStart = silenceRunStart {
+                considerPause(runStart: runStart, runEnd: frameCount)
             }
+            if let cut = bestPreferredCut {
+                return offset + cut
+            }
+            if let cut = earliestOverdueCut {
+                return offset + cut
+            }
+            return nil
         }
-
-        if let runStart = silenceRunStart {
-            considerPause(runStart: runStart, runEnd: frameCount)
-        }
-
-        if let cut = bestPreferredCut {
-            return offset + cut
-        }
-        if let cut = earliestOverdueCut {
-            return offset + cut
-        }
-        return nil
     }
 
     /// Returns a copy of the next stable segment starting at `offset`, or `nil` if none is ready.

@@ -1,3 +1,4 @@
+import Accelerate
 import Darwin
 import Foundation
 import os
@@ -519,6 +520,193 @@ do {
         diskData == referenceEncodePCM16Wav(samples: synthetic[drop...], sampleRate: 16_000),
         "writeRecording(droppingFirst:) on-disk bytes match reference"
     )
+
+    // Multi-chunk streaming WAV (> 32,768 samples) matches reference byte-for-byte with 0600 mode.
+    var longAudio: [Float] = []
+    appendTone(to: &longAudio, seconds: 2.2, amplitude: 0.7, freq: 330)
+    appendSilence(to: &longAudio, seconds: 2.2, noise: 0.03)
+    longAudio.append(contentsOf: [1.5, -1.5, 0.0, .nan, .infinity, -.infinity, 0.25, -0.25])
+    var longPieces: [ArraySlice<Float>] = []
+    var p = 0
+    for step in [16_000, 16_000, 17_111, 12_345, 8_952] where p < longAudio.count {
+        let end = min(longAudio.count, p + step)
+        longPieces.append(longAudio[p..<end])
+        p = end
+    }
+    if p < longAudio.count { longPieces.append(longAudio[p...]) }
+    let chunked = AudioChunkSlice(pieces: longPieces)
+    expect(chunked.count == longAudio.count, "AudioChunkSlice preserves total count")
+    expect(
+        chunked.toArray().map(\.bitPattern) == longAudio.map(\.bitPattern),
+        "AudioChunkSlice.toArray matches source bit-for-bit"
+    )
+    expect(
+        chunked.dropFirst(16_333).toArray().map(\.bitPattern) == Array(longAudio.dropFirst(16_333)).map(\.bitPattern),
+        "AudioChunkSlice.dropFirst crosses chunk boundary bit-for-bit"
+    )
+    expect(chunked.dropFirst(chunked.count).isEmpty, "AudioChunkSlice.dropFirst(count) is empty")
+    expect(chunked.contains(from: longAudio.count - 8, where: { $0 == 1.5 }), "AudioChunkSlice.contains finds value near end")
+    expect(!chunked.contains(from: longAudio.count - 4, where: { $0 == 1.5 }), "AudioChunkSlice.contains respects offset")
+
+    let streamedURL = try recorder.writeRecording(chunked, in: tmpDir, droppingFirst: 15_999)
+    var stStream = stat()
+    expect(streamedURL.path.withCString { stat($0, &stStream) } == 0, "Streamed WAV exists")
+    expect((stStream.st_mode & 0o777) == 0o600, "Streamed WAV keeps 0600 permissions")
+    let streamedData = try Data(contentsOf: streamedURL)
+    expect(
+        streamedData == referenceEncodePCM16Wav(samples: longAudio[15_999...], sampleRate: 16_000),
+        "Streamed multi-chunk WAV matches reference byte-for-byte"
+    )
+    let segURL = try recorder.writeSegment(chunked, in: tmpDir)
+    let segData = try Data(contentsOf: segURL)
+    expect(
+        segData == referenceEncodePCM16Wav(samples: longAudio[...], sampleRate: 16_000),
+        "Streamed writeSegment(AudioChunkSlice) matches reference byte-for-byte"
+    )
+}
+
+// 17. Chunked RecordingSegments matches contiguous array across aligned and straddling offsets.
+do {
+    var buf: [Float] = []
+    appendTone(to: &buf, seconds: 6.5)
+    appendSilence(to: &buf, seconds: 0.45)
+    appendTone(to: &buf, seconds: 7.0)
+    appendSilence(to: &buf, seconds: 0.40)
+    appendTone(to: &buf, seconds: 1.0)
+    var pieces: [ArraySlice<Float>] = []
+    let chunkSize = 16_000
+    for s in stride(from: 0, to: buf.count, by: chunkSize) {
+        pieces.append(buf[s..<min(buf.count, s + chunkSize)])
+    }
+    let chunked = AudioChunkSlice(pieces: pieces)
+    for offset in [0, 333, 15_900, 16_000, 31_950, 100_000, buf.count - 1, buf.count, buf.count + 100, -1] {
+        expect(
+            RecordingSegments.findStableSegmentEnd(in: chunked, after: offset)
+                == RecordingSegments.findStableSegmentEnd(in: buf, after: offset),
+            "Chunked findStableSegmentEnd matches contiguous at offset \(offset)"
+        )
+    }
+    // Irregular piece boundaries that split 320-sample frames.
+    var oddPieces: [ArraySlice<Float>] = []
+    var cursor = 0
+    var strideLen = 197
+    while cursor < buf.count {
+        let end = min(buf.count, cursor + strideLen)
+        oddPieces.append(buf[cursor..<end])
+        cursor = end
+        strideLen = (strideLen == 197) ? 16_013 : 197
+    }
+    let oddChunked = AudioChunkSlice(pieces: oddPieces)
+    for offset in [0, 123, 16_000, 110_000] {
+        expect(
+            RecordingSegments.findStableSegmentEnd(in: oddChunked, after: offset)
+                == RecordingSegments.findStableSegmentEnd(in: buf, after: offset),
+            "Odd-boundary chunked findStableSegmentEnd matches contiguous at offset \(offset)"
+        )
+    }
+}
+
+// 18. Differential check: PauseTracker matches reference implementation across varied chunks and dropping noise floor.
+do {
+    struct ReferencePauseTracker {
+        static let hop = 160, frame = 512
+        static let bands = [6..<26, 26..<64, 64..<128, 128..<240]
+        static let limits: [(frames: Int, margin: Float)] = [(1, 4.5), (8, 2.5), (20, 2)]
+        static let lowestFloor = SIMD4<Float>(repeating: 3e-9)
+        static let settling = 30
+        final class Transform: @unchecked Sendable {
+            let fft = vDSP.FFT(log2n: 9, radix: .radix2, ofType: DSPSplitComplex.self)!
+        }
+        var count = 0
+        var pending: [Float] = []
+        var lastFrame: [Float] = []
+        var sums = [SIMD4<Double>.zero]
+        var floor = SIMD4<Float>(repeating: .infinity)
+        let transform = Transform()
+        let window = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: frame, isHalfWindow: false)
+        var frames: Int { sums.count - 1 }
+        func average(_ c: Int, upTo end: Int) -> SIMD4<Float> { SIMD4<Float>((sums[end] - sums[end - c]) / Double(c)) }
+        mutating func append(_ samples: some Collection<Float>) {
+            count += samples.count
+            lastFrame = Array((lastFrame + samples.suffix(Self.frame)).suffix(Self.frame))
+            pending.append(contentsOf: samples)
+            var start = 0
+            while start + Self.frame <= pending.count {
+                let bands = bandEnergy(pending[start..<start + Self.frame])
+                sums.append(sums.last! + SIMD4<Double>(bands))
+                let averaged = Self.limits.last!.frames
+                if frames >= Self.settling + averaged {
+                    floor = pointwiseMin(floor, pointwiseMax(average(averaged, upTo: frames), Self.lowestFloor))
+                }
+                start += Self.hop
+            }
+            pending.removeFirst(start)
+        }
+        func isQuiet(from start: Int) -> Bool {
+            guard floor.x.isFinite, start >= 0, count - start >= Self.frame else { return false }
+            let first = start / Self.hop
+            for (length, margin) in Self.limits where first + length <= frames {
+                for end in (first + length)...frames where any(average(length, upTo: end) .> floor * margin) { return false }
+            }
+            return all(bandEnergy(lastFrame[...]) .<= floor * Self.limits[0].margin)
+        }
+        func hasSpeech(from start: Int) -> Bool {
+            guard floor.x.isFinite else { return false }
+            var loud = 0
+            for end in stride(from: start / Self.hop + 1, through: frames, by: 1) where any(average(1, upTo: end) .> floor * 20) {
+                loud += 1
+                if loud == 5 { return true }
+            }
+            return false
+        }
+        func bandEnergy(_ samples: ArraySlice<Float>) -> SIMD4<Float> {
+            let input = vDSP.multiply(samples, window)
+            var real = [Float](repeating: 0, count: Self.frame / 2), imaginary = real, power = real
+            real.withUnsafeMutableBufferPointer { real in
+                imaginary.withUnsafeMutableBufferPointer { imaginary in
+                    var split = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginary.baseAddress!)
+                    input.withUnsafeBytes { vDSP.convert(interleavedComplexVector: Array($0.bindMemory(to: DSPComplex.self)), toSplitComplexVector: &split) }
+                    transform.fft.forward(input: split, output: &split)
+                    vDSP.squareMagnitudes(split, result: &power)
+                }
+            }
+            var bands = SIMD4<Float>.zero
+            for (i, band) in Self.bands.enumerated() { bands[i] = vDSP.sum(power[band]) }
+            return bands / (4 * Float(Self.frame * Self.frame) * 0.375 / 2)
+        }
+    }
+
+    var dropping = room(seconds: 12, level: 0.004, seed: 42)
+    for i in samples(seconds: 0.5)..<samples(seconds: 2.0) {
+        let t = Double(i) / Double(sampleRate)
+        dropping[i] += Float(0.1 * sin(2 * .pi * 240 * t) + 0.05 * sin(2 * .pi * 1200 * t))
+    }
+    for seg in 2..<12 {
+        let scale = powf(0.75, Float(seg - 1))
+        for i in samples(seconds: Double(seg))..<samples(seconds: Double(seg + 1)) {
+            dropping[i] *= scale
+        }
+    }
+    // Add a soft word late during the quieter room.
+    for i in samples(seconds: 9.0)..<samples(seconds: 9.2) {
+        dropping[i] += Float(0.004 * sin(2 * .pi * 600 * Double(i) / Double(sampleRate)))
+    }
+
+    for chunk in [341, 800, 1_601] {
+        var fast = PauseTracker()
+        var ref = ReferencePauseTracker()
+        var mismatches = 0
+        for s in stride(from: 0, to: dropping.count, by: chunk) {
+            let slice = dropping[s..<min(dropping.count, s + chunk)]
+            fast.append(slice)
+            ref.append(slice)
+            for offset in [0, samples(seconds: 2.2), samples(seconds: 5.0), max(0, fast.count - 3680), fast.count - 200] {
+                if fast.isQuiet(from: offset) != ref.isQuiet(from: offset) { mismatches += 1 }
+                if fast.hasSpeech(from: offset) != ref.hasSpeech(from: offset) { mismatches += 1 }
+            }
+        }
+        expect(mismatches == 0, "PauseTracker matches reference across dropping floor (chunk=\(chunk)), mismatches=\(mismatches)")
+    }
 }
 
 print("RecordingSegmentsTests: \(Tally.passed) passed, \(Tally.failed) failed")
