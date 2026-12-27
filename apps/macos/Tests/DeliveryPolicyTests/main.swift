@@ -943,6 +943,41 @@ let cancelledRecord = cancelledTrace.record(outcome: "cancelled", createdAtUnix:
 expect(cancelledRecord.releaseToPasteMs == nil && cancelledRecord.releaseToConfirmationMs == nil, "cancelled trace does not invent paste/confirmation times")
 expect(cancelledRecord.workerCallMs == nil, "incomplete worker call has no fabricated duration")
 
+// Direct inserts are measured too, not only clipboard writes.
+do {
+    func insert(_ marks: [(DeliveryTimingMark, TimeInterval)]) -> LatencyRecord {
+        var trace = LatencyTrace(trigger: "hold", releaseAt: 40.0)
+        let capture = DeliveryTimingCapture()
+        for (mark, at) in marks { capture.mark(mark, at: at) }
+        trace.applyDelivery(capture)
+        trace.readyForNextPressAt = 40.5
+        return trace.record(outcome: "inserted", createdAtUnix: 1_700_000_003)
+    }
+    let ax = insert([(.axWriteDispatch, 40.2), (.completed, 40.3)])
+    expect(ax.insertDispatchKind == "accessibility" && ax.releaseToInsertDispatchMs == 200, "AX insert dispatch is measured")
+    expect(ax.releaseToDispatchMs == 200 && ax.dispatchToConfirmationMs == 100, "AX insert fills the shared dispatch interval")
+    expect(!ax.pasteDispatched && ax.releaseToPasteMs == nil, "AX insert does not claim a paste")
+    expect(ax.releaseToReadyMs == 500, "ready for the next press is measured")
+    let typed = insert([(.axWriteDispatch, 40.2), (.unicodeDispatch, 40.25), (.completed, 40.4)])
+    expect(typed.insertDispatchKind == "unicode" && typed.releaseToInsertDispatchMs == 250, "typed fallback wins over a rejected AX write")
+    let copiedAfter = insert([(.axWriteDispatch, 40.2), (.clipboardWrite, 40.3), (.completed, 40.4)])
+    expect(copiedAfter.releaseToDispatchMs == 200, "a clipboard copy does not hide the insert dispatch")
+    expect(pastedRecord.insertDispatchKind == "paste" && pastedRecord.releaseToInsertDispatchMs == 430, "paste is an insert dispatch")
+    expect(copiedRecord.insertDispatchKind == nil && copiedRecord.releaseToInsertDispatchMs == nil, "copy only has no insert dispatch")
+
+    var silentTrace = LatencyTrace(trigger: "hold", releaseAt: 52.0)
+    silentTrace.applyCapture(CaptureLatencySummary(
+        startRequestedAt: 50.0, firstBufferAt: 50.1, firstNonZeroAt: 50.45, requestedTransport: "systemDefault", actualTransport: "aggregate"
+    ))
+    let capture = silentTrace.record(outcome: "inserted", createdAtUnix: 1_700_000_004)
+    expect(capture.startToFirstBufferMs == 100 && capture.startToFirstNonZeroMs == 450, "first sound is measured apart from the first buffer")
+    expect(capture.actualTransport == "aggregate" && CaptureLatencySummary.sanitizeTransport("virtual") == "virtual", "aggregate and virtual transports are kept")
+
+    let oldLine = #"{"schemaVersion":1,"createdAtUnix":1,"trigger":"hold","outcome":"pasted","pasteDispatched":true,"releaseToPasteMs":5}"#
+    let old = try? decoder.decode(LatencyRecord.self, from: Data(oldLine.utf8))
+    expect(old?.releaseToPasteMs == 5 && old?.releaseToReadyMs == nil, "older latency lines still decode")
+}
+
 // Writer: local only, owner-only permissions, append-only JSON lines.
 do {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hewn-latency-test-\(UUID().uuidString)")

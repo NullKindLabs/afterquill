@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import Dispatch
 import Foundation
+import IOKit
 #if canImport(HewnAudioShim)
 import HewnAudioShim
 #endif
@@ -15,6 +16,7 @@ struct AudioInputDevice: Identifiable, Equatable, Sendable {
     let isBuiltIn: Bool
     let isBluetooth: Bool
     let transport: AudioInputTransport
+    let standIn: AudioStandInClass
 
     var id: String { uid }
 
@@ -30,13 +32,15 @@ struct AudioInputDevice: Identifiable, Equatable, Sendable {
         name: String,
         isBuiltIn: Bool,
         isBluetooth: Bool,
-        transport: AudioInputTransport? = nil
+        transport: AudioInputTransport? = nil,
+        standIn: AudioStandInClass = .ineligible
     ) {
         self.uid = uid
         self.deviceID = deviceID
         self.name = name
         self.isBuiltIn = isBuiltIn
         self.isBluetooth = isBluetooth
+        self.standIn = standIn
         if let transport {
             self.transport = transport
         } else if isBuiltIn {
@@ -63,14 +67,21 @@ enum AudioInputDevices {
                   !name.hasPrefix("CADefaultDeviceAggregate") else {
                 continue
             }
-            let transport = transport(forRawType: transportType(id))
+            let rawTransport = transportType(id)
+            let transport = transport(forRawType: rawTransport)
             result.append(AudioInputDevice(
                 uid: uid,
                 deviceID: id,
                 name: name,
                 isBuiltIn: transport == .builtIn,
                 isBluetooth: transport == .bluetooth,
-                transport: transport
+                transport: transport,
+                standIn: AudioStandInClass.classify(
+                    uid: uid,
+                    transport: transport,
+                    isJackInput: transport == .builtIn && isJackInput(id),
+                    isWiredExternal: isWiredExternal(rawTransport)
+                )
             ))
         }
         return result.sorted { lhs, rhs in
@@ -80,7 +91,7 @@ enum AudioInputDevices {
     }
 
     static func builtInDevice(in devices: [AudioInputDevice] = available()) -> AudioInputDevice? {
-        devices.first { $0.isBuiltIn }
+        devices.first { $0.standIn == .appleBuiltIn }
     }
 
     static func resolvedDevices() -> [AudioResolvedDevice] {
@@ -90,7 +101,8 @@ enum AudioInputDevices {
                 deviceID: device.deviceID,
                 transport: device.transport,
                 hasInputChannels: true,
-                isDefaultInput: device.deviceID == defaultID
+                isDefaultInput: device.deviceID == defaultID,
+                standIn: device.standIn
             )
         }
     }
@@ -177,6 +189,31 @@ enum AudioInputDevices {
         default:
             return .other
         }
+    }
+
+    /// Wired transports that carry a real microphone. Leaves out AirPlay and an iPhone's microphone,
+    /// which would wake another device.
+    private static func isWiredExternal(_ value: UInt32) -> Bool {
+        switch value {
+        case kAudioDeviceTransportTypeThunderbolt, kAudioDeviceTransportTypeFireWire,
+             kAudioDeviceTransportTypePCI, kAudioDeviceTransportTypeAVB:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Older Macs report the headphone jack as a data source of a built-in device.
+    private static func isJackInput(_ deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var source: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &source) == noErr else { return false }
+        return source == 0x656D_6963 /* 'emic' */ || source == 0x6C69_6E65 /* 'line' */
     }
 
     /// Reads the live hardware input stream format directly from the AudioUnit because
@@ -335,6 +372,17 @@ final class EngineTeardown: Sendable {
     @discardableResult
     func wait(atMost seconds: TimeInterval) -> Bool {
         pending.wait(timeout: .now() + seconds) == .success
+    }
+}
+
+enum LaptopLid {
+    /// Reads the clamshell state. A desktop Mac has none, so an unreadable state means not closed.
+    static func isClosed() -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != IO_OBJECT_NULL else { return false }
+        defer { IOObjectRelease(root) }
+        let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+        return state?.takeRetainedValue() as? Bool ?? false
     }
 }
 
@@ -534,6 +582,10 @@ private struct AVAudioEngineCaptureBackend: AudioCaptureBackend {
         AudioInputDevices.resolvedDevice(uid: uid)
     }
 
+    func isLidClosed() -> Bool {
+        LaptopLid.isClosed()
+    }
+
     func makeEngine() -> any AudioCaptureEngine {
         AVAudioCaptureEngine(targetSampleRate: targetSampleRate)
     }
@@ -556,6 +608,7 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
     private let lock = NSLock()
     private let sessionController: AudioCaptureSessionController
     private var preferredDeviceUID: String?
+    private var avoidsBluetoothDefault = true
 
     var onLevel: (@Sendable (Float) -> Void)? {
         get { sessionController.onLevel }
@@ -606,6 +659,19 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Applies to the next session, and only while no microphone is pinned.
+    func setAvoidBluetoothMicrophone(_ avoid: Bool) {
+        lock.lock()
+        avoidsBluetoothDefault = avoid
+        lock.unlock()
+    }
+
+    private func currentAvoidsBluetoothDefault() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return avoidsBluetoothDefault
+    }
+
     private func currentPreferredDeviceUID() -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -644,13 +710,17 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
     /// Non-blocking session start using the currently configured preferred microphone UID.
     @discardableResult
     func startSession(gestureID: String? = nil) -> AudioCaptureSessionHandle {
-        sessionController.startSession(gestureID: gestureID, requestedUID: currentPreferredDeviceUID())
+        startSession(gestureID: gestureID, requestedUID: currentPreferredDeviceUID())
     }
 
     /// Non-blocking session start with an explicit requested UID (`nil` or `""` means System default).
     @discardableResult
     func startSession(gestureID: String?, requestedUID: String?) -> AudioCaptureSessionHandle {
-        sessionController.startSession(gestureID: gestureID, requestedUID: requestedUID)
+        sessionController.startSession(
+            gestureID: gestureID,
+            requestedUID: requestedUID,
+            avoidBluetoothDefault: currentAvoidsBluetoothDefault()
+        )
     }
 
     @discardableResult
@@ -670,7 +740,11 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
     /// `startSession(...)`. Runs device binding and engine startup on `lifecycleQueue` and enforces
     /// the startup deadline even if `AVAudioEngine.start()` blocks.
     func start() throws {
-        try sessionController.startSynchronously(gestureID: nil, requestedUID: currentPreferredDeviceUID())
+        try sessionController.startSynchronously(
+            gestureID: nil,
+            requestedUID: currentPreferredDeviceUID(),
+            avoidBluetoothDefault: currentAvoidsBluetoothDefault()
+        )
     }
 
     /// Polls for the next stable audio chunk ending inside a natural speech pause, leaving

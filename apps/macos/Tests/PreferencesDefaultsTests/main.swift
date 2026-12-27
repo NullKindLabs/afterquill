@@ -251,5 +251,25 @@ do {
     expect(false, "clipboard settings tests did not throw", "\(error)")
 }
 
+// MARK: - 4. Skip a Bluetooth system default microphone (persisted Boolean, default true)
+
+do {
+    expect(AppSettings.default.avoidBluetoothMicrophone, "fresh AppSettings skips Bluetooth microphones")
+    let old = try decoder.decode(
+        AppSettings.self,
+        from: Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"shortcut":"Option","useParakeet":true}"#.utf8)
+    )
+    expect(old.avoidBluetoothMicrophone, "settings without the key skip Bluetooth microphones")
+    expect(old.saveHistory && old.useParakeet, "settings without the key keep their other values")
+    var off = old
+    off.avoidBluetoothMicrophone = false
+    let data = try encoder.encode(off)
+    expect(String(decoding: data, as: UTF8.self).contains("\"avoidBluetoothMicrophone\":false"), "choice is written with the key that the Rust core reads")
+    let restored = try decoder.decode(AppSettings.self, from: data)
+    expect(restored == off, "turning it off roundtrips")
+} catch {
+    expect(false, "Bluetooth microphone settings tests did not throw", "\(error)")
+}
+
 print("PreferencesDefaultsTests: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
