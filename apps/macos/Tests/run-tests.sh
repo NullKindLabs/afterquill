@@ -67,6 +67,7 @@ run_swift_test HotkeyGestureTests -O -swift-version 6 \
 
 run_swift_test AudioRecorderSessionTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
+  "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
   "$APP_DIR/Tests/AudioRecorderSessionTests/main.swift"
 
 run_swift_test RecordingCueAuditTests -O -swift-version 6 \
@@ -95,6 +96,7 @@ run_swift_test AppIntegrationWiringTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/DictationGesture.swift" \
   "$APP_DIR/Sources/HewnApp/HotkeyState.swift" \
   "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
+  "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
   "$APP_DIR/Sources/HewnApp/DirectDelivery.swift" \
   "$APP_DIR/Sources/HewnApp/Models.swift" \
   "$APP_DIR/Sources/HewnApp/LatencyDiagnostics.swift" \
@@ -162,4 +164,8 @@ run_swift_test DraftFieldTests -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/DraftField.swift" \
   "$APP_DIR/Tests/DraftFieldTests/main.swift"
 
-echo "Full macOS suites complete (14 suites)."
+run_swift_test WindowVisibilityTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/WindowVisibility.swift" \
+  "$APP_DIR/Tests/WindowVisibilityTests/main.swift"
+
+echo "Full macOS suites complete (15 suites)."

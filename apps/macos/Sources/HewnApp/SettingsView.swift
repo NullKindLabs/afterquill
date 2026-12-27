@@ -438,7 +438,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Choose whether to save local history")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text("This profile predates default-on local history and had no saved history choice. History stays off until you choose. Turning it on saves transcript text and source app (never audio) on this Mac for 7 days.")
+                        Text("This profile has no saved history choice. History stays off until you choose. Turning it on saves transcript text and source app (never audio) on this Mac for 7 days.")
                             .font(.system(size: 12))
                             .quietInk()
                             .fixedSize(horizontal: false, vertical: true)
@@ -465,7 +465,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Save local dictation history")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("On by default for new Mac setups and stored only on this Mac: transcript text and source app, never audio. Kept for 7 days by default. Turning this off deletes saved history and does not enable automatic clipboard copying.")
+                            Text("When enabled, this Mac stores transcripts and source app names for 7 days by default. Audio is never saved in history. Turning this off deletes saved history and does not enable automatic clipboard copying.")
                                 .font(.system(size: 12))
                                 .quietInk()
                                 .fixedSize(horizontal: false, vertical: true)

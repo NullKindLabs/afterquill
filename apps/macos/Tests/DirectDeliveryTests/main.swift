@@ -845,6 +845,20 @@ do {
 }
 
 do {
+    let field = FakeField.styledFixture()
+    field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
+    let pb = FakePasteboard(payload: .plainText("before"))
+    var env = field.makeEnvironment(pasteboard: pb)
+    env.isCancelled = { field.sleepCount > 0 }
+    let result = DirectDeliveryEngine.deliver(
+        request: DirectDeliveryRequest(text: "line1\nline2", target: makeTarget(), allowAutoInsert: true, copyToClipboard: true),
+        env: env
+    )
+    expect(pb.writeCount == 1 && field.commandVCount == 0 && result.insertionStatus == .notAttempted,
+           "Escape during clipboard settle prevents Command-V")
+}
+
+do {
     // Copy ON + Command-V fallback + user overwrites clipboard during 30ms settle -> DO NOT paste wrong content!
     let field = FakeField.styledFixture()
     field.axSelectedTextResult = .unsupportedBeforeWrite(reason: "unsupported")
@@ -856,6 +870,19 @@ do {
     expect(res.outcome == .manualOnly && res.clipboardStatus == .overwrittenByUser, "lost clipboard ownership cancels Command-V")
     expect(field.commandVCount == 0, "never pastes someone else's clipboard")
     expect(pb.writeCount == 1 && pb.payload == .plainText("SECRET-USER-COPY"), "preserves newer user copy without rewriting")
+}
+
+do {
+    let field = FakeField.styledFixture()
+    let pb = FakePasteboard(payload: .plainText("before"))
+    var env = field.makeEnvironment(pasteboard: pb)
+    env.isCancelled = { true }
+    let result = DirectDeliveryEngine.deliver(
+        request: DirectDeliveryRequest(text: "private", target: makeTarget(), allowAutoInsert: true, copyToClipboard: true),
+        env: env
+    )
+    expect(pb.writeCount == 0 && field.commandVCount == 0 && !result.inserted && field.unicodeChunksReceived.isEmpty,
+           "Cancellation before delivery prevents automatic writes")
 }
 
 do {

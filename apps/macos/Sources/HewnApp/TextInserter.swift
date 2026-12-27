@@ -202,6 +202,7 @@ enum TextInserter {
         allowAutoPaste: Bool,
         copyToClipboard: Bool = false,
         expectedClipboardChangeCount: Int? = nil,
+        isCancelled: @escaping @Sendable () -> Bool = { false },
         timing: (@Sendable (DeliveryTimingMark) -> Void)? = nil
     ) -> DirectDeliveryResult {
         let snapshot = target.map {
@@ -222,18 +223,20 @@ enum TextInserter {
             copyToClipboard: copyToClipboard,
             initialClipboardChangeCount: expectedClipboardChangeCount ?? target?.initialPasteboardChangeCount
         )
-        let env = makeLiveEnvironment(target: target, bridge: bridge, timing: timing)
+        let env = makeLiveEnvironment(target: target, bridge: bridge, timing: timing, isCancelled: isCancelled)
         return DirectDeliveryEngine.deliver(request: request, env: env)
     }
 
     private static func makeLiveEnvironment(
         target: CapturedTarget?,
         bridge: HewnBridge,
-        timing: (@Sendable (DeliveryTimingMark) -> Void)?
+        timing: (@Sendable (DeliveryTimingMark) -> Void)?,
+        isCancelled: @escaping @Sendable () -> Bool
     ) -> DirectDeliveryEnvironment {
         var verifiedElement: AXUIElement? = target?.element
 
         return DirectDeliveryEnvironment(
+            isCancelled: isCancelled,
             inspectLiveField: {
                 let accessibilityTrusted = AXIsProcessTrusted()
                 let frontmostApp = NSWorkspace.shared.frontmostApplication
@@ -370,6 +373,7 @@ enum TextInserter {
                 guard settable.boolValue else {
                     return .unsupportedBeforeWrite(reason: "This field does not support direct selected-text replacement.")
                 }
+                guard !isCancelled() else { return .failedBeforeWrite(reason: "Dictation cancelled.") }
                 let writeStatus = AXUIElementSetAttributeValue(
                     nowElement,
                     kAXSelectedTextAttribute as CFString,
@@ -415,6 +419,7 @@ enum TextInserter {
                     up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
                 }
                 // Target the verified PID directly so a racing focus change cannot deliver into another app.
+                guard !isCancelled() else { return .failedBeforeWrite(reason: "Dictation cancelled.") }
                 down.postToPid(target.pid)
                 Thread.sleep(forTimeInterval: 0.002)
                 up.postToPid(target.pid)

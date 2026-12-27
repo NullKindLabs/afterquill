@@ -136,6 +136,7 @@ struct DirectDeliveryResult: Equatable, Sendable {
 }
 
 struct DirectDeliveryEnvironment {
+    var isCancelled: () -> Bool = { false }
     var inspectLiveField: () -> LiveFieldCheck
     var expectedText: (_ baseline: String, _ selection: UTF16Selection, _ inserted: String) -> String?
     var writeSelectedText: (_ text: String) -> DirectWriteAttempt
@@ -406,7 +407,7 @@ enum DirectDeliveryEngine {
         if let directBlock = directInsertBlockReason(initial, target: target) {
             directUnsupportedReason = directBlock
         } else {
-            let axAttempt = env.writeSelectedText(request.text)
+            let axAttempt: DirectWriteAttempt = env.isCancelled() ? .failedBeforeWrite(reason: "Dictation cancelled.") : env.writeSelectedText(request.text)
             switch axAttempt {
             case .succeeded:
                 return verifyAfterDirectWrite(
@@ -533,7 +534,7 @@ enum DirectDeliveryEngine {
                             }
                         }
 
-                        let attempt = env.writeUnicodeChunk(chunk, expectedSelection)
+                        let attempt: DirectWriteAttempt = env.isCancelled() ? .failedBeforeWrite(reason: "Dictation cancelled.") : env.writeUnicodeChunk(chunk, expectedSelection)
                         switch attempt {
                         case .succeeded:
                             sentAny = true
@@ -751,6 +752,14 @@ enum DirectDeliveryEngine {
             )
         }
 
+        guard !env.isCancelled() else {
+            return DirectDeliveryResult(
+                outcome: .copied, insertionStatus: .notAttempted, insertionMethod: .none,
+                clipboardStatus: .written, draftMayBePartial: false, recoverableDraftAvailable: true,
+                manualPasteRequired: true, targetAppName: appName,
+                headline: "Paste cancelled", detail: "Your text remains on the clipboard."
+            )
+        }
         env.onEvent?(.pasteDispatch)
         env.postCommandV()
 
@@ -1118,6 +1127,7 @@ enum DirectDeliveryEngine {
         if let expectedChangeCount, env.currentClipboardChangeCount() != expectedChangeCount {
             return .preservedBeforeWrite
         }
+        guard !env.isCancelled() else { return .failed }
         let (ok, changeCount) = env.copyTextOnce(text)
         guard ok else { return .failed }
         env.onEvent?(.clipboardWrite)

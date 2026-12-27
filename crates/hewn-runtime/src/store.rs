@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(defaults.theme, hewn_core::prefs::ThemePreference::Dark);
         assert_eq!(defaults.accent, hewn_core::prefs::AccentPreference::Graphite);
         assert!(!defaults.onboarding_complete);
-        assert_eq!(defaults.save_history, cfg!(target_os = "macos"));
+        assert!(!defaults.save_history);
         assert_eq!(
             defaults.history_retention,
             if cfg!(target_os = "macos") {
@@ -962,7 +962,7 @@ mod tests {
         // Fresh profile for both macOS and non-macOS semantics.
         let mac_fresh = load_app_settings_from_raw(None, true).unwrap();
         assert_eq!(mac_fresh.source, AppSettingsSource::FreshProfile);
-        assert!(mac_fresh.settings.save_history);
+        assert!(!mac_fresh.settings.save_history);
         assert_eq!(mac_fresh.settings.history_retention, Some(HistoryRetention::SevenDays));
         assert!(!mac_fresh.settings.copy_dictation_to_clipboard);
         assert!(!mac_fresh.migration().save_history_needs_choice);
@@ -1053,10 +1053,14 @@ mod tests {
     }
 
     #[test]
-    fn macos_fresh_defaults_record_history_with_seven_day_retention() {
+    fn macos_records_history_only_after_opt_in_with_seven_day_retention() {
         let paths = temp_root("macos-fresh-history");
-        let loaded = load_app_settings_from_raw(None, true).unwrap();
+        let mut loaded = load_app_settings_from_raw(None, true).unwrap();
         let now = 4_000_000u64;
+        assert!(!loaded.settings.save_history);
+        let _ = append_history_entry(&paths, &loaded.settings, "private", None, now);
+        assert!(!paths.history_file().exists());
+        loaded.settings.save_history = true;
         save_history(
             &paths,
             vec![

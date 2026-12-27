@@ -40,7 +40,7 @@ func makeDiagnostics(sessionID: UInt64, gestureID: String? = "1") -> AudioCaptur
 func makeSampleResult(sessionID: UInt64, samples: [Float] = [0.1, 0.2]) -> AudioCaptureResult {
     AudioCaptureResult(
         sessionID: sessionID,
-        samples: samples,
+        chunks: AudioChunkSlice(samples),
         frameCount: samples.count,
         requestedTransport: .builtIn,
         actualTransport: .builtIn,

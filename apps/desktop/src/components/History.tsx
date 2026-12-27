@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { ToastMessage } from "../App";
 import { errorMessage, invoke } from "../lib/bridge";
-import { filterHistory, formatClock, groupHistoryByDay } from "../lib/format";
+import { createClockFormatter, filterHistory, formatClock, groupHistoryByDay } from "../lib/format";
 import { deviceLabel, effectiveHistoryRetention } from "../lib/platform";
 import type { AppSettings, Bootstrap, HistoryEntry, HistoryStateResponse, SettingsSection } from "../lib/types";
 
@@ -24,7 +24,18 @@ export default function History({ boot, onBootChange, onOpenDictation, onOpenSet
   const dev = deviceLabel(boot.app);
 
   const filtered = useMemo(() => filterHistory(boot.history, search), [boot.history, search]);
-  const groups = useMemo(() => groupHistoryByDay(filtered), [filtered]);
+  // Recompute per render (~0.045ms for 200 rows) so day buckets and headings stay in sync
+  // with clockFormatter across midnight or timezone/locale changes.
+  const groups = groupHistoryByDay(filtered);
+  // Fresh per render so locale/timezone changes apply immediately, reused across every row.
+  let clockFormatter: Intl.DateTimeFormat | undefined;
+  if (settings.saveHistory && groups.length > 0) {
+    try {
+      clockFormatter = createClockFormatter();
+    } catch {
+      clockFormatter = undefined;
+    }
+  }
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -189,7 +200,7 @@ export default function History({ boot, onBootChange, onOpenDictation, onOpenSet
                           <div className="history-entry-copy">
                             <p className={`history-entry-text ${expanded ? "is-expanded" : ""}`} dir="auto">{entry.text}</p>
                             <span className="history-meta">
-                              {source} · {formatClock(entry.createdAtUnix)}
+                              {source} · {formatClock(entry.createdAtUnix, clockFormatter)}
                             </span>
                           </div>
                           <div className="history-entry-actions">

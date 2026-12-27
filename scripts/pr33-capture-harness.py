@@ -276,6 +276,7 @@ def cmd_seed(data_dir_arg: str) -> int:
         "logs",
     ]:
         (root / sub).mkdir(parents=True, exist_ok=True)
+    (root / "settings/history.json").unlink(missing_ok=True)
 
     write_json(
         root / "settings/app_settings.json",
@@ -285,7 +286,7 @@ def cmd_seed(data_dir_arg: str) -> int:
             "accent": "graphite",
             "onboardingComplete": True,
             "rewriteEnabled": False,
-            "saveHistory": True,
+            "saveHistory": False,
             "historyRetention": "sevenDays",
             "copyDictationToClipboard": False,
             "shortcut": "Option",
@@ -305,27 +306,6 @@ def cmd_seed(data_dir_arg: str) -> int:
             "outputMode": "plain",
         },
     )
-    now = int(time.time())
-    write_json(
-        root / "settings/history.json",
-        {
-            "schemaVersion": 1,
-            "entries": [
-                {
-                    "id": "synthetic-pr33-1",
-                    "createdAtUnix": now - 1800,
-                    "appName": "TextEdit",
-                    "text": "Synthetic transcript for disposable screenshot layout review.",
-                },
-                {
-                    "id": "synthetic-pr33-2",
-                    "createdAtUnix": now - 7200,
-                    "appName": "Notes",
-                    "text": "Another disposable sample entry. No real dictation text is stored.",
-                },
-            ],
-        },
-    )
     write_json(
         root / "settings/glossary.json",
         {
@@ -336,6 +316,7 @@ def cmd_seed(data_dir_arg: str) -> int:
             ],
         },
     )
+    now = int(time.time())
     write_json(
         root / "models/installed/whisper-small-q5_1.json",
         {

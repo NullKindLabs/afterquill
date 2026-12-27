@@ -244,7 +244,8 @@ struct AudioCaptureSnapshot: Equatable, Sendable {
 
 struct AudioCaptureResult: Equatable, Sendable {
     let sessionID: UInt64
-    let samples: [Float]
+    let chunks: AudioChunkSlice
+    var samples: [Float] { chunks.toArray() }
     let frameCount: Int
     let requestedTransport: AudioInputTransport
     let actualTransport: AudioInputTransport
@@ -252,7 +253,7 @@ struct AudioCaptureResult: Equatable, Sendable {
     let diagnostics: AudioCaptureDiagnostics
 
     var hasUsableAudio: Bool {
-        frameCount > 0 && !samples.isEmpty
+        frameCount > 0 && !chunks.isEmpty
     }
 }
 
@@ -415,7 +416,7 @@ protocol AudioCaptureEngine: AnyObject, Sendable {
     func isRunning() -> Bool
     func installTap(
         format: AudioStreamSpec,
-        bufferHandler: @escaping @Sendable (_ samples: [Float], _ format: AudioStreamSpec) -> Void
+        bufferHandler: @escaping @Sendable (_ samples: UnsafeBufferPointer<Float>, _ format: AudioStreamSpec) -> Void
     ) throws
     func removeTap()
     func prepare()
@@ -472,7 +473,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         var lastLevelEmit: TimeInterval = 0
         var currentLevel: Float = 0
         var maxDurationNotified = false
-        var samples: [Float] = []
+        var samples = CaptureSampleBuffer()
         var retryCount = 0
         var debounceToken: UInt64 = 0
         var pendingConfigChange = false
@@ -523,7 +524,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 errorDomain: nil,
                 errorCode: nil
             )
-            self.samples.reserveCapacity(reserveCapacity)
+            self.samples.reset(reserveFirstChunk: true, maxSamples: reserveCapacity)
         }
     }
 
@@ -619,11 +620,21 @@ final class AudioCaptureSessionController: @unchecked Sendable {
     }
 
     func audio(from offset: Int) -> [Float] {
+        sampleSlice(from: max(0, offset))?.toArray() ?? []
+    }
+
+    func sampleSlice(from offset: Int) -> AudioChunkSlice? {
         lock.lock()
         defer { lock.unlock() }
-        guard let active, offset < active.samples.count else { return [] }
-        let start = max(0, offset)
-        return Array(active.samples[start...])
+        guard let active, offset >= 0, offset < active.samples.count else { return nil }
+        return active.samples.slice(in: offset..<active.samples.count)
+    }
+
+    func sampleSlice(in range: Range<Int>) -> AudioChunkSlice? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let active, range.lowerBound >= 0, range.upperBound <= active.samples.count else { return nil }
+        return active.samples.slice(in: range)
     }
 
     func snapshot() -> AudioCaptureSnapshot {
@@ -751,8 +762,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             return nil
         }
 
-        let captured = session.samples
-        session.samples.removeAll(keepingCapacity: false)
+        let captured = session.samples.drain()
         session.currentLevel = 0
         session.finalized = true
         session.tapToken &+= 1
@@ -766,7 +776,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             session.diagnostics.appendEvent(at: now, kind: "finished", generation: session.generation)
             let result = AudioCaptureResult(
                 sessionID: session.sessionID,
-                samples: captured,
+                chunks: captured,
                 frameCount: captured.count,
                 requestedTransport: session.diagnostics.requestedTransport,
                 actualTransport: session.diagnostics.actualTransport,
@@ -847,7 +857,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             lock.unlock()
             return nil
         }
-        session.samples.removeAll(keepingCapacity: false)
+        session.samples = CaptureSampleBuffer()
         session.currentLevel = 0
         session.finalized = true
         session.tapToken &+= 1
@@ -948,7 +958,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
 
         lock.lock()
         if let existing = active, !existing.finalized, existing.phase.isActive {
-            existing.samples.removeAll(keepingCapacity: false)
+            existing.samples = CaptureSampleBuffer()
             existing.currentLevel = 0
             existing.finalized = true
             existing.tapToken &+= 1
@@ -1927,7 +1937,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
     // MARK: - Buffer ingestion (called from real-time audio callback)
 
     private func handleIncomingBuffer(
-        samples: [Float],
+        samples: UnsafeBufferPointer<Float>,
         format: AudioStreamSpec,
         sessionID: UInt64,
         generation: UInt64,
@@ -1978,14 +1988,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             session.lastBufferFormat = format
         }
 
-        let remaining = maxSamples - session.samples.count
-        if remaining > 0 {
-            if samples.count <= remaining {
-                session.samples.append(contentsOf: samples)
-            } else {
-                session.samples.append(contentsOf: samples[0..<remaining])
-            }
-        }
+        session.samples.append(samples, limit: maxSamples)
         session.diagnostics.frameCount = session.samples.count
 
         if !session.hasReceivedBuffer {
@@ -2149,8 +2152,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             return
         }
 
-        let captured = session.samples
-        session.samples.removeAll(keepingCapacity: false)
+        let captured = session.samples.drain()
         session.currentLevel = 0
         session.finalized = true
         session.tapToken &+= 1
@@ -2180,7 +2182,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 sessionID: sessionID,
                 failure: failure,
                 partialFrameCount: captured.count,
-                partialSamples: captured,
+                partialSamples: captured.toArray(),
                 diagnostics: session.diagnostics
             )
             legacyCaptureLost = _onCaptureLost

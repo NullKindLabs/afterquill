@@ -174,7 +174,7 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
     private struct EngineState: Sendable {
         var metrics = Metrics()
         var configHandler: (@Sendable () -> Void)?
-        var bufferHandler: (@Sendable ([Float], AudioStreamSpec) -> Void)?
+        var bufferHandler: (@Sendable (UnsafeBufferPointer<Float>, AudioStreamSpec) -> Void)?
         var running = false
         var effectiveDeviceID: UInt32?
         var effectiveTransport: AudioInputTransport
@@ -298,7 +298,7 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
 
     func installTap(
         format: AudioStreamSpec,
-        bufferHandler: @escaping @Sendable ([Float], AudioStreamSpec) -> Void
+        bufferHandler: @escaping @Sendable (UnsafeBufferPointer<Float>, AudioStreamSpec) -> Void
     ) throws {
         let err = state.withLock { s -> Error? in
             if let err = s.installTapError {
@@ -375,10 +375,10 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
 
     func emitBuffer(_ samples: [Float], format: AudioStreamSpec = AudioStreamSpec(sampleRate: 16_000, channelCount: 1)) {
         let handler = state.withLock { $0.bufferHandler }
-        handler?(samples, format)
+        samples.withUnsafeBufferPointer { handler?($0, format) }
     }
 
-    func captureBufferHandler() -> (@Sendable ([Float], AudioStreamSpec) -> Void)? {
+    func captureBufferHandler() -> (@Sendable (UnsafeBufferPointer<Float>, AudioStreamSpec) -> Void)? {
         state.withLock { $0.bufferHandler }
     }
 }
@@ -723,7 +723,7 @@ do {
     let eng2 = h.backend.createdEngines[1]
 
     // Fire EVERY stale callback from session 1.
-    staleBuf?([0.9, 0.9, 0.9], stdFormat)
+    [Float](repeating: 0.9, count: 3).withUnsafeBufferPointer { staleBuf?($0, stdFormat) }
     staleCfg?()
     staleCfg?()
     staleTimer?()

@@ -1,3 +1,5 @@
+import Accelerate
+import AVFAudio
 import Darwin
 import Foundation
 import os
@@ -519,6 +521,507 @@ do {
         diskData == referenceEncodePCM16Wav(samples: synthetic[drop...], sampleRate: 16_000),
         "writeRecording(droppingFirst:) on-disk bytes match reference"
     )
+
+    // Multi-chunk streaming WAV (> 32,768 samples) matches reference byte-for-byte with 0600 mode.
+    var longAudio: [Float] = []
+    appendTone(to: &longAudio, seconds: 2.2, amplitude: 0.7, freq: 330)
+    appendSilence(to: &longAudio, seconds: 2.2, noise: 0.03)
+    longAudio.append(contentsOf: [1.5, -1.5, 0.0, .nan, .infinity, -.infinity, 0.25, -0.25])
+    var longPieces: [ArraySlice<Float>] = []
+    var p = 0
+    for step in [16_000, 16_000, 17_111, 12_345, 8_952] where p < longAudio.count {
+        let end = min(longAudio.count, p + step)
+        longPieces.append(longAudio[p..<end])
+        p = end
+    }
+    if p < longAudio.count { longPieces.append(longAudio[p...]) }
+    let chunked = AudioChunkSlice(pieces: longPieces)
+    expect(chunked.count == longAudio.count, "AudioChunkSlice preserves total count")
+    expect(
+        chunked.toArray().map(\.bitPattern) == longAudio.map(\.bitPattern),
+        "AudioChunkSlice.toArray matches source bit-for-bit"
+    )
+    expect(
+        chunked.dropFirst(16_333).toArray().map(\.bitPattern) == Array(longAudio.dropFirst(16_333)).map(\.bitPattern),
+        "AudioChunkSlice.dropFirst crosses chunk boundary bit-for-bit"
+    )
+    expect(chunked.dropFirst(chunked.count).isEmpty, "AudioChunkSlice.dropFirst(count) is empty")
+    expect(chunked.contains(from: longAudio.count - 8, where: { $0 == 1.5 }), "AudioChunkSlice.contains finds value near end")
+    expect(!chunked.contains(from: longAudio.count - 4, where: { $0 == 1.5 }), "AudioChunkSlice.contains respects offset")
+
+    let streamedURL = try recorder.writeRecording(chunked, in: tmpDir, droppingFirst: 15_999)
+    var stStream = stat()
+    expect(streamedURL.path.withCString { stat($0, &stStream) } == 0, "Streamed WAV exists")
+    expect((stStream.st_mode & 0o777) == 0o600, "Streamed WAV keeps 0600 permissions")
+    let streamedData = try Data(contentsOf: streamedURL)
+    expect(
+        streamedData == referenceEncodePCM16Wav(samples: longAudio[15_999...], sampleRate: 16_000),
+        "Streamed multi-chunk WAV matches reference byte-for-byte"
+    )
+    let segURL = try recorder.writeSegment(chunked, in: tmpDir)
+    let segData = try Data(contentsOf: segURL)
+    expect(
+        segData == referenceEncodePCM16Wav(samples: longAudio[...], sampleRate: 16_000),
+        "Streamed writeSegment(AudioChunkSlice) matches reference byte-for-byte"
+    )
+}
+
+// 17. Chunked RecordingSegments matches contiguous array across aligned and straddling offsets.
+do {
+    var buf: [Float] = []
+    appendTone(to: &buf, seconds: 6.5)
+    appendSilence(to: &buf, seconds: 0.45)
+    appendTone(to: &buf, seconds: 7.0)
+    appendSilence(to: &buf, seconds: 0.40)
+    appendTone(to: &buf, seconds: 1.0)
+    var pieces: [ArraySlice<Float>] = []
+    let chunkSize = 16_000
+    for s in stride(from: 0, to: buf.count, by: chunkSize) {
+        pieces.append(buf[s..<min(buf.count, s + chunkSize)])
+    }
+    let chunked = AudioChunkSlice(pieces: pieces)
+    for offset in [0, 333, 15_900, 16_000, 31_950, 100_000, buf.count - 1, buf.count, buf.count + 100, -1] {
+        expect(
+            RecordingSegments.findStableSegmentEnd(in: chunked, after: offset)
+                == RecordingSegments.findStableSegmentEnd(in: buf, after: offset),
+            "Chunked findStableSegmentEnd matches contiguous at offset \(offset)"
+        )
+    }
+    // Irregular piece boundaries that split 320-sample frames.
+    var oddPieces: [ArraySlice<Float>] = []
+    var cursor = 0
+    var strideLen = 197
+    while cursor < buf.count {
+        let end = min(buf.count, cursor + strideLen)
+        oddPieces.append(buf[cursor..<end])
+        cursor = end
+        strideLen = (strideLen == 197) ? 16_013 : 197
+    }
+    let oddChunked = AudioChunkSlice(pieces: oddPieces)
+    for offset in [0, 123, 16_000, 110_000] {
+        expect(
+            RecordingSegments.findStableSegmentEnd(in: oddChunked, after: offset)
+                == RecordingSegments.findStableSegmentEnd(in: buf, after: offset),
+            "Odd-boundary chunked findStableSegmentEnd matches contiguous at offset \(offset)"
+        )
+    }
+}
+
+// 18. Differential check: PauseTracker matches reference implementation across varied chunks and dropping noise floor.
+do {
+    struct ReferencePauseTracker {
+        static let hop = 160, frame = 512
+        static let bands = [6..<26, 26..<64, 64..<128, 128..<240]
+        static let limits: [(frames: Int, margin: Float)] = [(1, 4.5), (8, 2.5), (20, 2)]
+        static let lowestFloor = SIMD4<Float>(repeating: 3e-9)
+        static let settling = 30
+        final class Transform: @unchecked Sendable {
+            let fft = vDSP.FFT(log2n: 9, radix: .radix2, ofType: DSPSplitComplex.self)!
+        }
+        var count = 0
+        var pending: [Float] = []
+        var lastFrame: [Float] = []
+        var sums = [SIMD4<Double>.zero]
+        var floor = SIMD4<Float>(repeating: .infinity)
+        let transform = Transform()
+        let window = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: frame, isHalfWindow: false)
+        var frames: Int { sums.count - 1 }
+        func average(_ c: Int, upTo end: Int) -> SIMD4<Float> { SIMD4<Float>((sums[end] - sums[end - c]) / Double(c)) }
+        mutating func append(_ samples: some Collection<Float>) {
+            count += samples.count
+            lastFrame = Array((lastFrame + samples.suffix(Self.frame)).suffix(Self.frame))
+            pending.append(contentsOf: samples)
+            var start = 0
+            while start + Self.frame <= pending.count {
+                let bands = bandEnergy(pending[start..<start + Self.frame])
+                sums.append(sums.last! + SIMD4<Double>(bands))
+                let averaged = Self.limits.last!.frames
+                if frames >= Self.settling + averaged {
+                    floor = pointwiseMin(floor, pointwiseMax(average(averaged, upTo: frames), Self.lowestFloor))
+                }
+                start += Self.hop
+            }
+            pending.removeFirst(start)
+        }
+        func isQuiet(from start: Int) -> Bool {
+            guard floor.x.isFinite, start >= 0, count - start >= Self.frame else { return false }
+            let first = start / Self.hop
+            for (length, margin) in Self.limits where first + length <= frames {
+                for end in (first + length)...frames where any(average(length, upTo: end) .> floor * margin) { return false }
+            }
+            return all(bandEnergy(lastFrame[...]) .<= floor * Self.limits[0].margin)
+        }
+        func hasSpeech(from start: Int) -> Bool {
+            guard floor.x.isFinite else { return false }
+            var loud = 0
+            for end in stride(from: start / Self.hop + 1, through: frames, by: 1) where any(average(1, upTo: end) .> floor * 20) {
+                loud += 1
+                if loud == 5 { return true }
+            }
+            return false
+        }
+        func bandEnergy(_ samples: ArraySlice<Float>) -> SIMD4<Float> {
+            let input = vDSP.multiply(samples, window)
+            var real = [Float](repeating: 0, count: Self.frame / 2), imaginary = real, power = real
+            real.withUnsafeMutableBufferPointer { real in
+                imaginary.withUnsafeMutableBufferPointer { imaginary in
+                    var split = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginary.baseAddress!)
+                    input.withUnsafeBytes { vDSP.convert(interleavedComplexVector: Array($0.bindMemory(to: DSPComplex.self)), toSplitComplexVector: &split) }
+                    transform.fft.forward(input: split, output: &split)
+                    vDSP.squareMagnitudes(split, result: &power)
+                }
+            }
+            var bands = SIMD4<Float>.zero
+            for (i, band) in Self.bands.enumerated() { bands[i] = vDSP.sum(power[band]) }
+            return bands / (4 * Float(Self.frame * Self.frame) * 0.375 / 2)
+        }
+    }
+
+    var dropping = room(seconds: 12, level: 0.004, seed: 42)
+    for i in samples(seconds: 0.5)..<samples(seconds: 2.0) {
+        let t = Double(i) / Double(sampleRate)
+        dropping[i] += Float(0.1 * sin(2 * .pi * 240 * t) + 0.05 * sin(2 * .pi * 1200 * t))
+    }
+    for seg in 2..<12 {
+        let scale = powf(0.75, Float(seg - 1))
+        for i in samples(seconds: Double(seg))..<samples(seconds: Double(seg + 1)) {
+            dropping[i] *= scale
+        }
+    }
+    // Add a soft word late during the quieter room.
+    for i in samples(seconds: 9.0)..<samples(seconds: 9.2) {
+        dropping[i] += Float(0.004 * sin(2 * .pi * 600 * Double(i) / Double(sampleRate)))
+    }
+
+    for chunk in [341, 800, 1_601] {
+        var fast = PauseTracker()
+        var ref = ReferencePauseTracker()
+        var mismatches = 0
+        for s in stride(from: 0, to: dropping.count, by: chunk) {
+            let slice = dropping[s..<min(dropping.count, s + chunk)]
+            fast.append(slice)
+            ref.append(slice)
+            for offset in [0, samples(seconds: 2.2), samples(seconds: 5.0), max(0, fast.count - 3680), fast.count - 200] {
+                if fast.isQuiet(from: offset) != ref.isQuiet(from: offset) { mismatches += 1 }
+                if fast.hasSpeech(from: offset) != ref.hasSpeech(from: offset) { mismatches += 1 }
+            }
+        }
+        expect(mismatches == 0, "PauseTracker matches reference across dropping floor (chunk=\(chunk)), mismatches=\(mismatches)")
+    }
+}
+
+// 19. TapConverter scoped borrowed pointers match baseline converter across passthrough,
+// alternating frame sizes, and 16/44.1/48 kHz mono/stereo format changes.
+do {
+    final class ReferenceTapConverter {
+        private let targetFormat: AVAudioFormat
+        private var converter: AVAudioConverter?
+        private var inputFormat: AVAudioFormat?
+
+        init(targetFormat: AVAudioFormat) {
+            self.targetFormat = targetFormat
+        }
+
+        func convert(_ buffer: AVAudioPCMBuffer) -> [Float] {
+            let format = buffer.format
+            guard buffer.frameLength > 0, format.sampleRate > 0, format.channelCount > 0 else {
+                return []
+            }
+            if format.commonFormat == .pcmFormatFloat32,
+               format.channelCount == 1,
+               format.sampleRate == targetFormat.sampleRate,
+               let ch = buffer.floatChannelData?[0] {
+                return Array(UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength)))
+            }
+            let activeConverter: AVAudioConverter?
+            if let existing = converter,
+               let cachedFormat = inputFormat,
+               cachedFormat.sampleRate == format.sampleRate,
+               cachedFormat.channelCount == format.channelCount,
+               cachedFormat.commonFormat == format.commonFormat,
+               cachedFormat.isInterleaved == format.isInterleaved {
+                activeConverter = existing
+            } else {
+                let created = AVAudioConverter(from: format, to: targetFormat)
+                converter = created
+                inputFormat = created == nil ? nil : format
+                activeConverter = created
+            }
+            guard let activeConverter else { return [] }
+            let ratio = targetFormat.sampleRate / format.sampleRate
+            guard ratio.isFinite, ratio > 0 else { return [] }
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
+            guard capacity > 0,
+                  let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+                return []
+            }
+            var provided = false
+            var error: NSError?
+            activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            if error != nil || outBuffer.frameLength == 0 {
+                return []
+            }
+            guard let ch = outBuffer.floatChannelData?[0] else { return [] }
+            return Array(UnsafeBufferPointer(start: ch, count: Int(outBuffer.frameLength)))
+        }
+    }
+
+    func makePCMBuffer(
+        sampleRate: Double,
+        channels: AVAudioChannelCount,
+        interleaved: Bool,
+        frameLength: AVAudioFrameCount,
+        phase: Int
+    ) -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: channels,
+            interleaved: interleaved
+        )!
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(1, frameLength))!
+        buf.frameLength = frameLength
+        if frameLength == 0 { return buf }
+        if interleaved {
+            let ptr = buf.floatChannelData![0]
+            let chCount = Int(channels)
+            for i in 0..<Int(frameLength) {
+                let t = Double(phase + i) / sampleRate
+                for c in 0..<chCount {
+                    let freq = c == 0 ? 310.0 : 520.0
+                    ptr[i * chCount + c] = Float(0.35 * sin(2.0 * .pi * freq * t) + 0.15 * sin(2.0 * .pi * 990.0 * t))
+                }
+            }
+        } else {
+            for c in 0..<Int(channels) {
+                let ptr = buf.floatChannelData![c]
+                let freq = c == 0 ? 310.0 : 520.0
+                for i in 0..<Int(frameLength) {
+                    let t = Double(phase + i) / sampleRate
+                    ptr[i] = Float(0.35 * sin(2.0 * .pi * freq * t) + 0.15 * sin(2.0 * .pi * 990.0 * t))
+                }
+            }
+        }
+        return buf
+    }
+
+    func compareStep(
+        label: String,
+        fast: AudioRecorder.TapConverter,
+        ref: ReferenceTapConverter,
+        buffer: AVAudioPCMBuffer,
+        expectNonEmpty: Bool = true
+    ) {
+        let expected = ref.convert(buffer)
+        var actual: [Float] = []
+        var calls = 0
+        fast.withConvertedSamples(from: buffer) { ptr in
+            calls += 1
+            actual = Array(ptr)
+        }
+        if expectNonEmpty {
+            expect(!expected.isEmpty && calls == 1, "\(label): produced samples (got expected=\(expected.count), calls=\(calls))")
+        } else {
+            expect(expected.isEmpty && calls == 0, "\(label): empty buffer skips body (expected=\(expected.count), calls=\(calls))")
+        }
+        expect(actual.count == expected.count, "\(label): sample count matches baseline (\(actual.count) vs \(expected.count))")
+        expect(
+            actual.map(\.bitPattern) == expected.map(\.bitPattern),
+            "\(label): sample bytes match baseline bit-for-bit"
+        )
+    }
+
+    let targetFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000.0,
+        channels: 1,
+        interleaved: false
+    )!
+
+    // 19a. Passthrough 16 kHz mono Float32 with alternating frame sizes + zero-length buffer.
+    do {
+        let fast = AudioRecorder.TapConverter(targetFormat: targetFormat)
+        let ref = ReferenceTapConverter(targetFormat: targetFormat)
+        var phase = 0
+        for frames in [1024, 256, 1536, 333, 64, 4096, 512, 1, 0, 1024] as [AVAudioFrameCount] {
+            let buf = makePCMBuffer(sampleRate: 16_000, channels: 1, interleaved: false, frameLength: frames, phase: phase)
+            compareStep(label: "passthrough 16k/\(frames)", fast: fast, ref: ref, buffer: buf, expectNonEmpty: frames > 0)
+            phase += Int(frames)
+        }
+    }
+
+    // 19b. Converted streams across alternating frame sizes (48 kHz & 44.1 kHz, mono & stereo).
+    let conversionCases: [(String, Double, AVAudioChannelCount, Bool)] = [
+        ("48k-mono", 48_000, 1, false),
+        ("44.1k-mono", 44_100, 1, false),
+        ("48k-stereo-nonint", 48_000, 2, false),
+        ("44.1k-stereo-int", 44_100, 2, true),
+    ]
+    for (name, sr, ch, interleaved) in conversionCases {
+        let fast = AudioRecorder.TapConverter(targetFormat: targetFormat)
+        let ref = ReferenceTapConverter(targetFormat: targetFormat)
+        var phase = 0
+        var totalSamples = 0
+        for frames in [512, 1024, 256, 1536, 333, 4096, 128, 64, 2048, 1024] as [AVAudioFrameCount] {
+            let buf = makePCMBuffer(sampleRate: sr, channels: ch, interleaved: interleaved, frameLength: frames, phase: phase)
+            let expected = ref.convert(buf)
+            var actual: [Float] = []
+            fast.withConvertedSamples(from: buf) { actual = Array($0) }
+            expect(actual.count == expected.count, "\(name)/\(frames): count \(actual.count) == \(expected.count)")
+            expect(actual.map(\.bitPattern) == expected.map(\.bitPattern), "\(name)/\(frames): bytes match baseline")
+            totalSamples += actual.count
+            phase += Int(frames)
+        }
+        expect(totalSamples > 0, "\(name): produced non-empty audio")
+    }
+
+    // 19c. Format-change sequence on a single TapConverter instance (including capacity shrink).
+    do {
+        let fast = AudioRecorder.TapConverter(targetFormat: targetFormat)
+        let ref = ReferenceTapConverter(targetFormat: targetFormat)
+        let sequence: [(Double, AVAudioChannelCount, Bool, AVAudioFrameCount)] = [
+            (16_000, 1, false, 512),
+            (44_100, 1, false, 1024),
+            (48_000, 1, false, 256),
+            (48_000, 1, false, 4096),
+            (48_000, 1, false, 64),
+            (16_000, 1, false, 333),
+            (48_000, 2, false, 1024),
+            (44_100, 2, true, 512),
+            (48_000, 1, false, 1536),
+            (16_000, 1, false, 1024),
+            (16_000, 1, false, 0),
+        ]
+        var phase = 0
+        for (idx, step) in sequence.enumerated() {
+            let buf = makePCMBuffer(
+                sampleRate: step.0,
+                channels: step.1,
+                interleaved: step.2,
+                frameLength: step.3,
+                phase: phase
+            )
+            compareStep(
+                label: "format-switch[\(idx)] \(Int(step.0))/\(step.1)ch/\(step.2 ? "int" : "ni")/\(step.3)",
+                fast: fast,
+                ref: ref,
+                buffer: buf,
+                expectNonEmpty: step.3 > 0
+            )
+            phase += Int(step.3)
+        }
+    }
+}
+
+// 20. Short 5 s recordings and repeated start/stop/cancel buffer resets (mic-free).
+do {
+    let recorder = AudioRecorder()
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("afterquill-short5s-tests-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let maxSamples = 120 * sampleRate
+
+    func makeWave(count: Int, freq: Float, amp: Float = 0.25) -> [Float] {
+        (0..<count).map { i in amp * sinf(2.0 * .pi * freq * Float(i) / Float(sampleRate)) }
+    }
+
+    func feed(_ buffer: inout AudioRecorder.SampleBuffer, source: [Float], step: Int, limit: Int) {
+        var pos = 0
+        while pos < source.count {
+            let end = min(source.count, pos + step)
+            source[pos..<end].withUnsafeBufferPointer { ptr in
+                buffer.append(ptr, limit: limit)
+            }
+            pos = end
+        }
+    }
+
+    func referenceWav(_ samples: ArraySlice<Float>) -> Data {
+        let dataSize = UInt32(samples.count * 2)
+        var data = Data(capacity: Int(44 + dataSize))
+        func u32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+        data.append(contentsOf: "RIFF".utf8); u32(36 + dataSize)
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8); u32(16); u16(1); u16(1); u32(16_000); u32(32_000); u16(2); u16(16)
+        data.append(contentsOf: "data".utf8); u32(dataSize)
+        for s in samples {
+            let clamped = max(-1.0, min(1.0, s))
+            var le = Int16(clamped * 32767.0).littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    // Short ~5 s recordings (exact chunk boundary, under, and over).
+    var buf = AudioRecorder.SampleBuffer()
+    for (durationSamples, step, freq) in [(77_600, 341, Float(260)), (80_000, 341, Float(330)), (82_400, 171, Float(440))] {
+        let expected = makeWave(count: durationSamples, freq: freq)
+        buf.reset(reserveFirstChunk: true, maxSamples: maxSamples)
+        feed(&buf, source: expected, step: step, limit: maxSamples)
+        expect(buf.count == durationSamples, "5s buffer count matches \(durationSamples), got \(buf.count)")
+        expect(
+            buf.slice(in: 15_900..<48_100).toArray().map(\.bitPattern)
+                == Array(expected[15_900..<48_100]).map(\.bitPattern),
+            "5s slice across chunk boundaries matches source"
+        )
+        let drained = buf.drain()
+        expect(buf.count == 0, "drain clears SampleBuffer count")
+        expect(buf.slice(in: 0..<100).isEmpty, "post-drain slice is empty")
+        expect(drained.toArray().map(\.bitPattern) == expected.map(\.bitPattern), "5s drained samples match source")
+        let url = try recorder.writeRecording(drained, in: tmpDir)
+        let wavBytes = try Data(contentsOf: url)
+        expect(wavBytes == referenceWav(expected[...]), "5s recording WAV matches reference byte-for-byte")
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    // Repeated 20x start/stop/cancel/failed-start/truncation reset cycles.
+    for cycle in 0..<20 {
+        switch cycle % 4 {
+        case 0: // 5 s start -> stop
+            let expected = makeWave(count: 80_000, freq: Float(220 + cycle * 15))
+            buf.reset(reserveFirstChunk: true, maxSamples: maxSamples)
+            feed(&buf, source: expected, step: 341, limit: maxSamples)
+            let drained = buf.drain()
+            expect(drained.count == 80_000, "cycle \(cycle) stop count")
+            expect(drained.toArray().map(\.bitPattern) == expected.map(\.bitPattern), "cycle \(cycle) stop bytes")
+        case 1: // 2.3 s start -> cancel
+            let expected = makeWave(count: 36_800, freq: Float(300 + cycle * 11))
+            buf.reset(reserveFirstChunk: true, maxSamples: maxSamples)
+            feed(&buf, source: expected, step: 171, limit: maxSamples)
+            let drained = buf.drain()
+            expect(drained.count == 36_800 && buf.count == 0, "cycle \(cycle) cancel cleared")
+            expect(drained.toArray().map(\.bitPattern) == expected.map(\.bitPattern), "cycle \(cycle) cancel bytes")
+        case 2: // failed start resets without retaining capacity or samples
+            buf.reset(reserveFirstChunk: true, maxSamples: maxSamples)
+            buf.reset(reserveFirstChunk: false, maxSamples: 0)
+            expect(buf.count == 0 && buf.drain().isEmpty, "cycle \(cycle) failed start empty")
+        default: // limit truncation mid-chunk
+            let source = makeWave(count: 35_000, freq: Float(400 + cycle * 9))
+            let limit = 32_123
+            buf.reset(reserveFirstChunk: true, maxSamples: limit)
+            feed(&buf, source: source, step: 500, limit: limit)
+            expect(buf.count == limit, "cycle \(cycle) clamped at limit")
+            let drained = buf.drain()
+            expect(drained.toArray().map(\.bitPattern) == Array(source.prefix(limit)).map(\.bitPattern), "cycle \(cycle) truncated bytes")
+        }
+        expect(buf.count == 0, "cycle \(cycle) leaves count == 0")
+    }
+
+    // Idle AudioRecorder cancel/stop/reads never touch mic or retain audio.
+    recorder.cancel()
+    expect(recorder.stopCapture().isEmpty, "idle stopCapture is empty")
+    expect(recorder.audio(from: 0).isEmpty, "idle audio(from: 0) is empty")
+    expect(recorder.audio(from: 10_000).isEmpty, "idle audio(from: 10_000) is empty")
+    expect(recorder.nextStableSegmentEnd(after: 0) == nil, "idle nextStableSegmentEnd is nil")
 }
 
 print("RecordingSegmentsTests: \(Tally.passed) passed, \(Tally.failed) failed")

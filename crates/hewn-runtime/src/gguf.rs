@@ -66,28 +66,42 @@ impl Cursor {
         Ok(buf)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        if N as u64 > self.remaining() {
+            return Err("file ended inside GGUF metadata".into());
+        }
+        let mut buf = [0u8; N];
+        self.reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("truncated GGUF metadata: {e}"))?;
+        self.pos += N as u64;
+        Ok(buf)
+    }
+
     fn skip(&mut self, n: u64) -> Result<(), String> {
         if n > self.remaining() {
             return Err("file ended inside GGUF metadata".into());
         }
-        let target = self.pos + n;
-        // SeekFrom::Start needs absolute offset from file start; current pos tracks that.
-        self.reader
-            .seek(SeekFrom::Start(target))
-            .map_err(|e| format!("cannot seek in GGUF metadata: {e}"))?;
+        // Use seek_relative so skips inside the 128 KiB BufReader window avoid lseek syscalls
+        // and buffer invalidation (GGUF tokenizer arrays contain 100k+ short strings).
+        let target = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "GGUF metadata offset overflow".to_string())?;
+        let res = match i64::try_from(n) {
+            Ok(offset) => self.reader.seek_relative(offset),
+            Err(_) => self.reader.seek(SeekFrom::Start(target)).map(|_| ()),
+        };
+        res.map_err(|e| format!("cannot seek in GGUF metadata: {e}"))?;
         self.pos = target;
         Ok(())
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(self.take_array::<4>()?))
     }
     fn u64(&mut self) -> Result<u64, String> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(u64::from_le_bytes(self.take_array::<8>()?))
     }
     fn string(&mut self) -> Result<String, String> {
         let len = self.u64()?;
@@ -168,8 +182,8 @@ fn read_or_skip_value(cur: &mut Cursor, value_type: u32, want: bool) -> Result<O
 }
 
 fn parse_with_cursor(cur: &mut Cursor) -> Result<GgufInfo, String> {
-    let magic = cur.take(4)?;
-    if magic != b"GGUF" {
+    let magic = cur.take_array::<4>()?;
+    if &magic != b"GGUF" {
         return Err("not a GGUF file (missing GGUF magic)".into());
     }
     let version = cur.u32()?;
@@ -346,6 +360,72 @@ mod tests {
         let info = inspect_gguf(&p).unwrap();
         assert_eq!(info.prompt_template(), None);
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn skips_multi_buffer_string_and_scalar_arrays_and_rejects_truncation() {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&42u64.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+
+        gguf_string(&mut b, "general.architecture");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        gguf_string(&mut b, "llama");
+
+        // String array spanning multiple 128 KiB BufReader refills.
+        gguf_string(&mut b, "tokenizer.ggml.tokens");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        let token_count = 32_000u64;
+        b.extend_from_slice(&token_count.to_le_bytes());
+        for i in 0..token_count {
+            gguf_string(&mut b, &format!("tok_{i:05}"));
+        }
+        let mid_token_array = b.len() - 4;
+        let mid_token_len = b.len() - 12;
+
+        // Scalar array larger than one 128 KiB BufReader buffer (exercises out-of-buffer skip).
+        gguf_string(&mut b, "tokenizer.ggml.scores");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&6u32.to_le_bytes()); // f32
+        b.extend_from_slice(&40_000u64.to_le_bytes());
+        b.resize(b.len() + 40_000 * 4, 0);
+
+        gguf_string(&mut b, "tokenizer.chat_template");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        gguf_string(&mut b, "<|start_header_id|>user<|end_header_id|>");
+        b.extend_from_slice(&[0u8; 4096]);
+
+        let ok_path = write_temp("large-arrays", &b);
+        let info = inspect_gguf(&ok_path).unwrap();
+        assert_eq!(info.architecture.as_deref(), Some("llama"));
+        assert_eq!(info.tensor_count, 42);
+        assert_eq!(info.prompt_template(), Some(PromptTemplate::Llama3));
+        let _ = std::fs::remove_file(ok_path);
+
+        for (label, limit) in [("mid-str", mid_token_array), ("mid-len", mid_token_len)] {
+            let p = write_temp(label, &b[..limit]);
+            assert!(inspect_gguf(&p).is_err(), "{label} should fail");
+            let _ = std::fs::remove_file(p);
+        }
+
+        // String array element claiming length beyond remaining bytes must fail cleanly.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"GGUF");
+        bad.extend_from_slice(&3u32.to_le_bytes());
+        bad.extend_from_slice(&0u64.to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        gguf_string(&mut bad, "tokenizer.ggml.tokens");
+        bad.extend_from_slice(&9u32.to_le_bytes());
+        bad.extend_from_slice(&8u32.to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        bad.extend_from_slice(&u64::MAX.to_le_bytes());
+        bad.extend_from_slice(&[0u8; 64]);
+        let bad_path = write_temp("oversized-str-elem", &bad);
+        assert!(inspect_gguf(&bad_path).unwrap_err().contains("ended inside GGUF string array"));
+        let _ = std::fs::remove_file(bad_path);
     }
 
     #[test]

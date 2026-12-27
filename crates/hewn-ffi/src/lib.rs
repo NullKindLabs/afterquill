@@ -2121,7 +2121,7 @@ esac
         assert!(!fresh_handle.paths.app_settings_file().exists());
         assert!(!fresh_handle.paths.history_file().exists());
         assert_eq!(boot["appSettings"]["copyDictationToClipboard"], false);
-        assert_eq!(boot["appSettings"]["saveHistory"], cfg!(target_os = "macos"));
+        assert_eq!(boot["appSettings"]["saveHistory"], false);
         if cfg!(target_os = "macos") {
             assert_eq!(boot["appSettings"]["historyRetention"], "sevenDays");
         } else {
