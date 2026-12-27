@@ -235,7 +235,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Keep model loaded")
                                     .font(.system(size: 13, weight: .medium))
-                                Text("Default is 30 seconds after last use. Stays loaded while recording, and unloads on memory pressure, model change, or quit.")
+                                Text("By default, the model stays loaded after dictation until memory pressure, a model change, or quit. Choose a timer to free memory sooner.")
                                     .font(.system(size: 11.5))
                                     .quietInk()
                                     .fixedSize(horizontal: false, vertical: true)
@@ -245,10 +245,10 @@ struct SettingsView: View {
                                 get: { state.appSettings.effectiveWarmHelperIdleSecs },
                                 set: { state.setWarmHelperIdleSecs($0) }
                             )) {
+                                Text("Until memory pressure").tag(0)
                                 Text("30 seconds").tag(30)
                                 Text("90 seconds").tag(90)
                                 Text("5 minutes").tag(300)
-                                Text("Until memory pressure").tag(0)
                             }
                             .labelsHidden()
                             .fixedSize()

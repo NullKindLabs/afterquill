@@ -235,7 +235,7 @@ python3 scripts/benchmark-dictation-latency.py \
 - Optional **local rewrites** remain off by default and always open in **Review** with per-hunk diff accept/reject and protected-span checks (URLs, emails, numbers, dates/times, names, glossary terms).
 
 ### Warm speech helper & latency diagnostics
-- **`hewn-whisper-helper`** (enabled by default) runs as a separate OS-network-denied child built from the same pinned `whisper.cpp` source, using private pipes (no listening port), fresh per-request `whisper_state`, 30 s idle expiry on macOS (kept loaded while recording; configurable in Settings including 90 s or until memory pressure; 90 s default on Windows/Linux), memory-pressure/quit invalidation, and a one-time fallback to `whisper-cli` within the original timeout budget. Cancellation and isolation refusals never fall back or retry.
+- **`hewn-whisper-helper`** (enabled by default) runs as a separate OS-network-denied child built from the same pinned `whisper.cpp` source, using private pipes (no listening port), fresh per-request `whisper_state`, no idle expiry by default on macOS (90 s on Windows/Linux), release on memory pressure, model change or quit, and a one-time fallback to `whisper-cli` within the original timeout budget. On macOS, Settings › Dictation also offers 30-second, 90-second and 5-minute idle timers that pause during recording. Cancellation and isolation refusals never fall back or retry.
 - **Save local latency diagnostics** (Settings › Privacy, off by default) writes numeric-only JSON lines to `logs/latency.jsonl`: release-to-WAV, worker call, model load, inference, render, dispatch, confirmation, and fixed outcome labels — never audio, transcripts, app names, or paths.
 
 ### Download & sandbox boundary

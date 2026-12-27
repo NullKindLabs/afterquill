@@ -278,7 +278,7 @@ pub struct AppSettings {
     /// Experimental warm speech helper. Enabled by default.
     pub warm_speech_helper: bool,
     /// Idle timeout in seconds before unloading the warm speech helper.
-    /// `None` defaults to 30 s on macOS (90 s elsewhere); `Some(0)` keeps it warm until memory pressure, model change, or quit.
+    /// Zero disables idle expiry. This is the macOS default. Other platforms default to 90 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_helper_idle_secs: Option<u64>,
     /// Opt-in local numeric latency diagnostics (no audio, transcript, app names or paths).
@@ -286,7 +286,7 @@ pub struct AppSettings {
 }
 
 pub const CURRENT_APP_SETTINGS_SCHEMA: u32 = 1;
-pub const DEFAULT_WARM_HELPER_IDLE_SECS: u64 = if cfg!(target_os = "macos") { 30 } else { 90 };
+pub const DEFAULT_WARM_HELPER_IDLE_SECS: u64 = if cfg!(target_os = "macos") { 0 } else { 90 };
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(legacy.warm_helper_idle_secs, None);
         assert_eq!(legacy.effective_warm_helper_idle_secs(), DEFAULT_WARM_HELPER_IDLE_SECS);
         if cfg!(target_os = "macos") {
-            assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, 30);
+            assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, 0);
         } else {
             assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, 90);
         }

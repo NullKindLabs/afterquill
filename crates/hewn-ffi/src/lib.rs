@@ -1952,8 +1952,12 @@ esac
     #[test]
     fn idle_timeout_from_settings_uses_platform_default_and_preserves_explicit_values() {
         let mut settings = AppSettings::default();
-        let expected_default = Duration::from_secs(if cfg!(target_os = "macos") { 30 } else { 90 });
-        assert_eq!(idle_timeout_from_settings(&settings), Some(expected_default));
+        let expected_default = if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some(Duration::from_secs(90))
+        };
+        assert_eq!(idle_timeout_from_settings(&settings), expected_default);
 
         settings.warm_helper_idle_secs = Some(0);
         assert_eq!(idle_timeout_from_settings(&settings), None);

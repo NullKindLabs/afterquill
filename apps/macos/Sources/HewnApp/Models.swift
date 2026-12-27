@@ -271,10 +271,10 @@ struct AppSettings: Codable, Equatable, Sendable {
     var shortcut: String
     var accent: AccentPreference = .graphite
     var historyRetention: HistoryRetention? = nil
-    static let defaultWarmHelperIdleSecs = 30
+    static let defaultWarmHelperIdleSecs = 0
 
     var warmSpeechHelper: Bool = true
-    /// Idle seconds before unloading the warm speech helper (`nil` → 30 s, `0` → until memory pressure).
+    /// Idle seconds before unloading the warm speech helper (`nil` and `0` both disable idle expiry).
     var warmHelperIdleSecs: Int? = nil
     var latencyDiagnostics: Bool = false
 

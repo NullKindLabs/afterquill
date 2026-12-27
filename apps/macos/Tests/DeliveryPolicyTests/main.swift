@@ -849,7 +849,7 @@ do {
     )
     expect(legacyLatency.warmSpeechHelper, "legacy settings enable the warm speech helper by default")
     expect(legacyLatency.warmHelperIdleSecs == nil, "legacy settings leave warmHelperIdleSecs unset")
-    expect(legacyLatency.effectiveWarmHelperIdleSecs == 30, "macOS default warm helper idle timeout is 30 seconds")
+    expect(legacyLatency.effectiveWarmHelperIdleSecs == 0, "legacy settings keep the model warm until memory pressure")
     expect(!legacyLatency.latencyDiagnostics, "legacy settings keep latency diagnostics off by default")
     var enabledLatency = legacyLatency
     enabledLatency.warmSpeechHelper = false
@@ -857,7 +857,7 @@ do {
     let roundtrip = try decoder.decode(AppSettings.self, from: try encoder.encode(enabledLatency))
     expect(!roundtrip.warmSpeechHelper && roundtrip.latencyDiagnostics, "diagnostics/helper settings roundtrip")
     expect(AppSettings.default.warmSpeechHelper && !AppSettings.default.latencyDiagnostics, "helper defaults on and diagnostics default off")
-    expect(AppSettings.default.warmHelperIdleSecs == nil && AppSettings.default.effectiveWarmHelperIdleSecs == 30, "default settings use 30 second warm helper idle timeout")
+    expect(AppSettings.default.warmHelperIdleSecs == nil && AppSettings.default.effectiveWarmHelperIdleSecs == 0, "default settings disable warm helper idle expiry")
     for explicitSecs in [0, 30, 90, 300] {
         var custom = AppSettings.default
         custom.warmHelperIdleSecs = explicitSecs

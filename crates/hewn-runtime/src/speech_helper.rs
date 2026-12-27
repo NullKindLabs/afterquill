@@ -1308,9 +1308,13 @@ done
 
     #[test]
     fn default_helper_idle_timeout_matches_platform() {
-        let expected_secs = if cfg!(target_os = "macos") { 30 } else { 90 };
+        let expected_secs = if cfg!(target_os = "macos") { 0 } else { 90 };
         assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, expected_secs);
         assert_eq!(HELPER_IDLE_TIMEOUT, Duration::from_secs(expected_secs));
+        let manager = WarmSpeechManager::new(HELPER_IDLE_TIMEOUT);
+        let expected = if cfg!(target_os = "macos") { None } else { Some(Duration::from_secs(90)) };
+        assert_eq!(manager.current_idle_timeout(), expected);
+        manager.shutdown();
     }
 
     #[cfg(target_os = "macos")]
