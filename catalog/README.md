@@ -53,13 +53,15 @@ cargo run -q -p hewn-cli -- catalog keygen --key-id afterquill-YEAR --out /path/
 | --- | --- | --- | --- | --- | --- | --- |
 | `whisper-small-q5_1` | speech | `ggml-small-q5_1.bin` | 190,085,487 bytes | `ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb` | MIT | `ggerganov/whisper.cpp` (OpenAI Whisper Small converted to ggml) |
 | `whisper-large-v3-q5_0` | speech | `ggml-large-v3-q5_0.bin` | 1,081,140,203 bytes | `d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1` | MIT | `ggerganov/whisper.cpp` (OpenAI Whisper Large v3 converted to ggml) |
+| `parakeet-tdt-0.6b-v3-q8_0` | speech, English | `ggml-parakeet-tdt-0.6b-v3-q8_0.bin` | 668,757,119 bytes | `4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e` | CC BY 4.0 | `ggml-org/parakeet-GGUF` (nvidia/parakeet-tdt-0.6b-v3 converted to ggml) |
 | `gemma-4-e2b-it-q4_0` | translate | `gemma-4-E2B-it-Q4_0.gguf` | 2,841,481,184 bytes | `8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52` | Apache-2.0 | `ggml-org/gemma-4-E2B-it-GGUF` (google/gemma-4-E2B-it) |
 | `smollm2-360m-instruct-q4km` | rewrite | `SmolLM2-360M-Instruct-Q4_K_M.gguf` | 270,590,880 bytes | `2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2` | Apache-2.0 | `bartowski/SmolLM2-360M-Instruct-GGUF` (HuggingFaceTB/SmolLM2-360M-Instruct) |
 
-Download URLs (allowlisted hosts only). The two newer models are pinned to an upstream commit:
+Download URLs (allowlisted hosts only). The three newer models are pinned to an upstream commit:
 
 - `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin`
 - `https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-q5_0.bin`
+- `https://huggingface.co/ggml-org/parakeet-GGUF/resolve/35156454d1a39de06863303dd209fd2bed6ee079/ggml-parakeet-tdt-0.6b-v3-q8_0.bin`
 - `https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4687953a86c422c7c623cfd022880/gemma-4-E2B-it-Q4_0.gguf`
 - `https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf`
 

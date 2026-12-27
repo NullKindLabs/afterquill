@@ -90,7 +90,7 @@ class RssSampler(threading.Thread):
                 helpers = [
                     rss
                     for rss, comm in tree.values()
-                    if "whisper-helper" in comm or "hewn-whisper" in comm
+                    if "whisper-helper" in comm or "Whisper Helper" in comm
                 ]
                 if helpers:
                     helper_mb = max(helpers) / 1024.0
