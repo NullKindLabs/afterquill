@@ -890,6 +890,9 @@ final class AppState: ObservableObject {
                 task: task
             )
             refreshIndicatorVisibility()
+            if appSettings.warmSpeechHelper {
+                bridge.setSpeechHelperIdlePaused(true)
+            }
             prepareSpeechHelperIfEnabled(language: resolved.spokenLanguage, task: task)
             // Keep automatic detection, translation and scripts without word spaces
             // on the full-context path. Start with the measured English path.
@@ -946,7 +949,11 @@ final class AppState: ObservableObject {
         let live = liveTranscription
         let processingActive = self.processingActive
         Task { [weak self] in
-            defer { self?.liveTranscription = nil; processingActive.withLock { $0 = false } }
+            defer {
+                self?.liveTranscription = nil
+                bridge.setSpeechHelperIdlePaused(false)
+                processingActive.withLock { $0 = false }
+            }
             let work = await Task.detached { () -> DictationPipelineWork in
                 var metrics = TranscriptionMetrics()
                 do {
@@ -1140,6 +1147,7 @@ final class AppState: ObservableObject {
         liveTranscription = nil
         recorder.cancel()
         bridge?.cancelWorker()
+        bridge?.setSpeechHelperIdlePaused(false)
         audioLevel = 0
         indicatorSampler.reset()
         if stage == .recording, restoreSetAsideDraft() {
@@ -1181,6 +1189,7 @@ final class AppState: ObservableObject {
         liveTranscription = nil
         recorder.cancel()
         bridge?.cancelWorker()
+        bridge?.setSpeechHelperIdlePaused(false)
         audioLevel = 0
         indicatorSampler.reset()
         let hadRecordingSession = activeSession?.stage == .recording
@@ -1265,6 +1274,7 @@ final class AppState: ObservableObject {
         liveTranscription = nil
         recorder.cancel()
         bridge?.cancelWorker()
+        bridge?.setSpeechHelperIdlePaused(false)
         audioLevel = 0
         indicatorSampler.reset()
         activeSession?.stage = .error

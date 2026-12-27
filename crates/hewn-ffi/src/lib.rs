@@ -703,6 +703,15 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             Ok(json!({ "released": true }))
         }
 
+        "set_speech_helper_idle_paused" => {
+            let paused = args
+                .get("paused")
+                .and_then(Value::as_bool)
+                .ok_or("missing paused boolean")?;
+            handle.speech_helper.set_idle_unload_paused(paused);
+            Ok(json!({ "paused": paused }))
+        }
+
         "transcribe_wav" => {
             let req: TranscribeArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let task = req.task.unwrap_or_default();
@@ -1936,6 +1945,41 @@ esac
             "failed disable must roll settings back to enabled"
         );
         assert!(history_path.is_dir());
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_timeout_from_settings_uses_platform_default_and_preserves_explicit_values() {
+        let mut settings = AppSettings::default();
+        let expected_default = if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some(Duration::from_secs(90))
+        };
+        assert_eq!(idle_timeout_from_settings(&settings), expected_default);
+
+        settings.warm_helper_idle_secs = Some(0);
+        assert_eq!(idle_timeout_from_settings(&settings), None);
+
+        settings.warm_helper_idle_secs = Some(90);
+        assert_eq!(idle_timeout_from_settings(&settings), Some(Duration::from_secs(90)));
+
+        settings.warm_helper_idle_secs = Some(30);
+        assert_eq!(idle_timeout_from_settings(&settings), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn set_speech_helper_idle_paused_validates_payload_and_updates_manager() {
+        let (handle, root) = history_test_handle("idle-paused");
+        let on = dispatch(&handle, "set_speech_helper_idle_paused", json!({"paused": true}))
+            .expect("pause");
+        assert_eq!(on["paused"], true);
+        let off = dispatch(&handle, "set_speech_helper_idle_paused", json!({"paused": false}))
+            .expect("resume");
+        assert_eq!(off["paused"], false);
+        assert!(dispatch(&handle, "set_speech_helper_idle_paused", json!({})).is_err());
+        assert!(dispatch(&handle, "set_speech_helper_idle_paused", json!({"paused": "yes"})).is_err());
         drop(handle);
         let _ = std::fs::remove_dir_all(&root);
     }

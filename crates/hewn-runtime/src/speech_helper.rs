@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use hewn_core::prefs::DEFAULT_WARM_HELPER_IDLE_SECS;
 use hewn_core::SpokenLanguage;
 
 use crate::workers::{
@@ -34,7 +35,7 @@ use crate::workers::{validate_unix_wrapper, WORKER_SANDBOX_PROFILE, WORKER_SANDB
 use crate::workers::{build_linux_bwrap_args, find_linux_bwrap};
 
 pub const HELPER_BIN: &str = "hewn-whisper-helper";
-pub const HELPER_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub const HELPER_IDLE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_WARM_HELPER_IDLE_SECS);
 pub const HELPER_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,6 +567,7 @@ fn prepare_locked(
     model: &ModelIdentity,
     tmp_dir: Option<&Path>,
     idle_timeout: Option<Duration>,
+    idle_unload_paused: bool,
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<PrepareOutcome, WorkerError> {
@@ -579,9 +581,13 @@ fn prepare_locked(
         }
     };
     if let Some(proc) = slot.as_mut() {
-        let expired = idle_timeout
-            .map(|timeout| proc.last_used.elapsed() >= timeout)
-            .unwrap_or(false);
+        let expired = if idle_unload_paused {
+            false
+        } else {
+            idle_timeout
+                .map(|timeout| proc.last_used.elapsed() >= timeout)
+                .unwrap_or(false)
+        };
         let tmp_matches = match (proc.tmp_dir.as_deref(), tmp_dir) {
             (Some(existing), Some(requested)) => existing == requested,
             (None, Some(_)) => false,
@@ -634,6 +640,8 @@ struct Inner {
     shutdown: AtomicBool,
     /// Idle expiry in milliseconds; `0` keeps the helper loaded until memory pressure or quit.
     idle_timeout_ms: AtomicU64,
+    /// Pauses idle expiry while a recording is active so long recordings stay warm.
+    idle_unload_paused: AtomicBool,
     temp_dir: Option<PathBuf>,
 }
 
@@ -664,6 +672,7 @@ impl WarmSpeechManager {
             slot: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             idle_timeout_ms: AtomicU64::new(idle_ms),
+            idle_unload_paused: AtomicBool::new(false),
             temp_dir,
         });
         spawn_idle_monitor(Arc::downgrade(&inner));
@@ -675,6 +684,15 @@ impl WarmSpeechManager {
             .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
             .unwrap_or(0);
         self.inner.idle_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Pause or resume idle expiry without blocking explicit release, memory pressure, or quit.
+    pub fn set_idle_unload_paused(&self, paused: bool) {
+        self.inner.idle_unload_paused.store(paused, Ordering::Release);
+    }
+
+    fn is_idle_unload_paused(&self) -> bool {
+        self.inner.idle_unload_paused.load(Ordering::Acquire)
     }
 
     fn current_idle_timeout(&self) -> Option<Duration> {
@@ -742,6 +760,7 @@ impl WarmSpeechManager {
             &model,
             self.inner.temp_dir.as_deref(),
             self.current_idle_timeout(),
+            self.is_idle_unload_paused(),
             deadline,
             cancel,
         )?;
@@ -794,6 +813,7 @@ impl WarmSpeechManager {
             &model,
             tmp_dir_owned.as_deref(),
             self.current_idle_timeout(),
+            self.is_idle_unload_paused(),
             deadline,
             cancel,
         )?;
@@ -914,8 +934,9 @@ fn spawn_idle_monitor(weak: Weak<Inner>) {
             }
             let expired = match inner.slot.try_lock() {
                 Ok(mut guard) => {
+                    let paused = inner.idle_unload_paused.load(Ordering::Acquire);
                     let ms = inner.idle_timeout_ms.load(Ordering::Relaxed);
-                    let idle = if ms == 0 {
+                    let idle = if paused || ms == 0 {
                         false
                     } else {
                         let timeout = Duration::from_millis(ms);
@@ -1283,5 +1304,92 @@ done
             )
             .unwrap_err();
         assert!(matches!(err, WorkerError::NotAvailable(_)));
+    }
+
+    #[test]
+    fn default_helper_idle_timeout_matches_platform() {
+        let expected_secs = if cfg!(target_os = "macos") { 0 } else { 90 };
+        assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, expected_secs);
+        assert_eq!(HELPER_IDLE_TIMEOUT, Duration::from_secs(expected_secs));
+        let manager = WarmSpeechManager::new(HELPER_IDLE_TIMEOUT);
+        let expected = if cfg!(target_os = "macos") { None } else { Some(Duration::from_secs(90)) };
+        assert_eq!(manager.current_idle_timeout(), expected);
+        manager.shutdown();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_expiry_unloads_helper_respects_overrides_and_pauses_during_recording() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hewn-helper-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let script = dir.join("mock-helper");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"type":"load"'*) echo "{\"type\":\"ready\",\"id\":$id,\"ok\":true,\"modelLoadMs\":1}" ;;
+    *) echo "{\"type\":\"result\",\"id\":$id,\"ok\":true,\"text\":\"ok\"}" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let manager = WarmSpeechManager::new(Duration::from_millis(600));
+
+        // 1. Paused during a long recording: helper stays warm past idle timeout without respawning.
+        manager.set_idle_unload_paused(true);
+        let first = manager
+            .prepare(&script, "m", &model, Duration::from_secs(5), &cancel)
+            .expect("initial prepare");
+        assert!(!first.warm);
+        thread::sleep(Duration::from_millis(1200));
+        assert!(manager.has_process(), "paused helper must stay alive during long recording");
+        let still_warm = manager
+            .prepare(&script, "m", &model, Duration::from_secs(5), &cancel)
+            .expect("prepare while paused");
+        assert!(still_warm.warm, "prepare must reuse warm helper while recording pause is active");
+
+        // 2. Explicit release (e.g., memory pressure) still unloads immediately even while paused.
+        assert!(manager.release());
+        assert!(!manager.has_process(), "explicit release must ignore recording pause");
+
+        // 3. Unpaused: helper unloads automatically once idle timeout elapses.
+        manager.set_idle_unload_paused(false);
+        manager
+            .prepare(&script, "m", &model, Duration::from_secs(5), &cancel)
+            .expect("re-prepare");
+        assert!(manager.has_process());
+        thread::sleep(Duration::from_millis(1400));
+        assert!(!manager.has_process(), "unpaused helper must expire after idle timeout");
+
+        // 4. Explicit None (setting 0) keeps helper warm past timeout.
+        manager.set_idle_timeout(None);
+        manager
+            .prepare(&script, "m", &model, Duration::from_secs(5), &cancel)
+            .expect("prepare with no idle timeout");
+        thread::sleep(Duration::from_millis(1200));
+        assert!(manager.has_process(), "timeout 0 (None) must stay warm until explicit release");
+
+        // 5. Explicit longer timeout overrides shorter default.
+        manager.set_idle_timeout(Some(Duration::from_millis(1800)));
+        let refreshed = manager
+            .prepare(&script, "m", &model, Duration::from_secs(5), &cancel)
+            .expect("refresh before longer timeout");
+        assert!(refreshed.warm);
+        thread::sleep(Duration::from_millis(900));
+        assert!(manager.has_process(), "longer explicit timeout must survive past shorter window");
+        thread::sleep(Duration::from_millis(1600));
+        assert!(!manager.has_process(), "longer explicit timeout must still expire eventually");
+
+        manager.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

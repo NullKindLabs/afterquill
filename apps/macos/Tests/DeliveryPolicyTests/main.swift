@@ -848,6 +848,8 @@ do {
         from: Data(#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":false,"shortcut":"Option"}"#.utf8)
     )
     expect(legacyLatency.warmSpeechHelper, "legacy settings enable the warm speech helper by default")
+    expect(legacyLatency.warmHelperIdleSecs == nil, "legacy settings leave warmHelperIdleSecs unset")
+    expect(legacyLatency.effectiveWarmHelperIdleSecs == 0, "legacy settings keep the model warm until memory pressure")
     expect(!legacyLatency.latencyDiagnostics, "legacy settings keep latency diagnostics off by default")
     var enabledLatency = legacyLatency
     enabledLatency.warmSpeechHelper = false
@@ -855,6 +857,16 @@ do {
     let roundtrip = try decoder.decode(AppSettings.self, from: try encoder.encode(enabledLatency))
     expect(!roundtrip.warmSpeechHelper && roundtrip.latencyDiagnostics, "diagnostics/helper settings roundtrip")
     expect(AppSettings.default.warmSpeechHelper && !AppSettings.default.latencyDiagnostics, "helper defaults on and diagnostics default off")
+    expect(AppSettings.default.warmHelperIdleSecs == nil && AppSettings.default.effectiveWarmHelperIdleSecs == 0, "default settings disable warm helper idle expiry")
+    for explicitSecs in [0, 30, 90, 300] {
+        var custom = AppSettings.default
+        custom.warmHelperIdleSecs = explicitSecs
+        let encoded = try encoder.encode(custom)
+        let encodedString = String(data: encoded, encoding: .utf8) ?? ""
+        expect(encodedString.contains("\"warmHelperIdleSecs\":\(explicitSecs)"), "explicit warmHelperIdleSecs \(explicitSecs) is encoded")
+        let decoded = try decoder.decode(AppSettings.self, from: encoded)
+        expect(decoded.warmHelperIdleSecs == explicitSecs && decoded.effectiveWarmHelperIdleSecs == explicitSecs, "explicit warmHelperIdleSecs \(explicitSecs) roundtrips")
+    }
 } catch {
     expect(false, "latency settings decode tests did not throw", "\(error)")
 }
