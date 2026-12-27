@@ -34,6 +34,10 @@ use crate::workers::{validate_unix_wrapper, WORKER_SANDBOX_PROFILE, WORKER_SANDB
 #[cfg(all(unix, not(target_os = "macos")))]
 use crate::workers::{build_linux_bwrap_args, find_linux_bwrap};
 
+// macOS displays the executable filename in Activity Monitor.
+#[cfg(target_os = "macos")]
+pub const HELPER_BIN: &str = "Afterquill Whisper Helper";
+#[cfg(not(target_os = "macos"))]
 pub const HELPER_BIN: &str = "hewn-whisper-helper";
 pub const HELPER_IDLE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_WARM_HELPER_IDLE_SECS);
 pub const HELPER_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
