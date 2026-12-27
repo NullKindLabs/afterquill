@@ -237,11 +237,83 @@ impl DownloadService {
             });
         };
 
+        // Verify a complete `.part` locally before touching the network (for example, after
+        // cancellation or a crash between verification and publish). Never follow or publish a
+        // non-regular file such as a symlink.
+        match std::fs::symlink_metadata(&part) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(ModelError::Download(format!(
+                    "refusing to use non-regular partial download file for {}",
+                    file.name
+                )));
+            }
+            Ok(meta) if meta.len() == file.size_bytes => {
+                emit(
+                    file.size_bytes,
+                    DownloadState::Verifying,
+                    Some("Found complete partial download; verifying SHA-256".into()),
+                );
+                if cancel.load(Ordering::SeqCst) {
+                    emit(file.size_bytes, DownloadState::Cancelled, None);
+                    return Err(ModelError::Cancelled);
+                }
+                let actual = hewn_core::packs::file_sha256_hex(&part)
+                    .map_err(|e| ModelError::Io(e.to_string()))?;
+                if actual == file.sha256 {
+                    if cancel.load(Ordering::SeqCst) {
+                        // Partial file is complete and verified, but the user cancelled before publish.
+                        emit(file.size_bytes, DownloadState::Cancelled, None);
+                        return Err(ModelError::Cancelled);
+                    }
+                    if blob.exists() {
+                        let _ = std::fs::remove_file(&part);
+                    } else {
+                        std::fs::rename(&part, &blob).map_err(|e| ModelError::Io(e.to_string()))?;
+                    }
+                    return Ok(actual);
+                }
+                // Corrupt equal-size partial file: discard and redownload cleanly without an HTTP 416.
+                if let Err(e) = std::fs::remove_file(&part) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ModelError::Io(e.to_string()));
+                    }
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    emit(0, DownloadState::Cancelled, None);
+                    return Err(ModelError::Cancelled);
+                }
+            }
+            Ok(meta) if meta.len() > file.size_bytes => {
+                if let Err(e) = std::fs::remove_file(&part) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ModelError::Io(e.to_string()));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ModelError::Io(e.to_string())),
+        }
+
         // attempt 0 uses any existing partial file; attempt 1 restarts cleanly after HTTP 416.
         for attempt in 0..2 {
-            let mut part_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let mut part_len = match std::fs::symlink_metadata(&part) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(ModelError::Download(format!(
+                        "refusing to use non-regular partial download file for {}",
+                        file.name
+                    )));
+                }
+                Ok(meta) => meta.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(ModelError::Io(e.to_string())),
+            };
             if part_len > file.size_bytes {
-                let _ = std::fs::remove_file(&part);
+                if let Err(e) = std::fs::remove_file(&part) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ModelError::Io(e.to_string()));
+                    }
+                }
                 part_len = 0;
             }
             let mut url = file.url.clone();
@@ -1151,6 +1223,185 @@ mod tests {
         }
         assert_eq!(std::fs::read(&part).unwrap(), &content[..100], "partial file must remain intact for a valid retry");
         assert!(!paths.blob_path(&file.sha256).exists());
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn complete_valid_partial_is_verified_and_published_without_network() {
+        let content: Vec<u8> = (0..(200_000u32)).map(|i| (i % 251) as u8).collect();
+        let (base, state) = spawn_test_server(&content);
+        let service = DownloadService::for_loopback_tests();
+        let paths = temp_paths("complete-part-ok");
+        let file = file_entry(&format!("{base}/file"), &content, &["127.0.0.1"]);
+        let part = paths.part_path(&file.sha256);
+        std::fs::write(&part, &content).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (res, events) = run_download(&service, &paths, &file, &["127.0.0.1"], &cancel);
+        assert_eq!(res.unwrap(), file.sha256);
+        assert!(state.lock().unwrap().requests.is_empty(), "expected zero network requests");
+        assert!(!part.exists(), "verified partial must be moved to blob store");
+        assert_eq!(std::fs::read(paths.blob_path(&file.sha256)).unwrap(), content);
+        assert!(events
+            .iter()
+            .any(|e| e.state == DownloadState::Verifying && e.bytes_done == file.size_bytes));
+        assert!(!events.iter().any(|e| e.state == DownloadState::Downloading));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn corrupt_equal_size_partial_is_discarded_and_redownloaded_without_416() {
+        let content: Vec<u8> = (0..(200_000u32)).map(|i| (i % 251) as u8).collect();
+        let (base, state) = spawn_test_server(&content);
+        let service = DownloadService::for_loopback_tests();
+        let paths = temp_paths("complete-part-corrupt");
+        let file = file_entry(&format!("{base}/file"), &content, &["127.0.0.1"]);
+        let part = paths.part_path(&file.sha256);
+        let mut corrupt = content.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xff;
+        std::fs::write(&part, &corrupt).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (res, events) = run_download(&service, &paths, &file, &["127.0.0.1"], &cancel);
+        assert_eq!(res.unwrap(), file.sha256);
+        assert_eq!(
+            state.lock().unwrap().requests,
+            vec!["/file".to_string()],
+            "corrupt equal-size partial must be replaced with a single GET without a Range/416 probe"
+        );
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(paths.blob_path(&file.sha256)).unwrap(), content);
+        assert!(events.iter().any(|e| e.state == DownloadState::Verifying));
+        assert!(events.iter().any(|e| e.state == DownloadState::Downloading));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn complete_partial_cancel_in_verifying_leaves_part_intact_and_skips_network() {
+        let content: Vec<u8> = (0..(200_000u32)).map(|i| (i % 251) as u8).collect();
+        let (base, state) = spawn_test_server(&content);
+        let service = DownloadService::for_loopback_tests();
+        let paths = temp_paths("complete-part-cancel-verifying");
+        let file = file_entry(&format!("{base}/file"), &content, &["127.0.0.1"]);
+        let part = paths.part_path(&file.sha256);
+        std::fs::write(&part, &content).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let allowed = vec!["127.0.0.1".to_string()];
+        let res = service.download_file(
+            &paths,
+            &file,
+            &allowed,
+            "job-1",
+            "model-1",
+            0,
+            1,
+            0,
+            file.size_bytes,
+            &mut |p| {
+                if p.state == DownloadState::Verifying {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(p);
+            },
+            &cancel,
+        );
+        assert_eq!(res, Err(ModelError::Cancelled));
+        assert!(state.lock().unwrap().requests.is_empty());
+        assert!(!paths.blob_path(&file.sha256).exists());
+        assert_eq!(std::fs::read(&part).unwrap(), content, "verified partial must remain intact on cancel");
+        assert!(events
+            .iter()
+            .any(|e| e.state == DownloadState::Verifying && e.bytes_done == file.size_bytes));
+        assert!(events
+            .iter()
+            .any(|e| e.state == DownloadState::Cancelled && e.bytes_done == file.size_bytes));
+
+        // Retrying after cancellation publishes the verified partial without hitting the network.
+        let cancel_retry = AtomicBool::new(false);
+        let (retry_res, _) = run_download(&service, &paths, &file, &["127.0.0.1"], &cancel_retry);
+        assert_eq!(retry_res.unwrap(), file.sha256);
+        assert!(state.lock().unwrap().requests.is_empty());
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(paths.blob_path(&file.sha256)).unwrap(), content);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn cancel_in_verifying_after_download_retries_without_redownload() {
+        let content: Vec<u8> = (0..(200_000u32)).map(|i| (i % 251) as u8).collect();
+        let (base, state) = spawn_test_server(&content);
+        let service = DownloadService::for_loopback_tests();
+        let paths = temp_paths("download-cancel-verifying-retry");
+        let file = file_entry(&format!("{base}/file"), &content, &["127.0.0.1"]);
+        let part = paths.part_path(&file.sha256);
+
+        let cancel = AtomicBool::new(false);
+        let allowed = vec!["127.0.0.1".to_string()];
+        let first = service.download_file(
+            &paths,
+            &file,
+            &allowed,
+            "job-1",
+            "model-1",
+            0,
+            1,
+            0,
+            file.size_bytes,
+            &mut |p| {
+                if p.state == DownloadState::Verifying {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+            &cancel,
+        );
+        assert_eq!(first, Err(ModelError::Cancelled));
+        assert_eq!(std::fs::read(&part).unwrap(), content);
+        assert!(!paths.blob_path(&file.sha256).exists());
+        assert_eq!(state.lock().unwrap().requests, vec!["/file".to_string()]);
+
+        let cancel_retry = AtomicBool::new(false);
+        let (second, events) = run_download(&service, &paths, &file, &["127.0.0.1"], &cancel_retry);
+        assert_eq!(second.unwrap(), file.sha256);
+        assert_eq!(
+            state.lock().unwrap().requests,
+            vec!["/file".to_string()],
+            "retry after cancel-before-publish must not issue a 416 or redownload"
+        );
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(paths.blob_path(&file.sha256)).unwrap(), content);
+        assert!(events.iter().any(|e| e.state == DownloadState::Verifying));
+        assert!(!events.iter().any(|e| e.state == DownloadState::Downloading));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_partial_is_rejected_without_publishing_or_network() {
+        let content: Vec<u8> = (0..(64_000u32)).map(|i| (i % 251) as u8).collect();
+        let (base, state) = spawn_test_server(&content);
+        let service = DownloadService::for_loopback_tests();
+        let paths = temp_paths("complete-part-symlink");
+        let file = file_entry(&format!("{base}/file"), &content, &["127.0.0.1"]);
+        let target = paths.root.join("outside-valid-file.bin");
+        std::fs::write(&target, &content).unwrap();
+        let part = paths.part_path(&file.sha256);
+        std::os::unix::fs::symlink(&target, &part).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (res, _) = run_download(&service, &paths, &file, &["127.0.0.1"], &cancel);
+        match res {
+            Err(ModelError::Download(msg)) => {
+                assert!(msg.contains("non-regular"), "unexpected message: {msg}");
+            }
+            other => panic!("expected non-regular partial rejection, got {other:?}"),
+        }
+        assert!(state.lock().unwrap().requests.is_empty());
+        assert!(!paths.blob_path(&file.sha256).exists());
+        assert!(std::fs::symlink_metadata(&part).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), content);
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 
