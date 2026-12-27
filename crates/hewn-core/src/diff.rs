@@ -817,12 +817,162 @@ enum MatchBits {
     Multi(usize),
 }
 
+enum SmallVRows {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+}
+
+impl SmallVRows {
+    fn new(rm: usize, len: usize) -> Self {
+        if rm <= 8 {
+            SmallVRows::U8(vec![0; len])
+        } else if rm <= 16 {
+            SmallVRows::U16(vec![0; len])
+        } else if rm <= 32 {
+            SmallVRows::U32(vec![0; len])
+        } else {
+            SmallVRows::U64(vec![0; len])
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, val: u64) {
+        match self {
+            SmallVRows::U8(v) => v[idx] = val as u8,
+            SmallVRows::U16(v) => v[idx] = val as u16,
+            SmallVRows::U32(v) => v[idx] = val as u32,
+            SmallVRows::U64(v) => v[idx] = val,
+        }
+    }
+
+    #[inline]
+    fn is_zero_bit(&self, idx: usize, bit_pos: usize) -> bool {
+        let mask = 1u64 << bit_pos;
+        match self {
+            SmallVRows::U8(v) => idx >= v.len() || ((v[idx] as u64) & mask) == 0,
+            SmallVRows::U16(v) => idx >= v.len() || ((v[idx] as u64) & mask) == 0,
+            SmallVRows::U32(v) => idx >= v.len() || ((v[idx] as u64) & mask) == 0,
+            SmallVRows::U64(v) => idx >= v.len() || (v[idx] & mask) == 0,
+        }
+    }
+}
+
+#[inline]
+fn record_match_bit(
+    entry: &mut MatchBits,
+    word: usize,
+    bit: u64,
+    words: usize,
+    multi_words: &mut Vec<u64>,
+) {
+    match entry {
+        MatchBits::Single(_, b0) if *b0 == 0 => {
+            *entry = MatchBits::Single(word, bit);
+        }
+        MatchBits::Single(w0, b0) if *w0 == word => {
+            *b0 |= bit;
+        }
+        MatchBits::Single(w0, b0) => {
+            let off = multi_words.len();
+            multi_words.resize(off + words, 0);
+            multi_words[off + *w0] = *b0;
+            multi_words[off + word] |= bit;
+            *entry = MatchBits::Multi(off);
+        }
+        MatchBits::Multi(off) => {
+            multi_words[*off + word] |= bit;
+        }
+    }
+}
+
+/// Single-word bit-parallel LCS for `2 <= rm <= 64`. Packs vertical step bits into the
+/// narrowest integer width (`u8`/`u16`/`u32`/`u64`) with no `row_slots` array so heavily
+/// skewed reverse inputs (`rn >> rm`) stay strictly smaller than the old `u32` DP table.
+fn diff_tokens_small_b(
+    a_rem: &[Token<'_>],
+    b_rem: &[Token<'_>],
+    p: usize,
+    mut ops: Vec<Op>,
+) -> Vec<Op> {
+    let rn = a_rem.len();
+    let rm = b_rem.len();
+    let mut b_map: HashMap<&str, u64> = HashMap::with_capacity(rn.min(rm));
+    if rn <= rm {
+        for tok in a_rem {
+            b_map.entry(tok.text).or_insert(0);
+        }
+        for (j, tok) in b_rem.iter().enumerate() {
+            if let Some(mask) = b_map.get_mut(tok.text) {
+                *mask |= 1u64 << (rm - 1 - j);
+            }
+        }
+    } else {
+        for (j, tok) in b_rem.iter().enumerate() {
+            *b_map.entry(tok.text).or_insert(0) |= 1u64 << (rm - 1 - j);
+        }
+    }
+
+    let mut s = 0u64;
+    let mut v_rows: Option<SmallVRows> = None;
+    for i in (0..rn).rev() {
+        let Some(&m) = b_map.get(a_rem[i].text) else {
+            continue;
+        };
+        if m == 0 {
+            continue;
+        }
+        let rows = v_rows.get_or_insert_with(|| SmallVRows::new(rm, i + 1));
+        let x = s | m;
+        let shifted = (s << 1) | 1;
+        let d = x.wrapping_sub(shifted);
+        rows.set(i, !s & (x | !d));
+        s = x & !d;
+    }
+
+    let Some(v_rows) = v_rows else {
+        for i in 0..rn {
+            ops.push(Op::Delete(p + i));
+        }
+        for j in 0..rm {
+            ops.push(Op::Insert(p + j));
+        }
+        return ops;
+    };
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < rn && j < rm {
+        if a_rem[i].text == b_rem[j].text {
+            ops.push(Op::Equal(p + i, p + j));
+            i += 1;
+            j += 1;
+        } else if v_rows.is_zero_bit(i, rm - 1 - j) {
+            ops.push(Op::Delete(p + i));
+            i += 1;
+        } else {
+            ops.push(Op::Insert(p + j));
+            j += 1;
+        }
+    }
+    while i < rn {
+        ops.push(Op::Delete(p + i));
+        i += 1;
+    }
+    while j < rm {
+        ops.push(Op::Insert(p + j));
+        j += 1;
+    }
+    ops
+}
+
 /// Exact token LCS diff matching the suffix-DP traceback tie-break (`Equal`, then `Delete` when
 /// `dp[i + 1][j] >= dp[i][j + 1]`, else `Insert`).
 ///
 /// Trims any exact common prefix first, then uses bit-parallel horizontal/vertical differences
 /// (`H = dp[i][j] - dp[i][j + 1]`, `V = dp[i][j] - dp[i + 1][j]`) in 64-bit chunks so memory is
-/// 1 bit per matched row/column cell instead of a 4-byte `dp` table.
+/// bounded by `O(min(rn, rm) * ceil(rm / 64))` for match masks (only tokens present in both
+/// sides are allocated) and narrow row storage for small `rm`.
 fn diff_tokens(a: &[Token<'_>], b: &[Token<'_>]) -> Vec<Op> {
     let n = a.len();
     let m = b.len();
@@ -905,55 +1055,88 @@ fn diff_tokens(a: &[Token<'_>], b: &[Token<'_>]) -> Vec<Op> {
         return ops;
     }
 
+    let mut ops = Vec::with_capacity(p + rn + rm);
+    for k in 0..p {
+        ops.push(Op::Equal(k, k));
+    }
+
+    if rm <= 64 {
+        return diff_tokens_small_b(a_rem, b_rem, p, ops);
+    }
+
     // Column index `j` maps to bit `k = rm - 1 - j` so suffix DP runs from LSB to MSB.
+    // Preallocate the map at `min(rn, rm)` and build match bitvectors only for tokens present
+    // in BOTH `a_rem` and `b_rem`, preventing unbounded `multi_words` blowup on skewed inputs.
+    const NO_ENTRY: usize = usize::MAX;
+    const NO_ROW: u32 = u32::MAX;
     let words = rm.div_ceil(64);
-    let mut b_map: HashMap<&str, usize> = HashMap::with_capacity(rm);
+    let mut tok_map: HashMap<&str, usize> = HashMap::with_capacity(rn.min(rm));
     let mut entries: Vec<MatchBits> = Vec::new();
     let mut multi_words: Vec<u64> = Vec::new();
-    for (j, tok) in b_rem.iter().enumerate() {
-        let k = rm - 1 - j;
-        let word = k >> 6;
-        let bit = 1u64 << (k & 63);
-        match b_map.entry(tok.text) {
-            Entry::Vacant(slot) => {
+    let mut row_slots = vec![NO_ROW; rn];
+    let mut matched_rows = 0usize;
+
+    if rn <= rm {
+        for tok in a_rem {
+            tok_map.entry(tok.text).or_insert(NO_ENTRY);
+        }
+        for (j, tok) in b_rem.iter().enumerate() {
+            let Some(slot) = tok_map.get_mut(tok.text) else {
+                continue;
+            };
+            let k = rm - 1 - j;
+            let word = k >> 6;
+            let bit = 1u64 << (k & 63);
+            if *slot == NO_ENTRY {
                 let idx = entries.len();
                 entries.push(MatchBits::Single(word, bit));
-                slot.insert(idx);
+                *slot = idx;
+            } else {
+                record_match_bit(&mut entries[*slot], word, bit, words, &mut multi_words);
             }
-            Entry::Occupied(slot) => {
-                let entry = &mut entries[*slot.get()];
-                match entry {
-                    MatchBits::Single(w0, b0) if *w0 == word => {
-                        *b0 |= bit;
-                    }
-                    MatchBits::Single(w0, b0) => {
-                        let off = multi_words.len();
-                        multi_words.resize(off + words, 0);
-                        multi_words[off + *w0] = *b0;
-                        multi_words[off + word] |= bit;
-                        *entry = MatchBits::Multi(off);
-                    }
-                    MatchBits::Multi(off) => {
-                        multi_words[*off + word] |= bit;
+        }
+        for (i, tok) in a_rem.iter().enumerate() {
+            if let Some(&entry_idx) = tok_map.get(tok.text) {
+                if entry_idx != NO_ENTRY {
+                    row_slots[i] = entry_idx as u32;
+                    matched_rows += 1;
+                }
+            }
+        }
+    } else {
+        for tok in b_rem {
+            tok_map.entry(tok.text).or_insert(NO_ENTRY);
+        }
+        for (i, tok) in a_rem.iter().enumerate() {
+            let Some(slot) = tok_map.get_mut(tok.text) else {
+                continue;
+            };
+            if *slot == NO_ENTRY {
+                let idx = entries.len();
+                entries.push(MatchBits::Single(0, 0));
+                *slot = idx;
+            }
+            row_slots[i] = *slot as u32;
+            matched_rows += 1;
+        }
+        if matched_rows > 0 {
+            for (j, tok) in b_rem.iter().enumerate() {
+                if let Some(&entry_idx) = tok_map.get(tok.text) {
+                    if entry_idx != NO_ENTRY {
+                        let k = rm - 1 - j;
+                        record_match_bit(
+                            &mut entries[entry_idx],
+                            k >> 6,
+                            1u64 << (k & 63),
+                            words,
+                            &mut multi_words,
+                        );
                     }
                 }
             }
         }
     }
 
-    let mut row_slots = vec![usize::MAX; rn];
-    let mut matched_rows = 0usize;
-    for (i, tok) in a_rem.iter().enumerate() {
-        if let Some(&entry_idx) = b_map.get(tok.text) {
-            row_slots[i] = entry_idx;
-            matched_rows += 1;
-        }
-    }
-
-    let mut ops = Vec::with_capacity(p + rn + rm);
-    for k in 0..p {
-        ops.push(Op::Equal(k, k));
-    }
     if matched_rows == 0 {
         for i in 0..rn {
             ops.push(Op::Delete(p + i));
@@ -972,16 +1155,16 @@ fn diff_tokens(a: &[Token<'_>], b: &[Token<'_>]) -> Vec<Op> {
     let mut next_slot = 0usize;
     for i in (0..rn).rev() {
         let entry_idx = row_slots[i];
-        if entry_idx == usize::MAX {
+        if entry_idx == NO_ROW {
             continue;
         }
         let slot = next_slot;
         next_slot += words;
-        row_slots[i] = slot;
+        row_slots[i] = slot as u32;
         let v_row = &mut v_bits[slot..slot + words];
         let mut shift_carry = 1u64;
         let mut borrow = false;
-        match &entries[entry_idx] {
+        match &entries[entry_idx as usize] {
             MatchBits::Single(mw, mm) => {
                 let (mw, mm) = (*mw, *mm);
                 for w in 0..words {
@@ -1021,11 +1204,11 @@ fn diff_tokens(a: &[Token<'_>], b: &[Token<'_>]) -> Vec<Op> {
             j += 1;
         } else {
             let slot = row_slots[i];
-            let delete = if slot == usize::MAX {
+            let delete = if slot == NO_ROW {
                 true
             } else {
                 let k = rm - 1 - j;
-                (v_bits[slot + (k >> 6)] & (1u64 << (k & 63))) == 0
+                (v_bits[slot as usize + (k >> 6)] & (1u64 << (k & 63))) == 0
             };
             if delete {
                 ops.push(Op::Delete(p + i));
@@ -2198,5 +2381,104 @@ mod tests {
                 || matches!(c as u32, 0x0300..=0x036F);
             assert_eq!(is_word_char(c), expected, "U+{cp:04X}");
         }
+    }
+
+    #[test]
+    fn skewed_diff_matches_reference_across_widths_and_directions() {
+        let vocab: Vec<String> = (0..300).map(|i| format!("w{i}")).collect();
+        // Forward skew (rn <= rm): cover all SmallVRows widths and multi-word boundaries.
+        for rn in [2usize, 3, 5, 12] {
+            for rm in [7usize, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257, 513] {
+                if (rn + 1) * (rm + 1) > 4_000_000 {
+                    continue;
+                }
+                // Case 1: b repeats many tokens absent from a.
+                let a_disjoint: Vec<&str> = (0..rn).map(|i| if i == 0 { "aa" } else { "bb" }).collect();
+                let b_rep: Vec<&str> = (0..rm)
+                    .map(|j| if j % 2 == 1 { " " } else { vocab[(j / 2) % 80].as_str() })
+                    .collect();
+                let ta = toks(&a_disjoint);
+                let tb = toks(&b_rep);
+                assert_eq!(diff_tokens(&ta, &tb), reference_diff_tokens(&ta, &tb), "disjoint rn={rn} rm={rm}");
+
+                // Case 2: a shares repeated tokens spanning multiple 64-bit words in b.
+                let a_shared: Vec<&str> = (0..rn)
+                    .map(|i| if i % 2 == 0 { " " } else { vocab[(i * 3) % 10].as_str() })
+                    .collect();
+                let ta2 = toks(&a_shared);
+                assert_eq!(diff_tokens(&ta2, &tb), reference_diff_tokens(&ta2, &tb), "shared rn={rn} rm={rm}");
+            }
+        }
+
+        // Reverse skew (rn > rm): exercise U8/U16/U32/U64 SmallVRows and multi-word Branch B.
+        for rm in [2usize, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 66] {
+            for rn in [rm + 1, 64, 65, 128, 257, 513] {
+                if rn <= rm || (rn + 1) * (rm + 1) > 4_000_000 {
+                    continue;
+                }
+                let b_vals: Vec<&str> = (0..rm).map(|j| vocab[j % 12].as_str()).collect();
+                let a_all_match: Vec<&str> = (0..rn).map(|i| vocab[i % rm.min(12)].as_str()).collect();
+                let a_tail_unmatched: Vec<&str> = (0..rn)
+                    .map(|i| if i * 2 < rn { vocab[i % rm.min(12)].as_str() } else { "zz" })
+                    .collect();
+                let a_disjoint: Vec<&str> = (0..rn).map(|_| "zz").collect();
+                let tb = toks(&b_vals);
+                assert_eq!(diff_tokens(&toks(&a_all_match), &tb), reference_diff_tokens(&toks(&a_all_match), &tb), "rev all rn={rn} rm={rm}");
+                assert_eq!(diff_tokens(&toks(&a_tail_unmatched), &tb), reference_diff_tokens(&toks(&a_tail_unmatched), &tb), "rev tail rn={rn} rm={rm}");
+                assert_eq!(diff_tokens(&toks(&a_disjoint), &tb), reference_diff_tokens(&toks(&a_disjoint), &tb), "rev disj rn={rn} rm={rm}");
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_large_inputs_exact_ops_without_unmatched_mask_allocation() {
+        // Reviewer reproducer shape: rn=2, rm=99_999 with 25k distinct words repeated twice
+        // separated by spaces (passes the 4M cell guard).
+        let words: Vec<String> = (0..25_000).map(|i| format!("u{i}")).collect();
+        let mut b: Vec<Token<'_>> = Vec::with_capacity(99_999);
+        for pass in 0..2 {
+            for w in &words {
+                if !b.is_empty() {
+                    b.push(Token { text: " ", start: 0, end: 1 });
+                }
+                b.push(Token { text: w.as_str(), start: pass, end: pass + w.len() });
+            }
+        }
+        assert_eq!(b.len(), 99_999);
+
+        let a_disjoint = [
+            Token { text: "only_a0", start: 0, end: 7 },
+            Token { text: "only_a1", start: 8, end: 15 },
+        ];
+        let ops_disj = diff_tokens(&a_disjoint, &b);
+        assert_eq!(ops_disj.len(), 2 + b.len());
+        assert_eq!(&ops_disj[..3], &[Op::Delete(0), Op::Delete(1), Op::Insert(0)]);
+        assert_eq!(ops_disj.last().copied(), Some(Op::Insert(b.len() - 1)));
+
+        let a_shared = [
+            Token { text: " ", start: 0, end: 1 },
+            Token { text: "u0", start: 1, end: 3 },
+        ];
+        let ops_shared = diff_tokens(&a_shared, &b);
+        // Optimal LCS matches " " at b[1] and the second "u0" at b[50_000].
+        assert_eq!(ops_shared.len(), b.len());
+        assert_eq!(&ops_shared[..3], &[Op::Insert(0), Op::Equal(0, 1), Op::Insert(2)]);
+        assert_eq!(ops_shared[50_000], Op::Equal(1, 50_000));
+        assert_eq!(ops_shared.last().copied(), Some(Op::Insert(b.len() - 1)));
+
+        // Reverse skew: rn=100_000, rm=2 (all matching, leading mismatch so prefix trim is 0).
+        let a_rev: Vec<Token<'_>> = (0..100_000)
+            .map(|i| Token { text: "a", start: i, end: i + 1 })
+            .collect();
+        let b_rev = [
+            Token { text: "b", start: 0, end: 1 },
+            Token { text: "a", start: 1, end: 2 },
+        ];
+        let ops_rev = diff_tokens(&a_rev, &b_rev);
+        assert_eq!(ops_rev.len(), 100_001);
+        assert_eq!(ops_rev[0], Op::Delete(0));
+        assert_eq!(ops_rev[99_998], Op::Delete(99_998));
+        assert_eq!(ops_rev[99_999], Op::Insert(0));
+        assert_eq!(ops_rev[100_000], Op::Equal(99_999, 1));
     }
 }
