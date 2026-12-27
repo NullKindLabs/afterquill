@@ -105,17 +105,35 @@ private final class ObserverTokenBag: @unchecked Sendable {
 @MainActor
 final class WindowVisibilityObserverView: NSView {
     var onVisibilityChange: ((Bool) -> Void)?
+    var snapshotProvider: @MainActor (NSWindow?, Bool, Bool) -> WindowVisibilitySnapshot = { window, screenAsleep, forceHidden in
+        WindowVisibilityMonitor.snapshot(
+            for: window,
+            screenAsleep: screenAsleep,
+            forceHidden: forceHidden
+        )
+    }
     private weak var observedWindow: NSWindow?
     private var screenAsleep = false
     private var lastReported: Bool?
+    private var observationGeneration: UInt64 = 0
     private let tokens = ObserverTokenBag()
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard observedWindow !== window else { return }
-        tokens.removeAll()
+        resetObservation()
         observedWindow = window
-        guard let window else { return }
+
+        let generation = observationGeneration
+        guard let window else {
+            // Detached views (no NSWindow) default to visible; defer so teardown/reparenting
+            // never mutates SwiftUI @State inline, and reparenting cancels this emit.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.observationGeneration == generation, self.observedWindow == nil else { return }
+                self.refresh()
+            }
+            return
+        }
 
         let center = NotificationCenter.default
         let workspace = NSWorkspace.shared.notificationCenter
@@ -132,16 +150,16 @@ final class WindowVisibilityObserverView: NSView {
                 self.refresh(forceHidden: true)
             }
         }
-        let sleepHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+        let sleepHandler: @Sendable (Notification) -> Void = { [weak self, weak window] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, let window, self.observedWindow === window else { return }
                 self.screenAsleep = true
                 self.refresh()
             }
         }
-        let wakeHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+        let wakeHandler: @Sendable (Notification) -> Void = { [weak self, weak window] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, let window, self.observedWindow === window else { return }
                 self.screenAsleep = false
                 self.refresh()
             }
@@ -185,22 +203,25 @@ final class WindowVisibilityObserverView: NSView {
 
         // Defer the initial emit so attaching inside a SwiftUI update never mutates @State inline.
         DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, let window, self.observedWindow === window else { return }
+            guard let self, self.observationGeneration == generation, let window, self.observedWindow === window else { return }
             self.refresh()
         }
     }
 
     func stopObserving() {
+        resetObservation()
+    }
+
+    private func resetObservation() {
+        observationGeneration &+= 1
         tokens.removeAll()
         observedWindow = nil
+        screenAsleep = false
+        lastReported = nil
     }
 
     func refresh(forceHidden: Bool = false) {
-        let showing = WindowVisibilityMonitor.snapshot(
-            for: observedWindow,
-            screenAsleep: screenAsleep,
-            forceHidden: forceHidden
-        ).isShowing
+        let showing = snapshotProvider(observedWindow, screenAsleep, forceHidden).isShowing
         guard lastReported != showing else { return }
         lastReported = showing
         onVisibilityChange?(showing)
