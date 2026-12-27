@@ -1190,8 +1190,11 @@ mod tests {
         assert!(kinds.contains(&ModelKind::Speech));
         assert!(kinds.contains(&ModelKind::Rewrite));
         for entry in &verified.catalog.models {
-            // Curated entries must be compatible with this build on the current platform.
-            check_entry_compatibility(entry).unwrap();
+            // An entry works on every platform that it names, and is refused on the others.
+            let named = entry.platforms.iter().any(|p| p == std::env::consts::OS);
+            let result = check_entry_compatibility(entry);
+            assert_eq!(result.is_ok(), named, "{}: {result:?}", entry.id);
+            assert!(named || !entry.is_default, "{} is required, so it must work everywhere", entry.id);
         }
     }
 }

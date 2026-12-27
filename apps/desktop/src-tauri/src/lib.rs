@@ -1044,7 +1044,11 @@ fn export_glossary(state: State<'_, Arc<AppState>>) -> String {
 
 fn models_view(state: &AppState) -> ModelsView {
     let (catalog, catalog_error) = match embedded_catalog() {
-        Ok(c) => (Some(c), None),
+        Ok(mut c) => {
+            // Do not offer a model that is only for another system, such as Parakeet for macOS.
+            c.catalog.models.retain(|m| m.platforms.iter().any(|p| p == std::env::consts::OS));
+            (Some(c), None)
+        }
         Err(e) => (None, Some(e.to_string())),
     };
     let installed = list_installed(&state.paths);
