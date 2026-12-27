@@ -7,7 +7,7 @@ Afterquill's own source is MIT-licensed (NullKind Labs). The preview bundles or 
 | Component | Use | License | Source |
 | --- | --- | --- | --- |
 | whisper.cpp v1.9.6 (`whisper-cli`, commit `96ec4d98…`) | Static speech recognition worker bundled in `Contents/Resources/worker` (embedded Metal library, Accelerate, no Homebrew dylibs/backends) | MIT | https://github.com/ggml-org/whisper.cpp |
-| `hewn-whisper-helper` prototype (same pinned whisper.cpp source) | Warm speech helper, on by default; same static libs/decode settings | MIT | https://github.com/ggml-org/whisper.cpp |
+| `hewn-whisper-helper` prototype (same pinned whisper.cpp source) | Warm speech helper, on by default; same static libs/decode settings. Both whisper workers are built with a small local change that avoids encoding the audio twice when the language is detected (`scripts/worker-helper/reuse-detected-encoding.cmake`) | MIT | https://github.com/ggml-org/whisper.cpp |
 | llama.cpp b12977 (`llama-completion`, commit `1579b025…`, CPU-only) | Static optional rewrite and translation worker bundled in `Contents/Resources/resources/worker` | MIT | https://github.com/ggml-org/llama.cpp |
 | ggml (upstream submodule of both pinned commits) | Compiled statically into the two workers; no bundled `.dylib`, dynamic backend or OpenMP dependency | MIT | https://github.com/ggml-org/ggml |
 | Fraunces (via `@fontsource/fraunces`) | Display headings | SIL Open Font License 1.1 | https://fonts.google.com/specimen/Fraunces |
