@@ -742,6 +742,60 @@ for probe in [
     )
 }
 
+// Long and short repetitive pasted queries stay linear (KMP) and match exact semantics
+let repetitiveHaystack = [
+    HistoryEntry(id: "rep-miss", createdAtUnix: 200, appName: nil, text: String(repeating: "a", count: 50_000)),
+    HistoryEntry(
+        id: "rep-hit",
+        createdAtUnix: 201,
+        appName: nil,
+        text: String(repeating: "a", count: 10_000) + "B" + String(repeating: "a", count: 100)
+    ),
+    HistoryEntry(
+        id: "rep-kelvin",
+        createdAtUnix: 202,
+        appName: nil,
+        text: String(repeating: "a", count: 5_000) + "\u{212A}"
+    ),
+    HistoryEntry(
+        id: "rep-combining",
+        createdAtUnix: 203,
+        appName: nil,
+        text: String(repeating: "a", count: 20) + "\u{0301}"
+    ),
+]
+// Exercises both the short-query budget switch (len 16) and the precomputed KMP path (len 5001).
+let repShortQuery = String(repeating: "a", count: 15) + "b"
+let repLongMiss = String(repeating: "a", count: 5_000) + "c"
+let repLongHit = String(repeating: "a", count: 5_000) + "b"
+let repLongKelvin = String(repeating: "a", count: 5_000) + "k"
+expect(HistoryQuery.filter(repetitiveHaystack, search: repShortQuery).map(\.id) == ["rep-hit"], "short repetitive budget->KMP path finds uppercase match")
+expect(HistoryQuery.filter(repetitiveHaystack, search: repLongMiss).isEmpty, "long repetitive KMP miss returns empty")
+expect(HistoryQuery.filter(repetitiveHaystack, search: repLongHit).map(\.id) == ["rep-hit"], "long repetitive KMP hit matches case-insensitively")
+expect(HistoryQuery.filter(repetitiveHaystack, search: repLongKelvin).map(\.id) == ["rep-kelvin"], "long repetitive KMP path preserves U+212A fallback")
+expect(HistoryQuery.filter(repetitiveHaystack, search: String(repeating: "a", count: 20)).map(\.id) == ["rep-miss", "rep-hit", "rep-kelvin"], "repetitive KMP match before combining mark falls back accurately")
+expect(HistoryQuery.filter([repetitiveHaystack[0]], search: repShortQuery).isEmpty, "short repetitive budget->KMP miss returns empty")
+expect(HistoryQuery.filter([repetitiveHaystack[0]], search: String(repeating: "a", count: 10) + "a\u{0301}").isEmpty, "non-ASCII repetitive query keeps exact semantics")
+// App-name match under long KMP query and mid-string boundary switch
+let repAppEntry = HistoryEntry(id: "rep-app", createdAtUnix: 204, appName: String(repeating: "x", count: 30) + "Z", text: "plain")
+expect(HistoryQuery.filter([repAppEntry], search: String(repeating: "x", count: 30) + "z").map(\.id) == ["rep-app"], "long repetitive KMP matches appName")
+// Mid-string non-matching prefix followed by real match after budget transition
+let budgetTransitionEntry = HistoryEntry(
+    id: "rep-transition",
+    createdAtUnix: 205,
+    appName: nil,
+    text: String(repeating: "a", count: 5_000) + " " + String(repeating: "a", count: 15) + "B"
+)
+expect(
+    HistoryQuery.filter([budgetTransitionEntry], search: repShortQuery).map(\.id) == ["rep-transition"],
+    "short-query budget transition resumes KMP without skipping later matches"
+)
+// Verify timing bound on 50KB haystack with 5KB repetitive query
+let repStart = CFAbsoluteTimeGetCurrent()
+expect(HistoryQuery.filter([repetitiveHaystack[0]], search: repLongMiss).isEmpty, "50KB vs 5KB repetitive query returns empty")
+let repElapsedMs = (CFAbsoluteTimeGetCurrent() - repStart) * 1000.0
+expect(repElapsedMs < 50.0, "50KB vs 5KB repetitive query finishes quickly (got \(String(format: "%.2f", repElapsedMs))ms)")
+
 // DST spring-forward (23h) and fall-back (25h) + equal-timestamp tie-breaking + epoch 0 in UTC-8
 var nyCalendar = Calendar(identifier: .gregorian)
 nyCalendar.timeZone = TimeZone(identifier: "America/New_York")!
