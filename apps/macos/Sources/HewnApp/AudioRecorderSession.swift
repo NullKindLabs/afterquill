@@ -90,6 +90,10 @@ struct AudioCaptureConfig: Equatable, Sendable {
     /// Safety limit on rebuilds inside one deadline. `routeStabilitySeconds` and
     /// `retryDelaySeconds` already space them, so the deadline normally comes first.
     var maxRouteRebuilds: Int = 40
+    /// How long after a route change start errors still count as part of that change.
+    var routeSettleSeconds: TimeInterval = 1.0
+    /// Longest wait for the first buffer from a stand-in before using the Bluetooth default instead.
+    var standInFirstBufferSeconds: TimeInterval = 1.5
     /// Total wall-clock budget from start request until the first valid nonempty buffer.
     var startDeadlineSeconds: TimeInterval = 5.0
     /// Total wall-clock budget for a mid-capture recovery sequence.
@@ -305,6 +309,8 @@ struct AudioCaptureResult: Equatable, Sendable {
     var hasNonZeroAudio: Bool = true
     /// Set only for an all-silent recording that the built-in microphone could have avoided.
     var suggestBuiltInMic: Bool = false
+    /// Recorded from another microphone in place of the Bluetooth system default.
+    var skippedBluetoothDefault: Bool = false
 
     var hasUsableAudio: Bool {
         frameCount > 0 && !chunks.isEmpty
@@ -313,6 +319,9 @@ struct AudioCaptureResult: Equatable, Sendable {
     /// What to tell the user when there is nothing to transcribe.
     var missingAudioMessage: String {
         guard hasUsableAudio else { return "Microphone didn’t start" }
+        if skippedBluetoothDefault {
+            return "Afterquill skipped your Bluetooth microphone, and the one it used recorded only silence. Check that it isn’t muted, or choose your Bluetooth microphone in Dictation settings."
+        }
         return suggestBuiltInMic
             ? "The microphone recorded only silence. Check that it isn’t muted, or switch to the built-in microphone."
             : "The microphone recorded only silence. Check that it isn’t muted, or choose another microphone."
@@ -513,10 +522,13 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         var tapInstalled = false
         var activeFormat: AudioStreamSpec?
         var actualTransport: AudioInputTransport = .unknown
+        /// Last known transport of the system default. Used only without `expectedDeviceID`.
+        var defaultTransport: AudioInputTransport
 
-        init(engine: any AudioCaptureEngine, expectedDeviceID: UInt32?) {
+        init(engine: any AudioCaptureEngine, expectedDeviceID: UInt32?, defaultTransport: AudioInputTransport) {
             self.engine = engine
             self.expectedDeviceID = expectedDeviceID
+            self.defaultTransport = defaultTransport
         }
     }
 
@@ -532,13 +544,16 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         let requestedUID: String?
         let requestedTransport: AudioInputTransport
         let deadlineAt: TimeInterval
-        /// End of the current recovery budget. Kept across short recoveries, so a route that keeps
-        /// dropping cannot renew it, and cleared by steady audio.
+        /// End of the current recovery budget. The first `maxRetries` recoveries renew it. Later ones
+        /// share it, so a route that keeps dropping still ends. Steady audio clears both.
         var recoveryDeadlineAt: TimeInterval?
+        var recoveryCount = 0
         /// Whether a Bluetooth system default may be replaced by another microphone.
         var avoidsBluetoothDefault: Bool
         /// Recording from a replacement that the user did not choose.
         var usesStandIn = false
+        /// When a stand-in that started must have sent its first buffer.
+        var standInDeadlineAt: TimeInterval?
         var phase: AudioCapturePhase = .starting
         var tapToken: UInt64 = 0
         var hasReceivedBuffer = false
@@ -556,7 +571,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         var samples = CaptureSampleBuffer()
         var retryCount = 0
         var startFailures = 0
-        var routeChanged = false
+        var routeChangedAt: TimeInterval?
         var debounceToken: UInt64 = 0
         var pendingConfigChange = false
         var engineRecord: EngineRecord?
@@ -564,6 +579,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         var debounceTimer: (any AudioCaptureCancellable)?
         var retryTimer: (any AudioCaptureCancellable)?
         var silenceCapTimer: (any AudioCaptureCancellable)?
+        var standInTimer: (any AudioCaptureCancellable)?
         var diagnostics: AudioCaptureDiagnostics
         var startWaiter: StartWaiter?
         var finalized = false
@@ -887,7 +903,8 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                     requestedTransport: session.diagnostics.requestedTransport,
                     actualTransport: session.diagnostics.actualTransport,
                     hasBuiltInInput: session.hasBuiltInInput
-                )
+                ),
+                skippedBluetoothDefault: session.usesStandIn
             )
             outcome = .finished(result)
             eventToEmit = .finished(result)
@@ -1225,6 +1242,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
 
         let selectedDevice: AudioResolvedDevice?
         let resolvedRequestedTransport: AudioInputTransport
+        var defaultTransport: AudioInputTransport = .unknown
         if let uid = requestedUID {
             guard let resolved = backend.resolveDevice(uid: uid) else {
                 finishEngineOperationAndKickPending()
@@ -1309,6 +1327,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 )
                 return
             }
+            defaultTransport = def.transport
             selectedDevice = avoidsBluetoothDefault && def.transport == .bluetooth
                 ? AudioStandInClass.pick(from: devices, lidClosed: lidClosed)
                 : nil
@@ -1337,7 +1356,11 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         lock.unlock()
 
         let engine = backend.makeEngine()
-        let record = EngineRecord(engine: engine, expectedDeviceID: expectedDeviceID)
+        let record = EngineRecord(
+            engine: engine,
+            expectedDeviceID: expectedDeviceID,
+            defaultTransport: defaultTransport
+        )
 
         // Register configuration-change observer BEFORE applying device or starting engine.
         engine.setConfigurationChangeHandler { [weak self] in
@@ -1390,10 +1413,8 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 )
                 return
             }
-            record.actualTransport = engine.effectiveInputTransport()
-        } else {
-            record.actualTransport = engine.effectiveInputTransport()
         }
+        record.actualTransport = resolvedTransport(of: record)
 
         // Update actualTransport before installing tap so early firstBuffer reports accurate route.
         lock.lock()
@@ -1485,7 +1506,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             }
         }
 
-        record.actualTransport = record.engine.effectiveInputTransport()
+        record.actualTransport = resolvedTransport(of: record)
 
         guard let liveFormat = record.engine.inputFormat(), liveFormat.isValid else {
             handleAttemptFailure(
@@ -1598,6 +1619,12 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             generation: generation
         )
         waiterToSignal = takeStartWaiter(from: session)
+        var standInDelay: TimeInterval?
+        if session.usesStandIn && !session.hasReceivedBuffer {
+            let deadlineAt = session.standInDeadlineAt ?? (returnedAt + config.standInFirstBufferSeconds)
+            session.standInDeadlineAt = deadlineAt
+            standInDelay = max(0, deadlineAt - returnedAt)
+        }
         if session.pendingConfigChange {
             session.pendingConfigChange = false
             session.debounceToken &+= 1
@@ -1610,6 +1637,9 @@ final class AudioCaptureSessionController: @unchecked Sendable {
 
         if let waiter = waiterToSignal {
             waiter.signal(.success(()))
+        }
+        if let standInDelay {
+            armStandInTimeout(sessionID: sessionID, generation: generation, after: standInDelay)
         }
         if schedulePendingConfig {
             scheduleDebouncedConfigCheck(sessionID: sessionID, generation: generation, token: debounceToken)
@@ -1663,7 +1693,8 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         session.startFailures += 1
         // A Bluetooth link can take 1–2 s to connect and fails to start until then. A stand-in must not
         // use up the deadline, because the Bluetooth default is still there to fall back on.
-        let routeSettling = session.routeChanged || actualTransport == .bluetooth
+        let routeSettling = actualTransport == .bluetooth
+            || session.routeChangedAt.map { now - $0 < config.routeSettleSeconds } ?? false
         let isStartingStandIn = session.usesStandIn && !session.hasReceivedBuffer
         let limitsStartFailures = !routeSettling || isStartingStandIn
         if recoverable,
@@ -1826,7 +1857,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             return
         }
         session.diagnostics.appendEvent(at: clock.now(), kind: "configChange", generation: generation)
-        session.routeChanged = true
+        session.routeChangedAt = clock.now()
         if engineInFlight {
             session.pendingConfigChange = true
         } else if session.retryTimer == nil {
@@ -1916,7 +1947,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         let isRunning = record.engine.isRunning()
         let hwFormat = record.engine.inputFormat()
         let effectiveID = record.engine.effectiveInputDeviceID()
-        let actualTransport = record.engine.effectiveInputTransport()
+        let actualTransport = resolvedTransport(of: record)
         let deviceOK: Bool = {
             guard let expectedID = record.expectedDeviceID else { return true }
             return effectiveID == expectedID
@@ -1934,6 +1965,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                session.sessionID == sessionID,
                session.generation == generation,
                !session.finalized {
+                session.routeChangedAt = nil
                 session.diagnostics.actualTransport = actualTransport
                 session.diagnostics.appendEvent(at: clock.now(), kind: "configNoOp", generation: generation)
             }
@@ -1962,6 +1994,12 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         }
         hasBuiltInInput = session.hasBuiltInInput
 
+        if session.hasReceivedBuffer && session.phase == .listening {
+            session.recoveryCount += 1
+            if session.recoveryDeadlineAt == nil || session.recoveryCount <= config.maxRetries {
+                session.recoveryDeadlineAt = now + config.recoveryDeadlineSeconds
+            }
+        }
         if !hasRebuildBudget(session, at: now) {
             exhausted = true
         } else {
@@ -1982,9 +2020,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             session.pendingConfigChange = false
             if session.hasReceivedBuffer {
                 session.phase = .recovering
-                if session.deadlineTimer == nil {
-                    let deadlineAt = session.recoveryDeadlineAt ?? (now + config.recoveryDeadlineSeconds)
-                    session.recoveryDeadlineAt = deadlineAt
+                if session.deadlineTimer == nil, let deadlineAt = session.recoveryDeadlineAt {
                     recoveryDeadlineDelay = deadlineAt - now
                 }
             }
@@ -2133,6 +2169,10 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 session.deadlineTimer = nil
                 timersToCancel.append(timer)
             }
+            if let timer = session.standInTimer {
+                session.standInTimer = nil
+                timersToCancel.append(timer)
+            }
             shouldArmSilenceCap = true
         } else if session.phase == .recovering {
             session.phase = .listening
@@ -2153,8 +2193,9 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 if session.retryCount > 0 && now - steadyStart >= config.steadyAudioResetSeconds {
                     session.retryCount = 0
                     session.startFailures = 0
-                    session.routeChanged = false
+                    session.routeChangedAt = nil
                     session.recoveryDeadlineAt = nil
+                    session.recoveryCount = 0
                     session.diagnostics.appendEvent(at: now, kind: "retryBudgetReset", generation: generation)
                 }
             } else {
@@ -2331,6 +2372,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         failure: AudioCaptureFailure
     ) {
         var fallsBack = false
+        var staleTimers: [any AudioCaptureCancellable] = []
         lock.lock()
         if let session = active,
            session.sessionID == sessionID,
@@ -2338,6 +2380,12 @@ final class AudioCaptureSessionController: @unchecked Sendable {
            !session.finalized,
            session.phase == .starting,
            session.usesStandIn {
+            staleTimers = [session.retryTimer, session.debounceTimer, session.standInTimer].compactMap { $0 }
+            session.retryTimer = nil
+            session.debounceTimer = nil
+            session.standInTimer = nil
+            session.debounceToken &+= 1
+            session.tapToken &+= 1
             session.usesStandIn = false
             session.avoidsBluetoothDefault = false
             session.retryCount = 0
@@ -2353,11 +2401,72 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             fallsBack = true
         }
         lock.unlock()
+        for timer in staleTimers { timer.cancel() }
         if fallsBack {
             openAndStartEngine(sessionID: sessionID, generation: generation)
         } else {
             failOrInterrupt(sessionID: sessionID, generation: generation, failure: failure)
         }
+    }
+
+    private func armStandInTimeout(sessionID: UInt64, generation: UInt64, after delay: TimeInterval) {
+        let timer = deadlineScheduler.schedule(after: delay) { [weak self] in
+            self?.lifecycleScheduler.schedule(after: 0) { [weak self] in
+                self?.handleStandInTimeout(sessionID: sessionID, generation: generation)
+            }
+        }
+        var staleTimer: (any AudioCaptureCancellable)? = timer
+        lock.lock()
+        if let session = active,
+           session.sessionID == sessionID,
+           session.generation == generation,
+           !session.finalized,
+           session.usesStandIn,
+           !session.hasReceivedBuffer {
+            staleTimer = session.standInTimer
+            session.standInTimer = timer
+        }
+        lock.unlock()
+        staleTimer?.cancel()
+    }
+
+    /// The stand-in started but sent nothing. Runs on `lifecycleQueue`.
+    private func handleStandInTimeout(sessionID: UInt64, generation: UInt64) {
+        lock.lock()
+        // A rebuild in flight arms the timeout again when it returns.
+        guard let session = active,
+              session.sessionID == sessionID,
+              session.generation == generation,
+              !session.finalized,
+              session.phase == .starting,
+              session.usesStandIn,
+              !engineInFlight,
+              let record = session.engineRecord else {
+            lock.unlock()
+            return
+        }
+        session.standInTimer = nil
+        // Drops a buffer that arrives during the teardown, so the session stays in `.starting`.
+        session.tapToken &+= 1
+        session.engineRecord = nil
+        engineInFlight = true
+        engineGroup.enter()
+        lock.unlock()
+
+        Self.tearDownEngine(record)
+        finishEngineOperationAndKickPending()
+        failAttempt(
+            sessionID: sessionID,
+            generation: generation,
+            failure: AudioCaptureFailure(
+                reason: .noAudioReceived,
+                message: "Microphone didn’t send any audio.",
+                errorDomain: "HewnAudio",
+                errorCode: 2,
+                suggestBuiltInMic: false,
+                isRecoverable: false
+            )
+        )
     }
 
     private func failOrInterrupt(
@@ -2475,6 +2584,19 @@ final class AudioCaptureSessionController: @unchecked Sendable {
 
     // MARK: - Helpers
 
+    /// The transport of the microphone that is really recording. Without a selected device,
+    /// `AVAudioEngine` binds to its own private aggregate, so ask what the system default is instead.
+    /// Runs on `lifecycleQueue`, never on the deadline path.
+    private func resolvedTransport(of record: EngineRecord) -> AudioInputTransport {
+        let reported = record.engine.effectiveInputTransport()
+        guard record.expectedDeviceID == nil, reported == .aggregate || reported == .unknown else { return reported }
+        // The default can be missing for a moment while a route changes; keep the last one then.
+        if let current = backend.defaultInputDevice()?.transport {
+            record.defaultTransport = current
+        }
+        return record.defaultTransport
+    }
+
     private func detachRecordFromActiveIfSame(record: EngineRecord, sessionID: UInt64, generation: UInt64) {
         lock.lock()
         if let session = active,
@@ -2538,6 +2660,10 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         }
         if let t = session.silenceCapTimer {
             session.silenceCapTimer = nil
+            timers.append(t)
+        }
+        if let t = session.standInTimer {
+            session.standInTimer = nil
             timers.append(t)
         }
         return timers

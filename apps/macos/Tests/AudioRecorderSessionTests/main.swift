@@ -200,13 +200,15 @@ private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
         startError: Error? = nil,
         startHook: (@Sendable (FakeAudioEngine) -> Void)? = nil,
         stopHook: (@Sendable (FakeAudioEngine) -> Void)? = nil,
-        autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil
+        autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil,
+        reportsAggregate: Bool = false
     ) {
         self.backend = backend
         self.engineNumber = engineNumber
         self.state = Locked(EngineState(
-            effectiveDeviceID: defaultDevice?.deviceID,
-            effectiveTransport: defaultDevice?.transport ?? .unknown,
+            // Like AVAudioEngine, which wraps an unselected default in a private aggregate device.
+            effectiveDeviceID: reportsAggregate ? 999 : defaultDevice?.deviceID,
+            effectiveTransport: reportsAggregate ? .aggregate : defaultDevice?.transport ?? .unknown,
             format: format,
             applyStatus: applyStatus,
             effectiveDeviceAfterApply: effectiveDeviceAfterApply,
@@ -393,6 +395,7 @@ private final class FakeAudioBackend: AudioCaptureBackend, @unchecked Sendable {
         var startHook: (@Sendable (FakeAudioEngine) -> Void)? = nil
         var stopHook: (@Sendable (FakeAudioEngine) -> Void)? = nil
         var autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil
+        var reportsAggregate = false
     }
 
     private struct BackendState: Sendable {
@@ -507,7 +510,8 @@ private final class FakeAudioBackend: AudioCaptureBackend, @unchecked Sendable {
                 startError: behavior.startError,
                 startHook: behavior.startHook,
                 stopHook: behavior.stopHook,
-                autoEmitBufferOnStart: behavior.autoEmitBufferOnStart
+                autoEmitBufferOnStart: behavior.autoEmitBufferOnStart,
+                reportsAggregate: behavior.reportsAggregate
             )
             s.createdEngines.append(engine)
             return engine
@@ -1677,6 +1681,193 @@ do {
     expect(closed?.suggestBuiltInMic == false && closed?.missingAudioMessage.contains("another microphone") == true, "Closed lid never suggests the built-in mic")
     let builtIn = silentResult(requested: "builtin")
     expect(builtIn?.suggestBuiltInMic == false && builtIn?.missingAudioMessage.contains("muted") == true, "Silent built-in mic does not suggest itself")
+}
+
+// MARK: - Unpinned default behind AVAudioEngine's private aggregate
+
+private let builtInDefault = AudioResolvedDevice(
+    deviceID: 10, transport: .builtIn, hasInputChannels: true, isDefaultInput: true,
+    standIn: .classify(uid: "BuiltInMicrophoneDevice", transport: .builtIn)
+)
+private let usbDefault = AudioResolvedDevice(deviceID: 40, transport: .usb, hasInputChannels: true, isDefaultInput: true, standIn: .external)
+private let startError = NSError(domain: "HewnAudio", code: 5)
+
+// 26. Policies use the real default microphone, not the aggregate that the engine reports.
+do {
+    let zeros = [Float](repeating: 0, count: 160)
+
+    // 26a. Listening cue.
+    let cue = Harness()
+    cue.backend.setDefaultBehavior(.init(reportsAggregate: true))
+    _ = cue.controller.startSession(gestureID: "agg-cue", requestedUID: nil)
+    cue.scheduler.runReady()
+    let cueEngine = cue.backend.createdEngines[0]
+    expect(cueEngine.effectiveInputTransport() == .aggregate, "Fake engine reports its private aggregate")
+    cueEngine.emitBuffer(zeros, format: stdFormat)
+    cue.scheduler.advance(by: 0.59)
+    expect(firstBufferCount(cue) == 0, "Aggregate over Bluetooth waits for sound")
+    cue.scheduler.advance(by: 0.02)
+    expect(firstBufferCount(cue) == 1, "Aggregate over Bluetooth reports at the cap")
+    if case .finished(let r)? = cue.controller.stopSession(waitForTeardown: true) {
+        expect(r.actualTransport == .bluetooth, "Result names the real transport")
+        expect(r.suggestBuiltInMic, "Silent aggregate over Bluetooth suggests the built-in mic")
+    } else {
+        expect(false, "Expected finished")
+    }
+    cue.assertCleanTeardown()
+
+    // 26b. Slow Bluetooth link.
+    let slow = Harness()
+    slow.backend.setDefaultBehavior(.init(startError: startError, reportsAggregate: true))
+    _ = slow.controller.startSession(gestureID: "agg-slow", requestedUID: nil)
+    slow.scheduler.runReady()
+    slow.scheduler.advance(by: 2.0)
+    expect(slow.controller.snapshot().phase == .starting, "Aggregate over Bluetooth still retries at 2 s")
+    slow.backend.createdEngines[0].setStartError(nil)
+    slow.scheduler.advance(by: 0.2)
+    slow.backend.createdEngines[0].emitBuffer([0.5], format: stdFormat)
+    expect(slow.controller.snapshot().phase == .listening, "Aggregate over slow Bluetooth connects")
+    _ = slow.controller.stopSession(waitForTeardown: true)
+    slow.assertCleanTeardown()
+
+    // 26c. Muted built-in default.
+    let muted = Harness()
+    muted.backend.configureDevices([("builtin", builtInDefault)], defaultUID: "builtin")
+    muted.backend.setDefaultBehavior(.init(reportsAggregate: true))
+    _ = muted.controller.startSession(gestureID: "agg-muted", requestedUID: nil)
+    muted.scheduler.runReady()
+    muted.backend.createdEngines[0].emitBuffer(zeros, format: stdFormat)
+    expect(firstBufferCount(muted) == 1, "Aggregate over built-in reports at once")
+    if case .finished(let r)? = muted.controller.stopSession(waitForTeardown: true) {
+        expect(r.actualTransport == .builtIn && !r.suggestBuiltInMic, "Muted built-in does not suggest itself")
+        expect(!r.missingAudioMessage.contains("built-in"), "Muted built-in hint does not say to switch to it")
+    } else {
+        expect(false, "Expected finished")
+    }
+    muted.assertCleanTeardown()
+
+    // 26d. The default becomes Bluetooth while recording, and is briefly missing.
+    let moved = Harness()
+    moved.backend.configureDevices([("builtin", builtInDefault), ("buds", budsMic)], defaultUID: "builtin")
+    moved.backend.setDefaultBehavior(.init(reportsAggregate: true))
+    _ = moved.controller.startSession(gestureID: "agg-moved", requestedUID: nil)
+    moved.scheduler.runReady()
+    let movedEngine = moved.backend.createdEngines[0]
+    movedEngine.emitBuffer([0.1], format: stdFormat)
+    moved.backend.configureDevices([("builtin", builtInDefault), ("buds", budsMic)], defaultUID: "buds")
+    movedEngine.setFormat(widebandFormat)
+    movedEngine.emitConfigChange()
+    moved.scheduler.advance(by: 0.2)
+    expect(moved.controller.snapshot().actualTransport == .bluetooth, "A new default is noticed on rebuild")
+    moved.backend.configureDevices([("builtin", builtInDefault)], defaultUID: nil)
+    movedEngine.emitConfigChange()
+    moved.scheduler.advance(by: 0.2)
+    expect(moved.controller.snapshot().actualTransport == .bluetooth, "A missing default keeps the last known one")
+    _ = moved.controller.stopSession(waitForTeardown: true)
+    moved.assertCleanTeardown()
+}
+
+// 27. Two slow recoveries less than 3 s of steady audio apart both succeed.
+for gap in [4.0, 4.5, 4.9] {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "two-recoveries", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([0.1], format: stdFormat)
+    for round in 0..<2 {
+        let startedAt = h.clock.now()
+        eng.running = false
+        eng.setStartError(startError)
+        eng.emitConfigChange()
+        h.scheduler.advance(by: 2.0)
+        expect(h.controller.snapshot().phase == .recovering, "gap \(gap) round \(round): still recovering at 2 s")
+        eng.setStartError(nil)
+        h.scheduler.advance(by: 0.2)
+        eng.emitBuffer([0.2], format: stdFormat)
+        expect(h.controller.snapshot().phase == .listening, "gap \(gap) round \(round): recovered")
+        if round == 0 { h.scheduler.advance(by: gap - (h.clock.now() - startedAt)) }
+    }
+    h.scheduler.advance(by: 6.0)
+    if case .finished(let r)? = h.controller.stopSession(waitForTeardown: true) {
+        expect(r.samples == [0.1, 0.2, 0.2], "gap \(gap): nothing lost, no late deadline")
+    } else {
+        expect(false, "gap \(gap): expected finished")
+    }
+    h.assertCleanTeardown()
+}
+
+// 28. A stand-in that starts but sends nothing falls back to Bluetooth.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "mute-stand-in", requestedUID: nil, avoidBluetoothDefault: true)
+    h.scheduler.runReady()
+    h.scheduler.advance(by: 1.4)
+    let standIn = h.backend.createdEngines[0]
+    let lateTap = standIn.captureBufferHandler()
+    expect(h.backend.createdEngines.count == 1, "Stand-in gets 1.5 s for its first buffer")
+    h.scheduler.advance(by: 0.2)
+    expect(h.backend.createdEngines.count == 2, "Then the Bluetooth default starts")
+    [Float](repeating: 0.9, count: 2).withUnsafeBufferPointer { lateTap?($0, stdFormat) }
+    expect(h.controller.snapshot().frameCount == 0, "A late stand-in buffer is dropped")
+    let eng = h.backend.createdEngines[1]
+    expect(eng.running && eng.effectiveInputDeviceID() == budsMic.deviceID, "Bluetooth is recording")
+    eng.emitBuffer([0.3], format: stdFormat)
+    h.scheduler.advance(by: 6.0)
+    if case .finished(let r)? = h.controller.stopSession(waitForTeardown: true) {
+        expect(r.samples == [0.3] && !r.skippedBluetoothDefault, "Fallback recorded and is not a skipped Bluetooth mic")
+    } else {
+        expect(false, "Expected finished after fallback")
+    }
+    h.assertCleanTeardown()
+
+    // Route changes during that time do not extend it.
+    let busy = Harness()
+    _ = busy.controller.startSession(gestureID: "busy-stand-in", requestedUID: nil, avoidBluetoothDefault: true)
+    busy.scheduler.runReady()
+    for _ in 0..<10 where busy.backend.createdEngines.count == 1 {
+        busy.backend.createdEngines[0].running = false
+        busy.backend.createdEngines[0].emitConfigChange()
+        busy.scheduler.advance(by: 0.2)
+    }
+    expect(busy.backend.createdEngines.count == 2, "Rebuilds do not renew the stand-in timeout")
+    _ = busy.controller.stopSession(waitForTeardown: true)
+    busy.assertCleanTeardown()
+
+    // A stand-in that works is left alone.
+    let ok = Harness()
+    _ = ok.controller.startSession(gestureID: "ok-stand-in", requestedUID: nil, avoidBluetoothDefault: true)
+    ok.scheduler.runReady()
+    ok.backend.createdEngines[0].emitBuffer([Float](repeating: 0, count: 160), format: stdFormat)
+    ok.scheduler.advance(by: 3.0)
+    expect(ok.backend.createdEngines.count == 1, "Working stand-in is not replaced")
+    if case .finished(let r)? = ok.controller.stopSession(waitForTeardown: true) {
+        expect(r.skippedBluetoothDefault && r.missingAudioMessage.contains("skipped your Bluetooth microphone"), "Silent stand-in hint says Bluetooth was skipped")
+    } else {
+        expect(false, "Expected finished")
+    }
+    ok.assertCleanTeardown()
+}
+
+// 29. One harmless route change does not slow down a USB microphone's failure.
+do {
+    // The change arrives while the failing start is still running.
+    let h = Harness()
+    h.backend.configureDevices([("usb", usbDefault)], defaultUID: "usb")
+    let isFirst = Locked(true)
+    h.backend.setDefaultBehavior(.init(startError: startError, startHook: { eng in
+        if isFirst.withLock({ first in defer { first = false }; return first }) { eng.emitConfigChange() }
+    }, reportsAggregate: true))
+    let t0 = h.clock.now()
+    _ = h.controller.startSession(gestureID: "usb-one-change", requestedUID: nil)
+    h.scheduler.runReady()
+    while h.controller.isRecording(), h.clock.now() - t0 < 10 { h.scheduler.advance(by: 0.05) }
+    expect(h.clock.now() - t0 < 1.3, "USB failure is reported in about 1 s, got \(h.clock.now() - t0)")
+    if case .failed(_, let f, let d)? = h.events.withLock({ $0.last }) {
+        expect(f.reason == .retriesExhausted && d.retryCount <= 6, "USB failure uses few retries, got \(d.retryCount)")
+    } else {
+        expect(false, "Expected failed")
+    }
+    h.assertCleanTeardown()
 }
 
 print("AudioRecorderSessionTests: \(Tally.passed) passed, \(Tally.failed) failed")
