@@ -367,6 +367,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     var latencyDiagnostics: Bool = false
     /// Dictate with an installed Parakeet model instead of Whisper. It writes only English.
     var useParakeet: Bool = false
+    /// On System default, record from another real microphone when the default is Bluetooth.
+    /// A Bluetooth microphone that the user pinned, or that is the only one, is still used.
+    var avoidBluetoothMicrophone: Bool = true
 
     static let `default` = AppSettings(
         schemaVersion: 1,
@@ -407,7 +410,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmSpeechHelper: Bool = true,
         warmHelperIdleSecs: Int? = nil,
         latencyDiagnostics: Bool = false,
-        useParakeet: Bool = false
+        useParakeet: Bool = false,
+        avoidBluetoothMicrophone: Bool = true
     ) {
         self.schemaVersion = schemaVersion
         self.theme = theme
@@ -422,11 +426,13 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.warmHelperIdleSecs = warmHelperIdleSecs
         self.latencyDiagnostics = latencyDiagnostics
         self.useParakeet = useParakeet
+        self.avoidBluetoothMicrophone = avoidBluetoothMicrophone
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, theme, onboardingComplete, rewriteEnabled, saveHistory, shortcut, accent, historyRetention
         case copyDictationToClipboard, warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
+        case avoidBluetoothMicrophone
     }
 
     init(from decoder: Decoder) throws {
@@ -453,6 +459,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmHelperIdleSecs = try container.decodeIfPresent(Int.self, forKey: .warmHelperIdleSecs)
         latencyDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .latencyDiagnostics) ?? false
         useParakeet = try container.decodeIfPresent(Bool.self, forKey: .useParakeet) ?? false
+        avoidBluetoothMicrophone = try container.decodeIfPresent(Bool.self, forKey: .avoidBluetoothMicrophone) ?? true
     }
 }
 

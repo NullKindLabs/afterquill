@@ -101,7 +101,8 @@ enum DictationSettingsSummary {
         preferredUID: String,
         devices: [DictationMicrophoneSummaryItem],
         devicesLoaded: Bool,
-        bluetoothDefaultMic: Bool
+        bluetoothDefaultMic: Bool,
+        avoidsBluetoothMicrophone: Bool = true
     ) -> String {
         if !preferredUID.isEmpty {
             if let selected = devices.first(where: { $0.uid == preferredUID }) {
@@ -118,10 +119,37 @@ enum DictationSettingsSummary {
         if devices.isEmpty {
             return "No input microphones were found. Connect one to choose it here."
         }
+        if bluetoothDefaultMic && avoidsBluetoothMicrophone {
+            return "Bluetooth is your current system microphone. Afterquill records from another microphone when one is available. To use Bluetooth, pin it here."
+        }
         if bluetoothDefaultMic {
             return "Bluetooth is your current system microphone. Choose a specific microphone to pin it instead of following the system default."
         }
         return "Leave System default to follow macOS, or choose a specific microphone to pin it."
+    }
+}
+
+/// Copy and state for the toggle that skips a Bluetooth system default microphone.
+struct BluetoothMicrophoneToggle: Equatable, Sendable {
+    static let title = "Skip Bluetooth microphones"
+
+    let detail: String
+    /// A pinned microphone is always used, so the toggle has no effect then.
+    let isEnabled: Bool
+
+    static func resolve(isOn: Bool, preferredUID: String) -> BluetoothMicrophoneToggle {
+        guard preferredUID.isEmpty else {
+            return BluetoothMicrophoneToggle(
+                detail: "Applies only when Microphone is set to System default.",
+                isEnabled: false
+            )
+        }
+        return BluetoothMicrophoneToggle(
+            detail: isOn
+                ? "When System default is a Bluetooth microphone, record from another microphone. Bluetooth is still used if it is the only one."
+                : "Afterquill follows System default, even when it is a Bluetooth microphone.",
+            isEnabled: true
+        )
     }
 }
 

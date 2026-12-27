@@ -286,6 +286,24 @@ do {
         "Bluetooth help does not promise hardware behavior"
     )
 
+    t.expect(bluetoothHelp.contains("another microphone when one is available"), "Bluetooth default help says it is skipped")
+    let followHelp = DictationSettingsSummary.helpText(
+        preferredUID: "", devices: devices, devicesLoaded: true, bluetoothDefaultMic: true,
+        avoidsBluetoothMicrophone: false
+    )
+    t.expect(
+        followHelp.contains("system microphone") && !followHelp.contains("when one is available"),
+        "Bluetooth default help does not claim a skip when the setting is off"
+    )
+
+    let skipOn = BluetoothMicrophoneToggle.resolve(isOn: true, preferredUID: "")
+    let skipOff = BluetoothMicrophoneToggle.resolve(isOn: false, preferredUID: "")
+    let pinned = BluetoothMicrophoneToggle.resolve(isOn: true, preferredUID: "buds")
+    t.expect(BluetoothMicrophoneToggle.title == "Skip Bluetooth microphones", "Bluetooth toggle title")
+    t.expect(skipOn.isEnabled && skipOn.detail.contains("only one"), "toggle on says a sole Bluetooth mic is still used")
+    t.expect(skipOff.isEnabled && skipOff.detail.contains("follows System default"), "toggle off follows the system default")
+    t.expect(!pinned.isEnabled && pinned.detail.contains("System default"), "toggle has no effect while a mic is pinned")
+
     let defaultHelp = DictationSettingsSummary.helpText(
         preferredUID: "", devices: devices, devicesLoaded: true, bluetoothDefaultMic: false
     )

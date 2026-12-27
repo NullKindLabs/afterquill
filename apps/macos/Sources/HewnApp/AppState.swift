@@ -639,6 +639,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    func setAvoidBluetoothMicrophone(_ enabled: Bool) {
+        guard appSettings.avoidBluetoothMicrophone != enabled else { return }
+        var next = appSettings
+        next.avoidBluetoothMicrophone = enabled
+        saveAppSettings(next)
+    }
+
     func setLatencyDiagnostics(_ enabled: Bool) {
         guard appSettings.latencyDiagnostics != enabled else { return }
         var next = appSettings
@@ -661,7 +668,7 @@ final class AppState: ObservableObject {
         errorCode: Int? = nil
     ) {
         guard appSettings.latencyDiagnostics else { return }
-        let summary = SessionDiagnosticsCorrelator.summarize(
+        var summary = SessionDiagnosticsCorrelator.summarize(
             gestureID: gestureID,
             gestureEvents: gestureTraceEvents,
             diagnostics: diagnostics,
@@ -669,6 +676,7 @@ final class AppState: ObservableObject {
             fallbackErrorDomain: errorDomain,
             fallbackErrorCode: errorCode
         )
+        summary.firstNonZeroAt = diagnostics.firstNonZeroAt
         var trace = LatencyTrace(trigger: trigger, releaseAt: diagnostics.stoppedAt ?? diagnostics.startRequestedAt)
         trace.applyCapture(summary)
         trace.confirmationAt = ProcessInfo.processInfo.systemUptime
@@ -1093,6 +1101,7 @@ final class AppState: ObservableObject {
         }
 
         let gestureToken = gestureId.map(String.init)
+        recorder.setAvoidBluetoothMicrophone(appSettings.avoidBluetoothMicrophone)
         let handle = recorder.startSession(gestureID: gestureToken)
         sessionGate.activate(
             appSessionID: sessionId,
@@ -1188,8 +1197,9 @@ final class AppState: ObservableObject {
                     diagnostics: result.diagnostics,
                     outcome: "finished"
                 )
+                activeCaptureSummary?.firstNonZeroAt = result.diagnostics.firstNonZeroAt
             }
-            guard result.hasUsableAudio else {
+            guard result.hasUsableAudio, result.hasNonZeroAudio else {
                 live?.cancel()
                 bridge?.setSpeechHelperIdlePaused(false)
                 recordCaptureOnlyLatency(
@@ -1199,7 +1209,7 @@ final class AppState: ObservableObject {
                     outcome: "no_audio"
                 )
                 activeCaptureSummary = nil
-                handleZeroFrameFailure(message: "Microphone didn’t start", suggestBuiltInMic: false)
+                handleZeroFrameFailure(message: result.missingAudioMessage, suggestBuiltInMic: result.suggestBuiltInMic)
                 return
             }
             runTranscriptionPipeline(
@@ -1382,16 +1392,20 @@ final class AppState: ObservableObject {
             func applyMetrics(_ metrics: TranscriptionMetrics) {
                 trace?.apply(metrics)
             }
-            @MainActor func recordLatency(outcome: String) {
-                guard let trace, self.appSettings.latencyDiagnostics else { return }
-                LatencyLogWriter.append(trace.record(outcome: outcome), dataDir: self.dataDir)
+            var latencyOutcome: String?
+            // Written as the pipeline unwinds, so the record also has the time of the next accepted press.
+            defer {
+                if let latencyOutcome, self.appSettings.latencyDiagnostics, var done = trace {
+                    done.readyForNextPressAt = ProcessInfo.processInfo.systemUptime
+                    LatencyLogWriter.append(done.record(outcome: latencyOutcome), dataDir: self.dataDir)
+                }
             }
             @MainActor func finishLatency(outcome: String, confirmationAt: TimeInterval) {
                 guard trace != nil else { return }
                 if trace?.confirmationAt == nil {
                     trace?.confirmationAt = confirmationAt
                 }
-                recordLatency(outcome: outcome)
+                latencyOutcome = outcome
             }
 
             switch work {
@@ -1678,8 +1692,9 @@ final class AppState: ObservableObject {
                     diagnostics: result.diagnostics,
                     outcome: "finished"
                 )
+                activeCaptureSummary?.firstNonZeroAt = result.diagnostics.firstNonZeroAt
             }
-            if result.hasUsableAudio {
+            if result.hasUsableAudio, result.hasNonZeroAudio {
                 runTranscriptionPipeline(
                     captured: result.chunks,
                     session: session,
@@ -1697,7 +1712,7 @@ final class AppState: ObservableObject {
                     outcome: "no_audio"
                 )
                 activeCaptureSummary = nil
-                handleZeroFrameFailure(message: "Microphone didn’t start", suggestBuiltInMic: false)
+                handleZeroFrameFailure(message: result.missingAudioMessage, suggestBuiltInMic: result.suggestBuiltInMic)
             }
         case .interrupted(let failure, let partialSamples, let notifyGestureID, let diagnostics):
             if let notifyGestureID {
