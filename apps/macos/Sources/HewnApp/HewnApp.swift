@@ -8,7 +8,9 @@ struct HewnMacApp: App {
     static let mainWindowID = "main"
 
     var body: some Scene {
-        Window("Afterquill", id: Self.mainWindowID) {
+        // Keep WindowGroup so SwiftUI does not apply single-instance Window scene termination on
+        // close/orderOut; AppDelegate reuses the single main window and opts out of last-window quit.
+        WindowGroup("Afterquill", id: Self.mainWindowID) {
             RootView(state: delegate.state)
                 .frame(minWidth: 820, minHeight: 580)
         }
@@ -20,8 +22,82 @@ struct HewnMacApp: App {
     }
 }
 
+private final class WeakWindowDelegate: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var storage: AnyObject?
+
+    init(_ delegate: (any NSWindowDelegate)?) {
+        storage = delegate
+    }
+
+    func delegate() -> (any NSWindowDelegate)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage as? any NSWindowDelegate
+    }
+
+    func responds(to selector: Selector) -> Bool {
+        lock.lock()
+        let target = storage as? NSObject
+        lock.unlock()
+        return target?.responds(to: selector) ?? false
+    }
+
+    func forwardingTarget(for selector: Selector) -> Any? {
+        lock.lock()
+        let target = storage as? NSObject
+        lock.unlock()
+        guard let target, target.responds(to: selector) else { return nil }
+        return target
+    }
+}
+
+/// Preserves SwiftUI's internal NSWindowDelegate while intercepting close on the main window.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+private final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
+    private nonisolated let forwarded: WeakWindowDelegate
+    private let shouldCloseHandler: @MainActor (NSWindow) -> Bool
+
+    init(
+        forwarding original: (any NSWindowDelegate)?,
+        shouldClose: @escaping @MainActor (NSWindow) -> Bool
+    ) {
+        self.forwarded = WeakWindowDelegate(original)
+        self.shouldCloseHandler = shouldClose
+        super.init()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if shouldCloseHandler(sender) {
+            if let original = forwarded.delegate(),
+               original.responds(to: #selector(NSWindowDelegate.windowShouldClose(_:))) {
+                return original.windowShouldClose?(sender) ?? true
+            }
+            return true
+        }
+        return false
+    }
+
+    nonisolated override func responds(to aSelector: Selector!) -> Bool {
+        if super.responds(to: aSelector) {
+            return true
+        }
+        guard let aSelector else { return false }
+        return forwarded.responds(to: aSelector)
+    }
+
+    nonisolated override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        guard let aSelector,
+              !super.responds(to: aSelector),
+              let target = forwarded.forwardingTarget(for: aSelector) else {
+            return super.forwardingTarget(for: aSelector)
+        }
+        return target
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
     let state = AppState()
     private var overlayController: OverlayPanelController?
     private var statusItem: NSStatusItem?
@@ -29,6 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var reviewMenuItem: NSMenuItem?
     private var openItem: NSMenuItem?
     private weak var mainWindow: NSWindow?
+    private var mainWindowDelegateProxy: MainWindowDelegateProxy?
+    private var lifecycle = MainWindowLifecycle(mainWindowID: HewnMacApp.mainWindowID)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -47,6 +125,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.showMainWindow()
         }
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidBecomeMain(_:)),
+            name: NSWindow.didBecomeMainNotification,
+            object: nil
+        )
+
         setupTrayIcon()
         updateRecordingPresentation(recording: state.isRecording)
         applyAppearance(state.effectiveNSAppearance)
@@ -57,23 +142,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        lifecycle.shouldTerminateAfterLastWindowClosed
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if showMainWindow() {
+        let foundExisting = showMainWindow()
+        switch lifecycle.decideReopen(hasExistingMainWindow: foundExisting) {
+        case .reusedExisting, .alreadyReopening, .suppressDuringTermination:
             return false
+        case .recreateScene(let token):
+            DispatchQueue.main.async { [weak self] in
+                self?.finishReopenCheck(token: token)
+            }
+            return true
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.configureMainWindow()
-        }
-        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        lifecycle.markTerminating()
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.didBecomeMainNotification,
+            object: nil
+        )
         state.shutdown()
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
+    @objc private func handleWindowDidBecomeMain(_ notification: Notification) {
+        guard mainWindow == nil, let window = notification.object as? NSWindow else { return }
+        let descriptor = Self.descriptor(for: window)
+        guard MainWindowLifecycle.selectMainWindowIndex(
+            in: [descriptor],
+            trackedID: nil,
+            preferredID: HewnMacApp.mainWindowID
+        ) == 0 else {
+            return
+        }
+        configureMainWindowIfNeeded(window)
+    }
+
+    private func handleWindowShouldClose(_ sender: NSWindow) -> Bool {
+        guard mainWindow === sender else { return true }
+        switch lifecycle.requestClose(windowID: ObjectIdentifier(sender)) {
+        case .hideAndPreventClose(let token):
+            // Defer orderOut until AppKit finishes unwinding the close action so window visibility
+            // is not mutated mid-close; requestShow/markTerminating cancels stale hides.
+            DispatchQueue.main.async { [weak self, weak sender] in
+                guard let self, let sender else { return }
+                self.performDeferredHide(sender, token: token)
+            }
+            return false
+        case .alreadyPendingHide:
+            return false
+        case .forwardClose:
+            return true
+        }
+    }
+
+    private func performDeferredHide(_ sender: NSWindow, token: UInt64) {
+        guard mainWindow === sender else { return }
+        guard lifecycle.consumePendingHide(token: token, windowID: ObjectIdentifier(sender)) else { return }
         sender.orderOut(nil)
-        return false
+    }
+
+    private func finishReopenCheck(token: UInt64) {
+        configureMainWindow()
+        lifecycle.finishReopenAttempt(token: token)
     }
 
     private func applyAppearance(_ appearance: NSAppearance?) {
@@ -83,27 +218,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         overlayController?.updateAppearance(appearance)
     }
 
+    private static func descriptor(for window: NSWindow) -> MainWindowDescriptor {
+        MainWindowDescriptor(
+            objectID: ObjectIdentifier(window),
+            identifier: window.identifier?.rawValue,
+            isPanel: window is NSPanel,
+            isNormalLevel: window.level == .normal,
+            isTitled: window.styleMask.contains(.titled),
+            isSheet: window.sheetParent != nil,
+            isVisible: window.isVisible,
+            isMiniaturized: window.isMiniaturized
+        )
+    }
+
     private func findMainWindow() -> NSWindow? {
-        if let mainWindow {
-            return mainWindow
+        let windows = NSApp.windows
+        let descriptors = windows.map(Self.descriptor(for:))
+        guard let index = MainWindowLifecycle.selectMainWindowIndex(
+            in: descriptors,
+            trackedID: mainWindow.map(ObjectIdentifier.init),
+            preferredID: HewnMacApp.mainWindowID
+        ) else {
+            return nil
         }
-        return NSApp.windows.first(where: {
-            !($0 is NSPanel) && $0.identifier?.rawValue == HewnMacApp.mainWindowID
-        }) ?? NSApp.windows.first(where: {
-            !($0 is NSPanel) && $0.level == .normal && $0.styleMask.contains(.titled)
-        })
+        return windows[index]
     }
 
     private func configureMainWindow() {
         guard mainWindow == nil, let window = findMainWindow() else { return }
-        configureMainWindowIfNeeded(window, center: true)
+        configureMainWindowIfNeeded(window)
         window.makeKeyAndOrderFront(nil)
     }
 
-    private func configureMainWindowIfNeeded(_ window: NSWindow, center: Bool) {
+    private func installWindowDelegateProxy(on window: NSWindow) {
+        if let existingProxy = window.delegate as? MainWindowDelegateProxy {
+            mainWindowDelegateProxy = existingProxy
+            return
+        }
+        let original: (any NSWindowDelegate)?
+        if let existing = window.delegate, !(existing is AppDelegate) {
+            original = existing
+        } else {
+            original = nil
+        }
+        let proxy = MainWindowDelegateProxy(forwarding: original) { [weak self] sender in
+            guard let self else { return true }
+            return self.handleWindowShouldClose(sender)
+        }
+        mainWindowDelegateProxy = proxy
+        window.delegate = proxy
+    }
+
+    private func configureMainWindowIfNeeded(_ window: NSWindow) {
         guard mainWindow !== window else { return }
         mainWindow = window
-        window.delegate = self
+        let shouldCenter = lifecycle.registerMainWindow(ObjectIdentifier(window))
+        installWindowDelegateProxy(on: window)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.titleVisibility = .hidden
@@ -111,18 +281,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = true
         window.appearance = state.effectiveNSAppearance
-        if center {
+        if shouldCenter {
             window.center()
         }
     }
 
     @discardableResult
     private func showMainWindow() -> Bool {
+        _ = lifecycle.requestShow()
         guard let window = findMainWindow() else {
             NSApp.activate(ignoringOtherApps: true)
             return false
         }
-        configureMainWindowIfNeeded(window, center: false)
+        configureMainWindowIfNeeded(window)
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }

@@ -9,7 +9,7 @@ struct SettingsView: View {
     @State private var newOverrideLang: SpokenLanguage? = nil
     @State private var newOverrideOutputMode: OutputMode? = nil
     @AppStorage("afterquill.reviewBeforeInsert") private var reviewBeforeInsert = false
-    @AppStorage(PromptPanel.enabledKey) private var promptEnabled = true
+    @AppStorage(PromptButtonPreference.enabledKey) private var promptEnabled = PromptButtonPreference.defaultEnabled
     @AppStorage("hewn.recordingStartSound") private var recordingStartSound = true
     @AppStorage(AudioInputDevices.defaultsKey) private var preferredMicrophoneUID = ""
     @State private var inputDevices: [AudioInputDevice] = []
@@ -119,7 +119,7 @@ struct SettingsView: View {
                 Toggle(isOn: $promptEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Make your prompts ambitious").font(.system(size: 13.5, weight: .semibold))
-                        Text("Show Prompt after pasting. Click it to sharpen your draft before you send it.")
+                        Text("Show Prompt after inserting. Click it to sharpen your draft before you send it.")
                             .font(.system(size: 12)).quietInk().fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -203,13 +203,20 @@ struct SettingsView: View {
             }
 
             GlassCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Clipboard behavior")
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text("Afterquill writes the transcript to the clipboard once to paste and does not automatically restore your previous clipboard, preventing races with newer copies. Explicit Copy in Dictation or Review writes once on demand.")
-                        .font(.system(size: 12.5))
-                        .quietInk()
+                Toggle(isOn: Binding(
+                    get: { state.appSettings.copyDictationToClipboard },
+                    set: { state.setCopyDictationToClipboard($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Copy dictation to clipboard")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("Off by default. When on, the final inserted text is left available on your clipboard for pasting elsewhere. Manual Copy in Dictation, Review, and History always works regardless of this switch.")
+                            .font(.system(size: 12))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .disabled(state.settingsReadFailed)
             }
 
             GlassCard {
@@ -665,6 +672,44 @@ struct SettingsView: View {
                 }
             }
 
+            if state.settingsReadFailed {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Existing settings file could not be read")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("History stays off and changes won’t overwrite your existing settings file or delete saved history. Fix or remove the unreadable file in the local data folder above, then relaunch Afterquill.")
+                            .font(.system(size: 12))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if !state.settingsReadFailed,
+               state.appSettingsMigration?.saveHistoryNeedsChoice == true,
+               !state.appSettings.saveHistory {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Choose whether to save local history")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("This profile predates default-on local history and had no saved history choice. History stays off until you choose. Turning it on saves transcript text and source app (never audio) on this Mac for 7 days.")
+                            .font(.system(size: 12))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            HewnPrimaryButton("Turn on 7-day history") {
+                                state.setSaveHistory(true)
+                            }
+                            .controlSize(.small)
+                            Button("Keep history off") {
+                                state.acknowledgeLegacyHistoryOff()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle(isOn: Binding(
@@ -674,12 +719,13 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Save local dictation history")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("Opt-in and stored only on this Mac: transcript text and source app, never audio. Turning this off deletes saved history.")
+                            Text("On by default for new Mac setups and stored only on this Mac: transcript text and source app, never audio. Kept for 7 days by default. Turning this off deletes saved history and does not enable automatic clipboard copying.")
                                 .font(.system(size: 12))
                                 .quietInk()
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    .disabled(state.settingsReadFailed)
                     if state.appSettings.saveHistory {
                         HStack(spacing: 12) {
                             Text("Retention")

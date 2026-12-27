@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// A verified snapshot of an unsent, plain, focused text draft captured via Accessibility
@@ -105,96 +106,282 @@ struct DraftField {
     /// Rechecks trust, focus, plain/non-secure editability, and untouched content & selection,
     /// then replaces the entire draft via AX `kAXValueAttribute` and verifies readback.
     func replace(with newText: String) -> Bool {
-        guard !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        guard !newText.contains("\u{FFFC}") else { return false }
-        guard io.isTrusted() else { return false }
-        guard targetPid > 0, targetPid != io.selfPid() else { return false }
+        if case .applied = replaceDetailed(with: newText) {
+            return true
+        }
+        return false
+    }
+
+    private enum ReplaceOutcome {
+        case applied
+        case failedBeforeWrite
+        case uncertainAfterWrite
+    }
+
+    private func replaceDetailed(with newText: String) -> ReplaceOutcome {
+        guard !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .failedBeforeWrite }
+        guard !newText.contains("\u{FFFC}") else { return .failedBeforeWrite }
+        guard io.isTrusted() else { return .failedBeforeWrite }
+        guard targetPid > 0, targetPid != io.selfPid() else { return .failedBeforeWrite }
 
         guard let frontmost = io.frontmostApp(),
               frontmost.pid == targetPid,
               frontmost.bundleId == targetBundleId else {
-            return false
+            return .failedBeforeWrite
         }
         guard let focused = io.focusedElement(targetPid),
               io.elementsEqual(focused, element) else {
-            return false
+            return .failedBeforeWrite
         }
-        guard let snapshot = Self.inspect(element: focused, io: io) else { return false }
-        guard snapshot.text.utf16.elementsEqual(text.utf16) else { return false }
+        guard let snapshot = Self.inspect(element: focused, io: io) else { return .failedBeforeWrite }
+        guard snapshot.text.utf16.elementsEqual(text.utf16) else { return .failedBeforeWrite }
 
         switch (selectedRange, snapshot.selectedRange) {
         case (nil, nil):
             break
         case let (expected?, actual?):
             guard expected.location == actual.location && expected.length == actual.length else {
-                return false
+                return .failedBeforeWrite
             }
         default:
-            return false
+            return .failedBeforeWrite
         }
 
         if newText.utf16.elementsEqual(text.utf16) {
-            return true
+            return .applied
         }
 
-        guard io.isValueSettable(focused), io.setValue(focused, newText) else { return false }
+        guard io.isValueSettable(focused) else { return .failedBeforeWrite }
+        guard io.setValue(focused, newText) else { return .uncertainAfterWrite }
         guard case .value(let after) = io.value(focused),
               after.utf16.elementsEqual(newText.utf16) else {
-            return false
+            return .uncertainAfterWrite
         }
         switch io.numberOfCharacters(focused) {
         case .absent:
             break
         case .value(let count):
-            guard count == (newText as NSString).length else { return false }
+            guard count == (newText as NSString).length else { return .uncertainAfterWrite }
         case .failed:
-            return false
+            return .uncertainAfterWrite
         }
-        return true
+        return .applied
+    }
+
+    enum ApplyOutcome: Equatable, Sendable {
+        case applied(
+            copiedToClipboard: Bool,
+            clipboardWriteFailed: Bool,
+            clipboardPreservedExternalCopy: Bool
+        )
+        case unsupportedWithoutCopy
+        case skippedClipboardChanged
+        case unconfirmed(mayBePartial: Bool)
+        case failed
     }
 
     /// Browser editors often expose a readable value and writable selection only.
     /// Never use a global Select All or retry a write that might already have landed.
-    func apply(_ replacement: String) async -> Bool {
-        guard !Task.isCancelled else { return false }
+    /// When `copyToClipboard` is `false`, never writes to `NSPasteboard` or sends Command-V.
+    func apply(
+        _ replacement: String,
+        copyToClipboard: Bool = false,
+        expectedClipboardChangeCount: Int? = nil
+    ) async -> Bool {
+        if case .applied = await applyDetailed(
+            replacement,
+            copyToClipboard: copyToClipboard,
+            expectedClipboardChangeCount: expectedClipboardChangeCount
+        ) {
+            return true
+        }
+        return false
+    }
+
+    func applyDetailed(
+        _ replacement: String,
+        copyToClipboard: Bool = false,
+        expectedClipboardChangeCount: Int? = nil
+    ) async -> ApplyOutcome {
+        guard !Task.isCancelled else { return .failed }
+        let baselineClipboardCount = expectedClipboardChangeCount ?? io.clipboardChangeCount()
         let web = targetBundleId == Self.t3Bundle
-        if !web && io.isValueSettable(element) { return replace(with: replacement) }
+        if !web && io.isValueSettable(element) {
+            switch replaceDetailed(with: replacement) {
+            case .applied:
+                return finishAppliedClipboard(
+                    replacement: replacement,
+                    copyToClipboard: copyToClipboard,
+                    expectedClipboardChangeCount: baselineClipboardCount,
+                    alreadyCopied: nil
+                )
+            case .failedBeforeWrite:
+                return .failed
+            case .uncertainAfterWrite:
+                return .unconfirmed(mayBePartial: true)
+            }
+        }
         guard let prior = selectedRange, !replacement.isEmpty, !replacement.contains("\u{FFFC}"),
-              matches(prior), !TextInserter.isSecureElement(element) else { return false }
+              matches(prior), !TextInserter.isSecureElement(element) else { return .failed }
         let all = CFRange(location: 0, length: text.utf16.count)
         let requested = select(all)
         if web && !matches(all) {
-            // Wait for the renderer to reflect the selection before posting a paste.
+            // Wait for the renderer to reflect the selection before replacing.
             // If AX cannot select, use the editor shortcut only in this verified field.
             if !requested && matches(prior) {
                 TextInserter.selectEditorText(in: targetPid)
             }
             for _ in 0..<12 {
                 if matches(all) { break }
-                guard !Task.isCancelled, sameField() else { return false }
+                guard !Task.isCancelled, sameField() else { return .failed }
                 try? await Task.sleep(for: .milliseconds(20))
             }
-        } else if !requested && !web { return false }
+        } else if !requested && !web { return .failed }
         var attempted = false
+        var copiedForPaste: (success: Bool, changeCount: Int)?
         defer { if !attempted && matches(all) { _ = select(prior) } }
-        guard !Task.isCancelled, matches(all) else { return false }
-        let selected = kAXSelectedTextAttribute as CFString
-        var writable: DarwinBoolean = false
-        if !web && AXUIElementIsAttributeSettable(element, selected, &writable) == .success && writable.boolValue {
-            attempted = AXUIElementSetAttributeValue(element, selected, replacement as CFString) == .success
+        guard !Task.isCancelled, matches(all) else { return .failed }
+        if io.isSelectedTextSettable(element) {
+            guard io.setSelectedText(element, replacement) else {
+                return .unconfirmed(mayBePartial: true)
+            }
+            attempted = true
+        } else if !copyToClipboard {
+            guard let chunks = Self.safeUnicodeChunks(for: replacement) else {
+                return .unsupportedWithoutCopy
+            }
+            var cumulativeUTF16 = 0
+            for (index, chunk) in chunks.enumerated() {
+                if index > 0 {
+                    guard !Task.isCancelled,
+                          sameField(),
+                          !TextInserter.isSecureElement(element),
+                          case .value(let currentRange) = io.selectedRange(element),
+                          currentRange.location == cumulativeUTF16,
+                          currentRange.length == 0 else {
+                        return .unconfirmed(mayBePartial: true)
+                    }
+                }
+                guard io.typeUnicodeChunk(chunk, targetPid) else {
+                    return index > 0 ? .unconfirmed(mayBePartial: true) : .unsupportedWithoutCopy
+                }
+                cumulativeUTF16 += chunk.utf16.count
+                attempted = true
+            }
         } else {
+            guard io.clipboardChangeCount() == baselineClipboardCount else {
+                return .skippedClipboardChanged
+            }
             let copy = TextInserter.copyTextOnce(replacement)
-            guard copy.success, matches(all), TextInserter.clipboardHasText(copy.changeCount) else { return false }
+            copiedForPaste = copy
+            guard copy.success else { return .failed }
+            guard TextInserter.clipboardHasText(copy.changeCount) else {
+                return .skippedClipboardChanged
+            }
+            guard matches(all) else { return .failed }
+            // Revalidate ownership immediately after matches(all) and directly before Command-V.
+            guard TextInserter.clipboardHasText(copy.changeCount) else {
+                return .skippedClipboardChanged
+            }
             TextInserter.postCommandV(to: targetPid)
             attempted = true
         }
-        guard attempted else { return false }
+        guard attempted else { return .failed }
         for _ in 0..<15 {
-            guard !Task.isCancelled, sameField(), case .value(let value) = io.value(element) else { return false }
-            if value.utf16.elementsEqual(replacement.utf16) || (web && Self.normalized(value) == Self.normalized(replacement)) { return true }
+            guard !Task.isCancelled,
+                  sameField(),
+                  !TextInserter.isSecureElement(element),
+                  case .value(let value) = io.value(element) else {
+                return .unconfirmed(mayBePartial: true)
+            }
+            if value.utf16.elementsEqual(replacement.utf16) || (web && Self.normalized(value) == Self.normalized(replacement)) {
+                return finishAppliedClipboard(
+                    replacement: replacement,
+                    copyToClipboard: copyToClipboard,
+                    expectedClipboardChangeCount: baselineClipboardCount,
+                    alreadyCopied: copiedForPaste
+                )
+            }
             try? await Task.sleep(for: .milliseconds(25))
         }
-        return false
+        return .unconfirmed(mayBePartial: true)
+    }
+
+    private func finishAppliedClipboard(
+        replacement: String,
+        copyToClipboard: Bool,
+        expectedClipboardChangeCount: Int,
+        alreadyCopied: (success: Bool, changeCount: Int)?
+    ) -> ApplyOutcome {
+        guard copyToClipboard else {
+            return .applied(
+                copiedToClipboard: false,
+                clipboardWriteFailed: false,
+                clipboardPreservedExternalCopy: false
+            )
+        }
+        if let copy = alreadyCopied {
+            guard copy.success else {
+                return .applied(
+                    copiedToClipboard: false,
+                    clipboardWriteFailed: true,
+                    clipboardPreservedExternalCopy: false
+                )
+            }
+            let stillOwned = TextInserter.clipboardHasText(copy.changeCount)
+            return .applied(
+                copiedToClipboard: stillOwned,
+                clipboardWriteFailed: false,
+                clipboardPreservedExternalCopy: !stillOwned
+            )
+        }
+        guard io.clipboardChangeCount() == expectedClipboardChangeCount else {
+            return .applied(
+                copiedToClipboard: false,
+                clipboardWriteFailed: false,
+                clipboardPreservedExternalCopy: true
+            )
+        }
+        let copy = TextInserter.copyTextOnce(replacement)
+        guard copy.success else {
+            return .applied(
+                copiedToClipboard: false,
+                clipboardWriteFailed: true,
+                clipboardPreservedExternalCopy: false
+            )
+        }
+        let stillOwned = TextInserter.clipboardHasText(copy.changeCount)
+        return .applied(
+            copiedToClipboard: stillOwned,
+            clipboardWriteFailed: false,
+            clipboardPreservedExternalCopy: !stillOwned
+        )
+    }
+
+    private static func safeUnicodeChunks(for text: String) -> [String]? {
+        guard !text.isEmpty, text.utf16.count <= 200 else { return nil }
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || v == 0x2028 || v == 0x2029 || v == 0xFFFC {
+                return nil
+            }
+        }
+        var chunks: [String] = []
+        var current = ""
+        var currentLen = 0
+        for character in text {
+            let charLen = character.utf16.count
+            guard charLen <= 16 else { return nil }
+            if currentLen + charLen > 16, !current.isEmpty {
+                chunks.append(current)
+                current = ""
+                currentLen = 0
+            }
+            current.append(character)
+            currentLen += charLen
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks.isEmpty ? nil : chunks
     }
 
     private func sameField() -> Bool {
@@ -211,9 +398,7 @@ struct DraftField {
     }
 
     private func select(_ range: CFRange) -> Bool {
-        var range = range
-        guard let value = AXValueCreate(.cfRange, &range) else { return false }
-        return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
+        io.setSelectedRange(element, range)
     }
 
     // MARK: - Inspection
@@ -517,6 +702,52 @@ struct DraftField {
         var selectedRange: (AXUIElement) -> ReadResult<CFRange>
         var attributedString: (AXUIElement, CFRange) -> ReadResult<NSAttributedString>
         var setValue: (AXUIElement, String) -> Bool
+        var isSelectedTextSettable: (AXUIElement) -> Bool = { element in
+            var writable: DarwinBoolean = false
+            return AXUIElementIsAttributeSettable(
+                element,
+                kAXSelectedTextAttribute as CFString,
+                &writable
+            ) == .success && writable.boolValue
+        }
+        var setSelectedText: (AXUIElement, String) -> Bool = { element, newText in
+            AXUIElementSetAttributeValue(
+                element,
+                kAXSelectedTextAttribute as CFString,
+                newText as CFString
+            ) == .success
+        }
+        var setSelectedRange: (AXUIElement, CFRange) -> Bool = { element, range in
+            var mutable = range
+            guard let value = AXValueCreate(.cfRange, &mutable) else { return false }
+            return AXUIElementSetAttributeValue(
+                element,
+                kAXSelectedTextRangeAttribute as CFString,
+                value
+            ) == .success
+        }
+        var clipboardChangeCount: () -> Int = { NSPasteboard.general.changeCount }
+        var typeUnicodeChunk: (String, pid_t) -> Bool = { chunk, pid in
+            guard let source = CGEventSource(stateID: .hidSystemState)
+                ?? CGEventSource(stateID: .combinedSessionState),
+                  let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                return false
+            }
+            let utf16 = Array(chunk.utf16)
+            down.flags = []
+            up.flags = []
+            utf16.withUnsafeBufferPointer { buffer in
+                down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+                up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+            }
+            // Target the verified PID directly so a racing focus change cannot deliver into another app.
+            down.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.002)
+            up.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.002)
+            return true
+        }
 
         static let live = IO(
             isTrusted: { AXIsProcessTrusted() },

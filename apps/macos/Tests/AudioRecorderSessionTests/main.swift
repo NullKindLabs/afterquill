@@ -1,0 +1,1386 @@
+import Dispatch
+import Foundation
+
+private enum Tally {
+    static let lock = NSLock()
+    static nonisolated(unsafe) var passed = 0
+    static nonisolated(unsafe) var failed = 0
+
+    static func record(_ condition: Bool, _ message: String, line: Int) {
+        lock.lock()
+        if condition {
+            passed += 1
+        } else {
+            failed += 1
+            print("FAIL [line \(line)]: \(message)")
+        }
+        lock.unlock()
+    }
+}
+
+private func expect(_ condition: Bool, _ message: String, line: Int = #line) {
+    Tally.record(condition, message, line: line)
+}
+
+private final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
+// MARK: - Deterministic virtual clock & scheduler
+
+private final class FakeClock: AudioCaptureClock, @unchecked Sendable {
+    private let state = Locked<TimeInterval>(100.0)
+
+    func now() -> TimeInterval {
+        state.withLock { $0 }
+    }
+
+    func advance(by delta: TimeInterval) {
+        state.withLock { $0 += delta }
+    }
+}
+
+private final class FakeCancellable: AudioCaptureCancellable, @unchecked Sendable {
+    private let cancelled = Locked<Bool>(false)
+
+    var isCancelled: Bool {
+        cancelled.withLock { $0 }
+    }
+
+    func cancel() {
+        cancelled.withLock { $0 = true }
+    }
+}
+
+private final class FakeScheduler: AudioCaptureScheduler, @unchecked Sendable {
+    struct Entry: Sendable {
+        let fireAt: TimeInterval
+        let sequence: UInt64
+        let token: FakeCancellable
+        let action: @Sendable () -> Void
+    }
+
+    private let clock: FakeClock
+    private let state = Locked<(nextSeq: UInt64, entries: [Entry])>((0, []))
+
+    init(clock: FakeClock) {
+        self.clock = clock
+    }
+
+    @discardableResult
+    func schedule(after delay: TimeInterval, _ action: @escaping @Sendable () -> Void) -> any AudioCaptureCancellable {
+        let token = FakeCancellable()
+        let fireAt = clock.now() + max(0, delay)
+        state.withLock { s in
+            s.nextSeq += 1
+            s.entries.append(Entry(fireAt: fireAt, sequence: s.nextSeq, token: token, action: action))
+        }
+        return token
+    }
+
+    var pendingCount: Int {
+        state.withLock { s in
+            s.entries.filter { !$0.token.isCancelled }.count
+        }
+    }
+
+    func runReady() {
+        while true {
+            let now = clock.now()
+            let next: Entry? = state.withLock { s in
+                let ready = s.entries
+                    .enumerated()
+                    .filter { !$0.element.token.isCancelled && $0.element.fireAt <= now + 1e-9 }
+                    .min { lhs, rhs in
+                        if lhs.element.fireAt != rhs.element.fireAt {
+                            return lhs.element.fireAt < rhs.element.fireAt
+                        }
+                        return lhs.element.sequence < rhs.element.sequence
+                    }
+                guard let chosen = ready else { return nil }
+                s.entries.remove(at: chosen.offset)
+                return chosen.element
+            }
+            guard let entry = next else { break }
+            if !entry.token.isCancelled {
+                entry.action()
+            }
+        }
+    }
+
+    func advance(by delta: TimeInterval) {
+        let target = clock.now() + delta
+        while true {
+            let nextTime: TimeInterval? = state.withLock { s in
+                s.entries
+                    .filter { !$0.token.isCancelled && $0.fireAt <= target + 1e-9 }
+                    .map(\.fireAt)
+                    .min()
+            }
+            guard let fireAt = nextTime else { break }
+            let current = clock.now()
+            if fireAt > current {
+                clock.advance(by: fireAt - current)
+            }
+            runReady()
+        }
+        let current = clock.now()
+        if target > current {
+            clock.advance(by: target - current)
+        }
+        runReady()
+    }
+
+    /// Fires a copy of the first uncancelled entry even if it was already cancelled in the controller,
+    /// simulating a timer callback racing with cancellation.
+    func captureFirstPendingAction() -> (@Sendable () -> Void)? {
+        state.withLock { s in
+            s.entries.first { !$0.token.isCancelled }?.action
+        }
+    }
+}
+
+// MARK: - Fake Audio Backend & Engine
+
+private final class FakeAudioEngine: AudioCaptureEngine, @unchecked Sendable {
+    struct Metrics: Equatable, Sendable {
+        var registerObserverCalls = 0
+        var removeObserverCalls = 0
+        var applyDeviceCalls: [UInt32] = []
+        var installTapCalls = 0
+        var removeTapCalls = 0
+        var activeTaps = 0
+        var maxActiveTaps = 0
+        var prepareCalls = 0
+        var startCalls = 0
+        var stopCalls = 0
+    }
+
+    private let backend: FakeAudioBackend
+    let engineNumber: Int
+    private let state: Locked<EngineState>
+
+    private struct EngineState: Sendable {
+        var metrics = Metrics()
+        var configHandler: (@Sendable () -> Void)?
+        var bufferHandler: (@Sendable ([Float], AudioStreamSpec) -> Void)?
+        var running = false
+        var effectiveDeviceID: UInt32?
+        var effectiveTransport: AudioInputTransport
+        var format: AudioStreamSpec?
+        var applyStatus: Int32
+        var effectiveDeviceAfterApply: UInt32?
+        var installTapError: Error?
+        var startError: Error?
+        var startHook: (@Sendable (FakeAudioEngine) -> Void)?
+        var stopHook: (@Sendable (FakeAudioEngine) -> Void)?
+        var autoEmitBufferOnStart: ([Float], AudioStreamSpec)?
+        var isCountedActive = false
+    }
+
+    init(
+        backend: FakeAudioBackend,
+        engineNumber: Int,
+        defaultDevice: AudioResolvedDevice?,
+        format: AudioStreamSpec?,
+        applyStatus: Int32 = 0,
+        effectiveDeviceAfterApply: UInt32? = nil,
+        installTapError: Error? = nil,
+        startError: Error? = nil,
+        startHook: (@Sendable (FakeAudioEngine) -> Void)? = nil,
+        stopHook: (@Sendable (FakeAudioEngine) -> Void)? = nil,
+        autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil
+    ) {
+        self.backend = backend
+        self.engineNumber = engineNumber
+        self.state = Locked(EngineState(
+            effectiveDeviceID: defaultDevice?.deviceID,
+            effectiveTransport: defaultDevice?.transport ?? .unknown,
+            format: format,
+            applyStatus: applyStatus,
+            effectiveDeviceAfterApply: effectiveDeviceAfterApply,
+            installTapError: installTapError,
+            startError: startError,
+            startHook: startHook,
+            stopHook: stopHook,
+            autoEmitBufferOnStart: autoEmitBufferOnStart
+        ))
+    }
+
+    var metrics: Metrics {
+        state.withLock { $0.metrics }
+    }
+
+    var running: Bool {
+        get { state.withLock { $0.running } }
+        set { state.withLock { $0.running = newValue } }
+    }
+
+    func setFormat(_ spec: AudioStreamSpec?) {
+        state.withLock { $0.format = spec }
+    }
+
+    func setEffectiveDevice(id: UInt32?, transport: AudioInputTransport) {
+        state.withLock {
+            $0.effectiveDeviceID = id
+            $0.effectiveTransport = transport
+        }
+    }
+
+    func setApplyOverride(status: Int32, effectiveDeviceAfterApply: UInt32? = nil) {
+        state.withLock {
+            $0.applyStatus = status
+            $0.effectiveDeviceAfterApply = effectiveDeviceAfterApply
+        }
+    }
+
+    func setStartError(_ error: Error?) {
+        state.withLock { $0.startError = error }
+    }
+
+    func setInstallTapError(_ error: Error?) {
+        state.withLock { $0.installTapError = error }
+    }
+
+    func setConfigurationChangeHandler(_ handler: @escaping @Sendable () -> Void) {
+        state.withLock { s in
+            s.metrics.registerObserverCalls += 1
+            s.configHandler = handler
+        }
+    }
+
+    func removeConfigurationChangeHandler() {
+        state.withLock { s in
+            if s.configHandler != nil {
+                s.metrics.removeObserverCalls += 1
+                s.configHandler = nil
+            }
+        }
+    }
+
+    func applyInputDevice(deviceID: UInt32) -> Int32 {
+        return state.withLock { s in
+            s.metrics.applyDeviceCalls.append(deviceID)
+            guard s.applyStatus == 0 else { return s.applyStatus }
+            let boundID = s.effectiveDeviceAfterApply ?? deviceID
+            s.effectiveDeviceID = boundID
+            s.effectiveTransport = backend.transportWithoutEnumerating(for: boundID)
+            return 0
+        }
+    }
+
+    func effectiveInputDeviceID() -> UInt32? {
+        state.withLock { $0.effectiveDeviceID }
+    }
+
+    func effectiveInputTransport() -> AudioInputTransport {
+        state.withLock { $0.effectiveTransport }
+    }
+
+    func inputFormat() -> AudioStreamSpec? {
+        state.withLock { $0.format }
+    }
+
+    func isRunning() -> Bool {
+        state.withLock { $0.running }
+    }
+
+    func installTap(
+        format: AudioStreamSpec,
+        bufferHandler: @escaping @Sendable ([Float], AudioStreamSpec) -> Void
+    ) throws {
+        let err = state.withLock { s -> Error? in
+            if let err = s.installTapError {
+                return err
+            }
+            s.metrics.installTapCalls += 1
+            s.metrics.activeTaps += 1
+            s.metrics.maxActiveTaps = max(s.metrics.maxActiveTaps, s.metrics.activeTaps)
+            s.bufferHandler = bufferHandler
+            return nil
+        }
+        if let err { throw err }
+    }
+
+    func removeTap() {
+        state.withLock { s in
+            if s.bufferHandler != nil {
+                s.metrics.removeTapCalls += 1
+                s.metrics.activeTaps = max(0, s.metrics.activeTaps - 1)
+                s.bufferHandler = nil
+            }
+        }
+    }
+
+    func prepare() {
+        state.withLock { $0.metrics.prepareCalls += 1 }
+    }
+
+    func start() throws {
+        let (hook, err, autoBuffer) = state.withLock { s -> ((@Sendable (FakeAudioEngine) -> Void)?, Error?, ([Float], AudioStreamSpec)?) in
+            s.metrics.startCalls += 1
+            return (s.startHook, s.startError, s.autoEmitBufferOnStart)
+        }
+        hook?(self)
+        if let err { throw err }
+        let shouldMarkActive = state.withLock { s -> Bool in
+            s.running = true
+            if !s.isCountedActive {
+                s.isCountedActive = true
+                return true
+            }
+            return false
+        }
+        if shouldMarkActive {
+            backend.markEngineActive()
+        }
+        if let (samples, format) = autoBuffer {
+            emitBuffer(samples, format: format)
+        }
+    }
+
+    func stop() {
+        let (hook, wasActive) = state.withLock { s -> ((@Sendable (FakeAudioEngine) -> Void)?, Bool) in
+            s.metrics.stopCalls += 1
+            s.running = false
+            let was = s.isCountedActive
+            s.isCountedActive = false
+            return (s.stopHook, was)
+        }
+        if wasActive {
+            backend.markEngineInactive()
+        }
+        hook?(self)
+    }
+
+    func emitConfigChange() {
+        let handler = state.withLock { $0.configHandler }
+        handler?()
+    }
+
+    func captureConfigHandler() -> (@Sendable () -> Void)? {
+        state.withLock { $0.configHandler }
+    }
+
+    func emitBuffer(_ samples: [Float], format: AudioStreamSpec = AudioStreamSpec(sampleRate: 16_000, channelCount: 1)) {
+        let handler = state.withLock { $0.bufferHandler }
+        handler?(samples, format)
+    }
+
+    func captureBufferHandler() -> (@Sendable ([Float], AudioStreamSpec) -> Void)? {
+        state.withLock { $0.bufferHandler }
+    }
+}
+
+private final class FakeAudioBackend: AudioCaptureBackend, @unchecked Sendable {
+    struct Behavior: Sendable {
+        var format: AudioStreamSpec? = AudioStreamSpec(sampleRate: 16_000, channelCount: 1)
+        var applyStatus: Int32 = 0
+        var effectiveDeviceAfterApply: UInt32? = nil
+        var installTapError: Error? = nil
+        var startError: Error? = nil
+        var startHook: (@Sendable (FakeAudioEngine) -> Void)? = nil
+        var stopHook: (@Sendable (FakeAudioEngine) -> Void)? = nil
+        var autoEmitBufferOnStart: ([Float], AudioStreamSpec)? = nil
+    }
+
+    private struct BackendState: Sendable {
+        var devices: [String: AudioResolvedDevice] = [:]
+        var defaultUID: String?
+        var createdEngines: [FakeAudioEngine] = []
+        var activeEngines = 0
+        var maxConcurrentEngines = 0
+        var nextBehavior: [Behavior] = []
+        var defaultBehavior = Behavior()
+        var availableDevicesCalls = 0
+        var availableDevicesHook: (@Sendable () -> Void)? = nil
+    }
+
+    private let state = Locked(BackendState())
+
+    func configureDevices(_ devices: [(uid: String, device: AudioResolvedDevice)], defaultUID: String?) {
+        state.withLock { s in
+            s.devices = Dictionary(uniqueKeysWithValues: devices.map { ($0.uid, $0.device) })
+            s.defaultUID = defaultUID
+        }
+    }
+
+    func enqueueBehavior(_ behavior: Behavior) {
+        state.withLock { $0.nextBehavior.append(behavior) }
+    }
+
+    func setDefaultBehavior(_ behavior: Behavior) {
+        state.withLock { $0.defaultBehavior = behavior }
+    }
+
+    var createdEngines: [FakeAudioEngine] {
+        state.withLock { $0.createdEngines }
+    }
+
+    var activeEngines: Int {
+        state.withLock { $0.activeEngines }
+    }
+
+    var maxConcurrentEngines: Int {
+        state.withLock { $0.maxConcurrentEngines }
+    }
+
+    func markEngineActive() {
+        state.withLock { s in
+            s.activeEngines += 1
+            s.maxConcurrentEngines = max(s.maxConcurrentEngines, s.activeEngines)
+        }
+    }
+
+    func markEngineInactive() {
+        state.withLock { s in
+            s.activeEngines = max(0, s.activeEngines - 1)
+        }
+    }
+
+    func setAvailableDevicesHook(_ hook: (@Sendable () -> Void)?) {
+        state.withLock { $0.availableDevicesHook = hook }
+    }
+
+    var availableDevicesCalls: Int {
+        state.withLock { $0.availableDevicesCalls }
+    }
+
+    func transportWithoutEnumerating(for deviceID: UInt32) -> AudioInputTransport {
+        state.withLock { s in
+            s.devices.values.first(where: { $0.deviceID == deviceID })?.transport ?? .unknown
+        }
+    }
+
+    func availableDevices() -> [AudioResolvedDevice] {
+        let (hook, devices) = state.withLock { s -> ((@Sendable () -> Void)?, [AudioResolvedDevice]) in
+            s.availableDevicesCalls += 1
+            return (s.availableDevicesHook, Array(s.devices.values))
+        }
+        hook?()
+        return devices
+    }
+
+    func defaultInputDevice() -> AudioResolvedDevice? {
+        state.withLock { s in
+            guard let uid = s.defaultUID else { return nil }
+            return s.devices[uid]
+        }
+    }
+
+    func resolveDevice(uid: String) -> AudioResolvedDevice? {
+        state.withLock { $0.devices[uid] }
+    }
+
+    func makeEngine() -> any AudioCaptureEngine {
+        let def = defaultInputDevice()
+        return state.withLock { s in
+            let behavior = s.nextBehavior.isEmpty ? s.defaultBehavior : s.nextBehavior.removeFirst()
+            let engine = FakeAudioEngine(
+                backend: self,
+                engineNumber: s.createdEngines.count + 1,
+                defaultDevice: def,
+                format: behavior.format,
+                applyStatus: behavior.applyStatus,
+                effectiveDeviceAfterApply: behavior.effectiveDeviceAfterApply,
+                installTapError: behavior.installTapError,
+                startError: behavior.startError,
+                startHook: behavior.startHook,
+                stopHook: behavior.stopHook,
+                autoEmitBufferOnStart: behavior.autoEmitBufferOnStart
+            )
+            s.createdEngines.append(engine)
+            return engine
+        }
+    }
+}
+
+private let builtInMic = AudioResolvedDevice(deviceID: 10, transport: .builtIn, hasInputChannels: true, isDefaultInput: false)
+private let budsMic = AudioResolvedDevice(deviceID: 20, transport: .bluetooth, hasInputChannels: true, isDefaultInput: true)
+private let outputOnly = AudioResolvedDevice(deviceID: 30, transport: .usb, hasInputChannels: false, isDefaultInput: false)
+private let stdFormat = AudioStreamSpec(sampleRate: 16_000, channelCount: 1)
+private let widebandFormat = AudioStreamSpec(sampleRate: 48_000, channelCount: 1)
+
+private struct Harness {
+    let clock: FakeClock
+    let scheduler: FakeScheduler
+    let backend: FakeAudioBackend
+    let controller: AudioCaptureSessionController
+    let events: Locked<[AudioCaptureEvent]>
+
+    init(config: AudioCaptureConfig = AudioCaptureConfig()) {
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let backend = FakeAudioBackend()
+        backend.configureDevices([("builtin", builtInMic), ("buds", budsMic), ("out-only", outputOnly)], defaultUID: "buds")
+        let events = Locked<[AudioCaptureEvent]>([])
+        let controller = AudioCaptureSessionController(
+            backend: backend,
+            config: config,
+            clock: clock,
+            lifecycleScheduler: scheduler,
+            deadlineScheduler: scheduler,
+            eventDispatcher: { block in block() }
+        )
+        controller.onSessionEvent = { event in
+            // Calling snapshot inside the callback verifies no lock recursion / deadlock.
+            _ = controller.snapshot()
+            events.withLock { $0.append(event) }
+        }
+        self.clock = clock
+        self.scheduler = scheduler
+        self.backend = backend
+        self.controller = controller
+        self.events = events
+    }
+
+    func assertCleanTeardown(line: Int = #line) {
+        expect(backend.activeEngines == 0, "Expected 0 active engines when idle, got \(backend.activeEngines)", line: line)
+        expect(backend.maxConcurrentEngines <= 1, "Expected <= 1 concurrent engine, got \(backend.maxConcurrentEngines)", line: line)
+        for engine in backend.createdEngines {
+            let m = engine.metrics
+            expect(m.maxActiveTaps <= 1, "Engine \(engine.engineNumber) had >1 active taps (\(m.maxActiveTaps))", line: line)
+            expect(m.installTapCalls == m.removeTapCalls, "Engine \(engine.engineNumber) tap install/remove mismatch (\(m.installTapCalls) vs \(m.removeTapCalls))", line: line)
+            expect(m.registerObserverCalls == m.removeObserverCalls, "Engine \(engine.engineNumber) observer register/remove mismatch (\(m.registerObserverCalls) vs \(m.removeObserverCalls))", line: line)
+        }
+    }
+}
+
+private func isTerminal(_ event: AudioCaptureEvent) -> Bool {
+    switch event {
+    case .finished, .interrupted, .failed, .cancelled: return true
+    case .starting, .firstBuffer, .recovering, .recovered, .maxDurationReached: return false
+    }
+}
+
+private func sessionID(of event: AudioCaptureEvent) -> UInt64 {
+    switch event {
+    case .starting(let id, _, _, _): return id
+    case .firstBuffer(let id, _, _, _, _, _): return id
+    case .recovering(let id, _, _, _): return id
+    case .recovered(let id, _, _, _): return id
+    case .maxDurationReached(let id, _): return id
+    case .interrupted(let id, _, _, _, _): return id
+    case .finished(let result): return result.sessionID
+    case .failed(let id, _, _): return id
+    case .cancelled(let id, _, _): return id
+    }
+}
+
+// 1. Hold flow: starting -> silent first valid buffer -> listening -> additional buffers -> finish once.
+do {
+    let h = Harness()
+    let handle = h.controller.startSession(gestureID: "g-1", requestedUID: nil)
+    expect(h.controller.snapshot().phase == .starting, "Immediately enters starting phase")
+    expect(h.controller.isRecording(), "isRecording is true while starting")
+    h.scheduler.runReady()
+    expect(h.backend.createdEngines.count == 1, "One engine created")
+    let engine = h.backend.createdEngines[0]
+    expect(h.controller.snapshot().phase == .starting, "Still starting before first buffer arrives")
+
+    // Invalid buffers must NOT transition to listening.
+    engine.emitBuffer([], format: stdFormat)
+    engine.emitBuffer([0.1, 0.2], format: AudioStreamSpec(sampleRate: 0, channelCount: 1))
+    engine.emitBuffer([0.1, 0.2], format: AudioStreamSpec(sampleRate: .nan, channelCount: 1))
+    engine.emitBuffer([0.1, 0.2], format: AudioStreamSpec(sampleRate: .infinity, channelCount: 1))
+    engine.emitBuffer([0.1, 0.2], format: AudioStreamSpec(sampleRate: 16_000, channelCount: 0))
+    expect(h.controller.snapshot().phase == .starting, "Invalid buffers keep phase starting")
+    expect(h.controller.snapshot().frameCount == 0, "Invalid buffers append zero frames")
+
+    // First valid buffer is pure silence — must still transition and retain samples.
+    let silence = [Float](repeating: 0, count: 320)
+    engine.emitBuffer(silence, format: stdFormat)
+    expect(h.controller.snapshot().phase == .listening, "Silent valid buffer transitions to listening")
+    expect(h.controller.snapshot().hasReceivedBuffer, "hasReceivedBuffer set on first buffer")
+    expect(h.controller.snapshot().frameCount == 320, "Silent first buffer is retained")
+
+    engine.emitBuffer([0.1, 0.2, 0.3], format: stdFormat)
+    expect(h.controller.snapshot().frameCount == 323, "Subsequent buffer appended")
+
+    let outcome = h.controller.stopSession(waitForTeardown: true)
+    h.scheduler.runReady()
+    if case .finished(let result)? = outcome {
+        expect(result.sessionID == handle.sessionID, "Outcome carries sessionID")
+        expect(result.frameCount == 323 && result.samples.count == 323, "Result keeps silent prefix + speech")
+        expect(result.samples[0] == 0 && result.samples[320] == 0.1, "Sample order preserved")
+        expect(result.hasUsableAudio, "Result reports usable audio")
+    } else {
+        expect(false, "Expected finished outcome, got \(String(describing: outcome))")
+    }
+    expect(h.controller.stopSession(waitForTeardown: true) == nil, "Second stop is a no-op")
+    let evs = h.events.withLock { $0 }
+    expect(evs.count == 3, "Expected starting, firstBuffer, finished; got \(evs.count)")
+    if case .starting(let id, let gid, let req, _)? = evs.first {
+        expect(id == handle.sessionID && gid == "g-1" && req == .systemDefault, "Starting event payload")
+    } else {
+        expect(false, "Missing starting event")
+    }
+    if evs.count == 3, case .firstBuffer(let id, let gid, let act, let fmt, let fc, _) = evs[1] {
+        expect(id == handle.sessionID && gid == "g-1" && act == .bluetooth && fmt == stdFormat && fc == 320, "First buffer payload")
+    } else {
+        expect(false, "Missing firstBuffer event")
+    }
+    expect(evs.filter(isTerminal).count == 1, "Exactly one terminal event")
+    h.assertCleanTeardown()
+}
+
+// 2. Release during startup cancels cleanly with zero frames.
+do {
+    let h = Harness()
+    let handle = h.controller.startSession(gestureID: "g-release", requestedUID: nil)
+    h.scheduler.runReady()
+    let outcome = h.controller.stopSession(reason: .releasedDuringStartup, waitForTeardown: true)
+    h.scheduler.advance(by: 10.0) // Deadline must not fire after cancel.
+    if case .cancelled(let id, let reason, let diag)? = outcome {
+        expect(id == handle.sessionID && reason == .releasedDuringStartup && diag.frameCount == 0, "Cancelled during startup")
+    } else {
+        expect(false, "Expected cancelled(.releasedDuringStartup), got \(String(describing: outcome))")
+    }
+    let evs = h.events.withLock { $0 }
+    expect(evs.filter(isTerminal).count == 1, "Single terminal event on release during startup")
+    expect(h.controller.audio(from: 0).isEmpty, "Zero retained frames after release during startup")
+    h.assertCleanTeardown()
+}
+
+// 3. Escape always cancels in starting, listening, and recovering.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "esc-1", requestedUID: nil)
+    h.scheduler.runReady()
+    let c1 = h.controller.cancelSession(waitForTeardown: true)
+    if case .cancelled(_, .cancelled, _)? = c1 {} else { expect(false, "Escape cancels in starting") }
+
+    _ = h.controller.startSession(gestureID: "esc-2", requestedUID: nil)
+    h.scheduler.runReady()
+    h.backend.createdEngines.last!.emitBuffer([0.2, 0.3], format: stdFormat)
+    let c2 = h.controller.cancelSession(waitForTeardown: true)
+    if case .cancelled(_, .cancelled, _)? = c2 {} else { expect(false, "Escape cancels in listening") }
+    expect(h.controller.audio(from: 0).isEmpty, "Cancel discards samples")
+
+    _ = h.controller.startSession(gestureID: "esc-3", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng3 = h.backend.createdEngines.last!
+    eng3.emitBuffer([0.4, 0.5], format: stdFormat)
+    eng3.running = false
+    eng3.emitConfigChange()
+    h.scheduler.advance(by: 0.15)
+    let c3 = h.controller.cancelSession(waitForTeardown: true)
+    if case .cancelled(_, .cancelled, _)? = c3 {} else { expect(false, "Escape cancels in recovering") }
+    h.scheduler.advance(by: 10.0)
+    expect(h.backend.createdEngines.count == 3, "No extra engine after cancel during recovery")
+    h.assertCleanTeardown()
+}
+
+// 4. Duplicate configuration notifications coalesce; healthy stream does NOT restart.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "dup-cfg", requestedUID: nil)
+    h.scheduler.runReady()
+    let engine = h.backend.createdEngines[0]
+    engine.emitBuffer([0.1, 0.2], format: stdFormat)
+
+    engine.emitConfigChange()
+    h.scheduler.advance(by: 0.10)
+    // Second config change resets 150 ms stability debounce.
+    engine.emitConfigChange()
+    h.scheduler.advance(by: 0.10)
+    expect(h.controller.snapshot().phase == .listening, "Still listening during coalesced debounce")
+    h.scheduler.advance(by: 0.06)
+    expect(engine.metrics.installTapCalls == 1 && engine.metrics.startCalls == 1, "Healthy stream did not restart on duplicate config notifications")
+    expect(h.controller.snapshot().retryCount == 0, "Zero retries on healthy stream")
+
+    _ = h.controller.stopSession(waitForTeardown: true)
+    h.assertCleanTeardown()
+}
+
+// 5. Old callbacks after a new session starts cannot affect the new session.
+do {
+    let h = Harness()
+    let s1 = h.controller.startSession(gestureID: "s1", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng1 = h.backend.createdEngines[0]
+    let staleBuf = eng1.captureBufferHandler()
+    let staleCfg = eng1.captureConfigHandler()
+    eng1.emitBuffer([0.1, 0.1], format: stdFormat)
+    eng1.emitConfigChange()
+    eng1.emitConfigChange()
+    let staleTimer = h.scheduler.captureFirstPendingAction()
+    _ = h.controller.stopSession(waitForTeardown: true)
+
+    let s2 = h.controller.startSession(gestureID: "s2", requestedUID: "builtin")
+    h.scheduler.runReady()
+    let eng2 = h.backend.createdEngines[1]
+
+    // Fire EVERY stale callback from session 1.
+    staleBuf?([0.9, 0.9, 0.9], stdFormat)
+    staleCfg?()
+    staleCfg?()
+    staleTimer?()
+    h.scheduler.advance(by: 0.20)
+
+    expect(h.controller.snapshot().sessionID == s2.sessionID, "Session 2 remains active")
+    expect(h.controller.snapshot().phase == .starting, "Stale buffer did not transition session 2 to listening")
+    expect(h.controller.snapshot().frameCount == 0, "Stale buffer did not pollute session 2")
+    expect(eng2.running, "Stale callbacks did not stop session 2 engine")
+    expect(eng2.metrics.installTapCalls == 1 && eng2.metrics.startCalls == 1, "Stale callbacks did not restart session 2")
+
+    eng2.emitBuffer([0.2, 0.3], format: widebandFormat)
+    let out2 = h.controller.stopSession(waitForTeardown: true)
+    if case .finished(let r)? = out2 {
+        expect(r.sessionID == s2.sessionID && r.samples == [0.2, 0.3], "Session 2 output clean")
+    } else {
+        expect(false, "Session 2 expected finished")
+    }
+    let s1Events = h.events.withLock { $0.filter { sessionID(of: $0) == s1.sessionID } }
+    let s2Events = h.events.withLock { $0.filter { sessionID(of: $0) == s2.sessionID } }
+    expect(s1Events.filter(isTerminal).count == 1 && s2Events.filter(isTerminal).count == 1, "One terminal event per session")
+    h.assertCleanTeardown()
+}
+
+// 6. Start deadline expires while device setup is blocked; late success ignored; no overlapping engines.
+do {
+    let h = Harness()
+    let startEntered = Locked(false)
+    var releaseBlocked: (() -> Void)?
+    let sem = DispatchSemaphore(value: 0)
+    h.backend.enqueueBehavior(.init(startHook: { _ in
+        startEntered.withLock { $0 = true }
+        sem.wait()
+    }))
+
+    let lifecycleQ = DispatchQueue(label: "test.blocked.lifecycle")
+    let deadlineQ = DispatchQueue(label: "test.blocked.deadline")
+    let clock = SystemAudioCaptureClock()
+    var cfg = AudioCaptureConfig()
+    cfg.startDeadlineSeconds = 0.15
+    let blockedBackend = FakeAudioBackend()
+    blockedBackend.configureDevices([("builtin", builtInMic), ("buds", budsMic)], defaultUID: "buds")
+    let blockedGate = DispatchSemaphore(value: 0)
+    let enteredStart = DispatchSemaphore(value: 0)
+    let lateReturned = DispatchSemaphore(value: 0)
+    blockedBackend.enqueueBehavior(.init(startHook: { _ in
+        enteredStart.signal()
+        blockedGate.wait()
+    }, stopHook: { eng in
+        if eng.engineNumber == 1 {
+            lateReturned.signal()
+        }
+    }))
+
+    let realEvents = Locked<[AudioCaptureEvent]>([])
+    let realController = AudioCaptureSessionController(
+        backend: blockedBackend,
+        config: cfg,
+        clock: clock,
+        lifecycleScheduler: DispatchAudioCaptureScheduler(queue: lifecycleQ),
+        deadlineScheduler: DispatchAudioCaptureScheduler(queue: deadlineQ),
+        eventDispatcher: { block in block() }
+    )
+    let s1FailedAt = DispatchSemaphore(value: 0)
+    realController.onSessionEvent = { ev in
+        realEvents.withLock { $0.append(ev) }
+        if case .failed(let id, let failure, _) = ev, id == 1, failure.reason == .startDeadlineExpired {
+            s1FailedAt.signal()
+        }
+    }
+
+    let s1 = realController.startSession(gestureID: "blocked-1", requestedUID: nil)
+    expect(enteredStart.wait(timeout: .now() + 2.0) == .success, "Session 1 entered blocked start()")
+    expect(s1FailedAt.wait(timeout: .now() + 2.0) == .success, "Deadline fired immediately even while lifecycleQueue was blocked")
+    expect(realController.snapshot().isEngineInFlight, "engineInFlight stays true until blocked call returns")
+
+    // Start session 2 while session 1 is STILL blocked! Must NOT open a second engine.
+    let s2 = realController.startSession(gestureID: "blocked-2", requestedUID: "builtin")
+    usleep(30_000)
+    expect(blockedBackend.createdEngines.count == 1, "No overlapping engine created while session 1 is blocked")
+
+    // Unblock session 1 — it succeeds late, must be ignored and torn down, then session 2 starts.
+    releaseBlocked = { blockedGate.signal() }
+    releaseBlocked?()
+    expect(lateReturned.wait(timeout: .now() + 2.0) == .success, "Late session 1 engine was torn down")
+
+    // Wait for session 2 engine to start.
+    var s2Started = false
+    for _ in 0..<100 {
+        if blockedBackend.createdEngines.count == 2 && blockedBackend.createdEngines[1].running {
+            s2Started = true
+            break
+        }
+        usleep(10_000)
+    }
+    expect(s2Started, "Session 2 started cleanly after session 1 drained")
+    expect(blockedBackend.maxConcurrentEngines <= 1, "Zero overlapping active engines")
+    blockedBackend.createdEngines[1].emitBuffer([0.5, 0.6], format: stdFormat)
+    let out2 = realController.stopSession(waitForTeardown: true)
+    if case .finished(let r)? = out2 {
+        expect(r.sessionID == s2.sessionID && r.samples == [0.5, 0.6] && r.actualTransport == .builtIn, "Session 2 succeeded cleanly")
+    } else {
+        expect(false, "Expected session 2 finished, got \(String(describing: out2))")
+    }
+    let s1Evs = realEvents.withLock { $0.filter { sessionID(of: $0) == s1.sessionID } }
+    expect(s1Evs.filter(isTerminal).count == 1, "Session 1 emitted exactly one terminal failure")
+    expect(blockedBackend.createdEngines[0].metrics.installTapCalls == blockedBackend.createdEngines[0].metrics.removeTapCalls, "Late engine tap removed once")
+    expect(blockedBackend.createdEngines[0].metrics.registerObserverCalls == blockedBackend.createdEngines[0].metrics.removeObserverCalls, "Late engine observer removed once")
+    expect(blockedBackend.activeEngines == 0, "No active engines remain")
+    _ = h
+    _ = startEntered
+    _ = sem
+}
+
+// 6b. Second session expiring while first engine is still stuck reports previousTeardownPending.
+do {
+    let lifecycleQ = DispatchQueue(label: "test.stuck2.lifecycle")
+    let deadlineQ = DispatchQueue(label: "test.stuck2.deadline")
+    var cfg = AudioCaptureConfig()
+    cfg.startDeadlineSeconds = 0.08
+    let backend = FakeAudioBackend()
+    backend.configureDevices([("builtin", builtInMic), ("buds", budsMic)], defaultUID: "buds")
+    let gate = DispatchSemaphore(value: 0)
+    let entered = DispatchSemaphore(value: 0)
+    backend.enqueueBehavior(.init(startHook: { _ in
+        entered.signal()
+        gate.wait()
+    }))
+    let controller = AudioCaptureSessionController(
+        backend: backend,
+        config: cfg,
+        clock: SystemAudioCaptureClock(),
+        lifecycleScheduler: DispatchAudioCaptureScheduler(queue: lifecycleQ),
+        deadlineScheduler: DispatchAudioCaptureScheduler(queue: deadlineQ),
+        eventDispatcher: { $0() }
+    )
+    let s1Done = DispatchSemaphore(value: 0)
+    let s2Done = DispatchSemaphore(value: 0)
+    let s2Reason = Locked<AudioCaptureFailureReason?>(nil)
+    controller.onSessionEvent = { ev in
+        if case .failed(let id, let f, _) = ev {
+            if id == 1 { s1Done.signal() }
+            if id == 2 {
+                s2Reason.withLock { $0 = f.reason }
+                s2Done.signal()
+            }
+        }
+    }
+    _ = controller.startSession(gestureID: "stuck-1", requestedUID: nil)
+    expect(entered.wait(timeout: .now() + 1.0) == .success, "Stuck-1 entered start")
+    expect(s1Done.wait(timeout: .now() + 1.0) == .success, "Stuck-1 timed out")
+    _ = controller.startSession(gestureID: "stuck-2", requestedUID: nil)
+    expect(s2Done.wait(timeout: .now() + 1.0) == .success, "Stuck-2 timed out cleanly")
+    expect(s2Reason.withLock { $0 } == .previousTeardownPending, "Stuck-2 reports previousTeardownPending")
+    expect(backend.createdEngines.count == 1, "Never opened a second engine while stuck")
+    gate.signal()
+    // Drain teardown on lifecycleQ.
+    let drained = DispatchSemaphore(value: 0)
+    lifecycleQ.async { drained.signal() }
+    expect(drained.wait(timeout: .now() + 1.0) == .success, "Teardown drained")
+    expect(backend.activeEngines == 0, "Zero active engines after drain")
+}
+
+// 7. Stop and recovery occur together: stop wins, finalize once, no new engine after stop.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "stop-race", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([0.1, 0.2, 0.3], format: stdFormat)
+    eng.running = false
+    eng.setStartError(NSError(domain: "HewnAudio", code: 5))
+    eng.emitConfigChange()
+    h.scheduler.advance(by: 0.15)
+    expect(h.controller.snapshot().phase == .recovering, "Session entered recovering with queued retry")
+    let startsBeforeStop = eng.metrics.startCalls
+    let outcome = h.controller.stopSession(waitForTeardown: true)
+    h.scheduler.advance(by: 10.0)
+    if case .finished(let result)? = outcome {
+        expect(result.samples == [0.1, 0.2, 0.3], "Stop wins and returns already-captured frames")
+    } else {
+        expect(false, "Expected finished when stopping during recovery")
+    }
+    expect(eng.metrics.startCalls == startsBeforeStop, "No restart after stop")
+    expect(h.backend.createdEngines.count == 1, "No new engine after stop")
+    expect(h.events.withLock { $0 }.filter(isTerminal).count == 1, "Finalized exactly once")
+    h.assertCleanTeardown()
+}
+
+// 8. Startup retries capped at maxRetries (2) = 3 total attempts; zero frames fails with suggestBuiltInMic.
+do {
+    let h = Harness()
+    h.backend.setDefaultBehavior(.init(startError: NSError(domain: "HewnAudio", code: 5, userInfo: [NSLocalizedDescriptionKey: "Format timeout"])))
+    let handle = h.controller.startSession(gestureID: "retry-fail", requestedUID: nil)
+    h.scheduler.runReady()
+    // Attempt 0 fails -> retry 1 at +0.2s -> retry 2 at +0.4s -> failed.
+    h.scheduler.advance(by: 0.19)
+    expect(h.controller.snapshot().phase == .starting, "Still retrying before 0.2s delay")
+    h.scheduler.advance(by: 0.50)
+    let evs = h.events.withLock { $0 }
+    if case .failed(let id, let failure, let diag)? = evs.last {
+        expect(id == handle.sessionID, "Failure has sessionID")
+        expect(failure.reason == .retriesExhausted, "Failure reason is retriesExhausted, got \(failure.reason)")
+        expect(failure.suggestBuiltInMic, "Suggests built-in mic when Bluetooth default failed")
+        expect(diag.frameCount == 0, "Zero frames recorded")
+        expect(diag.retryCount == 2, "At most 2 retries, got \(diag.retryCount)")
+        expect(diag.errorDomain == "HewnAudio" && diag.errorCode == 5, "Error domain/code captured")
+    } else {
+        expect(false, "Expected failed event, got \(String(describing: evs.last))")
+    }
+    expect(h.backend.createdEngines[0].metrics.startCalls == 3, "Initial + 2 retries = 3 start calls")
+    h.assertCleanTeardown()
+}
+
+// 9. Irrecoverable mid-capture drop (even well past startup deadline) preserves partial frames and emits .interrupted once.
+do {
+    let h = Harness()
+    let handle = h.controller.startSession(gestureID: "mid-drop", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([0.2, 0.4, 0.6], format: stdFormat)
+    // Advance past startup deadline (5s) so recovery must use recoveryDeadlineAt, not startup deadlineAt.
+    h.clock.advance(by: 10.0)
+    eng.emitBuffer([0.8], format: stdFormat)
+    eng.running = false
+    eng.setStartError(NSError(domain: "NSOSStatusErrorDomain", code: 35))
+    eng.emitConfigChange()
+    h.scheduler.advance(by: 1.0)
+    let evs = h.events.withLock { $0 }
+    if case .interrupted(let id, let failure, let partialCount, let partialSamples, let diag)? = evs.last {
+        expect(id == handle.sessionID, "Interrupted carries sessionID")
+        expect(partialCount == 4 && partialSamples == [0.2, 0.4, 0.6, 0.8], "Partial samples preserved without duplication")
+        expect(failure.suggestBuiltInMic, "Suggests built-in mic on Bluetooth interruption")
+        expect(diag.retryCount == 2, "Two recovery retries attempted after startup deadline")
+    } else {
+        expect(false, "Expected interrupted event, got \(String(describing: evs.last))")
+    }
+    expect(h.controller.stopSession(waitForTeardown: true) == nil, "Already finalized on interrupted")
+    expect(evs.filter(isTerminal).count == 1, "Single terminal interrupted event")
+    h.assertCleanTeardown()
+}
+
+// 9b. Recovery deadline expires while recovering with partial frames preserved.
+do {
+    var cfg = AudioCaptureConfig()
+    cfg.recoveryDeadlineSeconds = 0.5
+    cfg.retryDelaySeconds = 1.0
+    let h = Harness(config: cfg)
+    _ = h.controller.startSession(gestureID: "rec-deadline", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([0.1, 0.2], format: stdFormat)
+    eng.running = false
+    eng.setStartError(NSError(domain: "HewnAudio", code: 5))
+    eng.emitConfigChange()
+    h.scheduler.advance(by: 0.15) // enters recovering, retry queued at +1.0s
+    h.scheduler.advance(by: 0.50) // recovery deadline fires before retry
+    let evs = h.events.withLock { $0 }
+    if case .interrupted(_, let f, let count, let samples, _)? = evs.last {
+        expect(f.reason == .streamInterrupted && count == 2 && samples == [0.1, 0.2], "Recovery deadline interrupts with partial frames")
+    } else {
+        expect(false, "Expected interrupted(.streamInterrupted), got \(String(describing: evs.last))")
+    }
+    h.assertCleanTeardown()
+}
+
+// 10. Recoverable mid-capture route switch preserves frames, does not duplicate firstBuffer, resets budget after 3s steady audio.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "recover-ok", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([0.1, 0.2], format: stdFormat)
+
+    // First config change with new format.
+    eng.setFormat(widebandFormat)
+    eng.emitConfigChange()
+    h.scheduler.advance(by: 0.15)
+    expect(eng.metrics.installTapCalls == 2, "Reinstalled tap once on format change")
+    expect(eng.metrics.maxActiveTaps == 1, "Never had 2 active taps")
+    // Emit buffer after recovery — must NOT emit second firstBuffer.
+    eng.emitBuffer([0.3, 0.4], format: widebandFormat)
+    expect(h.controller.snapshot().phase == .listening, "Recovered to listening")
+    let evsMid = h.events.withLock { $0 }
+    expect(evsMid.filter { if case .firstBuffer = $0 { return true }; return false }.count == 1, "firstBuffer emitted exactly once")
+    expect(evsMid.filter { if case .recovered = $0 { return true }; return false }.count == 1, "recovered emitted")
+
+    // Advance >= 3s with healthy audio to reset retry budget, then drop again (2 more times).
+    h.clock.advance(by: 3.1)
+    eng.emitBuffer([0.5], format: widebandFormat)
+    expect(h.controller.snapshot().retryCount == 0, "Steady audio reset retry budget")
+
+    eng.setFormat(stdFormat)
+    eng.emitConfigChange()
+    h.scheduler.advance(by: 0.15)
+    eng.emitBuffer([0.6], format: stdFormat)
+
+    let out = h.controller.stopSession(waitForTeardown: true)
+    if case .finished(let r)? = out {
+        expect(r.samples == [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "No lost or duplicated samples across recoveries")
+        expect(r.diagnostics.formatChanges.count >= 2, "Recorded format changes")
+    } else {
+        expect(false, "Expected finished")
+    }
+    h.assertCleanTeardown()
+}
+
+// 11. Explicit device validation: no silent fallback!
+do {
+    // 11a. Unavailable explicit UID
+    let h1 = Harness()
+    _ = h1.controller.startSession(gestureID: "missing-uid", requestedUID: "disconnected-usb")
+    h1.scheduler.runReady()
+    expect(h1.backend.createdEngines.isEmpty, "Never opens engine when explicit UID missing")
+    if case .failed(_, let f, _)? = h1.events.withLock({ $0.last }) {
+        expect(f.reason == .deviceUnavailable && f.suggestBuiltInMic, "Reports deviceUnavailable and offers built-in")
+    } else {
+        expect(false, "Expected deviceUnavailable")
+    }
+
+    // 11b. Output-only device
+    let h2 = Harness()
+    _ = h2.controller.startSession(gestureID: "no-ch", requestedUID: "out-only")
+    h2.scheduler.runReady()
+    expect(h2.backend.createdEngines.isEmpty, "Never opens engine for output-only device")
+    if case .failed(_, let f, _)? = h2.events.withLock({ $0.last }) {
+        expect(f.reason == .noInputChannels, "Reports noInputChannels")
+    } else {
+        expect(false, "Expected noInputChannels")
+    }
+
+    // 11c. applyInputDevice failure
+    let h3 = Harness()
+    h3.backend.enqueueBehavior(.init(applyStatus: -50))
+    _ = h3.controller.startSession(gestureID: "apply-fail", requestedUID: "builtin")
+    h3.scheduler.runReady()
+    expect(h3.backend.createdEngines[0].metrics.startCalls == 0, "Never calls start() if applyInputDevice failed")
+    if case .failed(_, let f, _)? = h3.events.withLock({ $0.last }) {
+        expect(f.reason == .deviceSelectionFailed && f.errorCode == -50, "Reports deviceSelectionFailed with OSStatus")
+    } else {
+        expect(false, "Expected deviceSelectionFailed")
+    }
+    h3.assertCleanTeardown()
+
+    // 11d. Post-bind device mismatch
+    let h4 = Harness()
+    h4.backend.enqueueBehavior(.init(effectiveDeviceAfterApply: budsMic.deviceID))
+    _ = h4.controller.startSession(gestureID: "mismatch", requestedUID: "builtin")
+    h4.scheduler.runReady()
+    expect(h4.backend.createdEngines[0].metrics.startCalls == 0, "Never calls start() on post-bind mismatch")
+    if case .failed(_, let f, _)? = h4.events.withLock({ $0.last }) {
+        expect(f.reason == .deviceMismatch, "Reports deviceMismatch")
+    } else {
+        expect(false, "Expected deviceMismatch")
+    }
+    h4.assertCleanTeardown()
+
+    // 11e. Explicit built-in while Buds are system default binds built-in cleanly.
+    let h5 = Harness()
+    _ = h5.controller.startSession(gestureID: "explicit-builtin", requestedUID: "builtin")
+    h5.scheduler.runReady()
+    let eng5 = h5.backend.createdEngines[0]
+    expect(eng5.metrics.applyDeviceCalls == [builtInMic.deviceID], "Applied explicit built-in deviceID")
+    eng5.emitBuffer([0.1], format: widebandFormat)
+    if case .finished(let r)? = h5.controller.stopSession(waitForTeardown: true) {
+        expect(r.requestedTransport == .builtIn && r.actualTransport == .builtIn, "Reports built-in requested & actual transport")
+    } else {
+        expect(false, "Expected finished")
+    }
+    h5.assertCleanTeardown()
+
+    // 11f. Post-rebuild device drift fails with deviceMismatch if re-apply doesn't stick.
+    let h6 = Harness()
+    _ = h6.controller.startSession(gestureID: "rebuild-drift", requestedUID: "builtin")
+    h6.scheduler.runReady()
+    let eng6 = h6.backend.createdEngines[0]
+    eng6.emitBuffer([0.1, 0.2], format: widebandFormat)
+    eng6.setEffectiveDevice(id: budsMic.deviceID, transport: .bluetooth)
+    eng6.setApplyOverride(status: 0, effectiveDeviceAfterApply: budsMic.deviceID)
+    eng6.emitConfigChange()
+    h6.scheduler.advance(by: 0.15)
+    if case .interrupted(_, let f, let count, let samples, _)? = h6.events.withLock({ $0.last }) {
+        expect(f.reason == .deviceMismatch && count == 2 && samples == [0.1, 0.2], "Post-rebuild mismatch interrupts instead of silently capturing wrong mic")
+    } else {
+        expect(false, "Expected interrupted(.deviceMismatch), got \(String(describing: h6.events.withLock({ $0.last })))")
+    }
+    h6.assertCleanTeardown()
+}
+
+// 12. No system default device fails cleanly without opening engine.
+do {
+    let h = Harness()
+    h.backend.configureDevices([("builtin", builtInMic)], defaultUID: nil)
+    _ = h.controller.startSession(gestureID: "no-default", requestedUID: nil)
+    h.scheduler.runReady()
+    expect(h.backend.createdEngines.isEmpty, "No engine opened when system default missing")
+    if case .failed(_, let f, _)? = h.events.withLock({ $0.last }) {
+        expect(f.reason == .deviceUnavailable, "Reports deviceUnavailable")
+    } else {
+        expect(false, "Expected deviceUnavailable")
+    }
+}
+
+// 13. Config change arriving during engine.start() is not lost.
+do {
+    let h = Harness()
+    h.backend.enqueueBehavior(.init(startHook: { eng in
+        eng.emitConfigChange()
+    }))
+    _ = h.controller.startSession(gestureID: "cfg-in-start", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    // Simulate Bluetooth engine dying 5 ms after start returned (like macOS log 21:40:59.935-.970).
+    eng.running = false
+    h.scheduler.advance(by: 0.15)
+    expect(eng.metrics.startCalls == 2, "Recovered after config change arrived during engine.start()")
+    eng.emitBuffer([0.7], format: stdFormat)
+    expect(h.controller.snapshot().phase == .listening, "Listening after recovery")
+    _ = h.controller.stopSession(waitForTeardown: true)
+    h.assertCleanTeardown()
+}
+
+// 14. Max duration caps samples and notifies once.
+do {
+    var cfg = AudioCaptureConfig()
+    cfg.targetSampleRate = 100.0
+    cfg.maxDurationSeconds = 0.05 // 5 samples
+    let h = Harness(config: cfg)
+    _ = h.controller.startSession(gestureID: "max-dur", requestedUID: nil)
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([1, 2, 3], format: stdFormat)
+    eng.emitBuffer([4, 5, 6, 7], format: stdFormat)
+    eng.emitBuffer([8, 9], format: stdFormat)
+    let out = h.controller.stopSession(waitForTeardown: true)
+    if case .finished(let r)? = out {
+        expect(r.frameCount == 5 && r.samples == [1, 2, 3, 4, 5], "Samples capped at max duration")
+        expect(r.reachedMaxDuration, "reachedMaxDuration flag set")
+    } else {
+        expect(false, "Expected finished")
+    }
+    let maxEvents = h.events.withLock { $0.filter { if case .maxDurationReached = $0 { return true }; return false } }
+    expect(maxEvents.count == 1, "maxDurationReached emitted once")
+    h.assertCleanTeardown()
+}
+
+// 15. Diagnostics JSON omits raw UIDs, device names, and audio; encodes cleanly.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "diag-1", requestedUID: "builtin")
+    h.scheduler.runReady()
+    let eng = h.backend.createdEngines[0]
+    eng.emitBuffer([0.12345, -0.54321], format: widebandFormat)
+    if case .finished(let r)? = h.controller.stopSession(waitForTeardown: true) {
+        let data = try JSONEncoder().encode(r.diagnostics)
+        let json = String(decoding: data, as: UTF8.self)
+        expect(!json.contains("builtin"), "Diagnostics must not include raw requested UID")
+        expect(!json.contains("0.12345"), "Diagnostics must not include audio samples")
+        expect(r.diagnostics.requestedTransport == .builtIn, "Diagnostics records requested transport")
+        expect(r.diagnostics.actualTransport == .builtIn, "Diagnostics records actual transport")
+        expect(r.diagnostics.frameCount == 2, "Diagnostics records frame count")
+        expect(r.diagnostics.firstBufferAt != nil && r.diagnostics.stoppedAt != nil, "Diagnostics records timestamps")
+    } else {
+        expect(false, "Expected finished")
+    }
+    h.assertCleanTeardown()
+}
+
+// 16. Rapid stop (async teardown) then immediate start never overlaps engines.
+do {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "rapid-1", requestedUID: nil)
+    h.scheduler.runReady()
+    h.backend.createdEngines[0].emitBuffer([0.1], format: stdFormat)
+    // Async teardown (does not wait).
+    _ = h.controller.stopSession(waitForTeardown: false)
+    // Immediate start before teardown task runs.
+    _ = h.controller.startSession(gestureID: "rapid-2", requestedUID: "builtin")
+    expect(h.backend.createdEngines.count == 1, "Session 2 waits for async teardown of session 1")
+    h.scheduler.runReady()
+    expect(h.backend.createdEngines.count == 2, "Session 2 opened after teardown finished")
+    h.backend.createdEngines[1].emitBuffer([0.2], format: widebandFormat)
+    _ = h.controller.stopSession(waitForTeardown: true)
+    h.assertCleanTeardown()
+}
+
+// 17. Synchronous wrapper (legacy start() compatibility): returns once engine started, throws on deadline.
+do {
+    var cfg = AudioCaptureConfig()
+    cfg.startDeadlineSeconds = 0.12
+    let lifecycleQ = DispatchQueue(label: "test.sync.lifecycle")
+    let deadlineQ = DispatchQueue(label: "test.sync.deadline")
+    let backend = FakeAudioBackend()
+    backend.configureDevices([("builtin", builtInMic), ("buds", budsMic)], defaultUID: "buds")
+    let controller = AudioCaptureSessionController(
+        backend: backend,
+        config: cfg,
+        clock: SystemAudioCaptureClock(),
+        lifecycleScheduler: DispatchAudioCaptureScheduler(queue: lifecycleQ),
+        deadlineScheduler: DispatchAudioCaptureScheduler(queue: deadlineQ),
+        eventDispatcher: { $0() }
+    )
+    // 17a. Success returns once engine.start() returns, even before first buffer.
+    try controller.startSynchronously(requestedUID: "builtin")
+    expect(controller.isRecording(), "Sync start succeeded")
+    expect(controller.snapshot().phase == .starting, "Still starting before buffer")
+    backend.createdEngines[0].emitBuffer([0.3, 0.4], format: widebandFormat)
+    expect(controller.stopCapture(waitForTeardown: true) == [0.3, 0.4], "stopCapture returns frames")
+
+    // 17b. Hanging start() throws at deadline and cleans up later.
+    let gate = DispatchSemaphore(value: 0)
+    let cleaned = DispatchSemaphore(value: 0)
+    backend.enqueueBehavior(.init(
+        startHook: { _ in gate.wait() },
+        stopHook: { _ in cleaned.signal() }
+    ))
+    var threwDeadline = false
+    do {
+        try controller.startSynchronously(requestedUID: nil)
+    } catch let err as NSError {
+        threwDeadline = err.domain == "HewnAudio" && err.localizedDescription.lowercased().contains("timed out")
+    }
+    expect(threwDeadline, "Sync start threw deadline error while backend blocked")
+    gate.signal()
+    expect(cleaned.wait(timeout: .now() + 1.0) == .success, "Late engine cleaned up after sync start threw")
+    expect(backend.activeEngines == 0, "Zero active engines")
+}
+
+// 18. Deadline path never calls availableDevices() (even when blocked or stale), and caches suggestBuiltInMic.
+do {
+    let clock = FakeClock()
+    let scheduler = FakeScheduler(clock: clock)
+    let backend = FakeAudioBackend()
+    backend.configureDevices([("builtin", builtInMic), ("buds", budsMic)], defaultUID: "buds")
+    let events = Locked<[AudioCaptureEvent]>([])
+    let controller = AudioCaptureSessionController(
+        backend: backend,
+        config: AudioCaptureConfig(),
+        clock: clock,
+        lifecycleScheduler: scheduler,
+        deadlineScheduler: scheduler,
+        eventDispatcher: { $0() }
+    )
+    controller.onSessionEvent = { ev in events.withLock { $0.append(ev) } }
+
+    _ = controller.startSession(gestureID: "no-enum-deadline", requestedUID: nil)
+    // Capture the deadline timer before advancing so we can also fire it as a stale callback later.
+    let staleDeadline = scheduler.captureFirstPendingAction()
+    scheduler.runReady()
+    let callsAfterStart = backend.availableDevicesCalls
+    expect(callsAfterStart == 1, "openAndStartEngine enumerated devices exactly once, got \(callsAfterStart)")
+
+    // Any availableDevices() call from here on (e.g. from handleDeadline or stale callback) must fail/block.
+    let blockedEnumAttempted = Locked(false)
+    let blockGate = DispatchSemaphore(value: 0)
+    backend.setAvailableDevicesHook {
+        blockedEnumAttempted.withLock { $0 = true }
+        _ = blockGate.wait(timeout: .now() + 0.25)
+    }
+
+    // Fire deadline on a background check with a short timeout so a blocking call would be caught fast.
+    let deadlineDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        scheduler.advance(by: 5.0)
+        deadlineDone.signal()
+    }
+    expect(deadlineDone.wait(timeout: .now() + 1.0) == .success, "Deadline completed without blocking")
+    expect(!blockedEnumAttempted.withLock { $0 }, "handleDeadline must not call availableDevices()")
+    expect(backend.availableDevicesCalls == callsAfterStart, "No extra availableDevices() call on deadline expiry")
+    if case .failed(_, let failure, _)? = events.withLock({ $0.last }) {
+        expect(failure.reason == .startDeadlineExpired, "Deadline reports startDeadlineExpired")
+        expect(failure.suggestBuiltInMic, "Cached built-in hint preserved without re-enumerating devices")
+    } else {
+        expect(false, "Expected startDeadlineExpired failure")
+    }
+
+    // Fire the stale deadline callback directly while availableDevices() is blocked.
+    staleDeadline?()
+    expect(!blockedEnumAttempted.withLock { $0 }, "Stale deadline must not call availableDevices()")
+    expect(backend.availableDevicesCalls == callsAfterStart, "Stale deadline caused zero device queries")
+    blockGate.signal()
+}
+
+// 19. Blocked availableDevices() during openAndStartEngine does not defeat the startup deadline.
+do {
+    let lifecycleQ = DispatchQueue(label: "test.enum-hang.lifecycle")
+    let deadlineQ = DispatchQueue(label: "test.enum-hang.deadline")
+    var cfg = AudioCaptureConfig()
+    cfg.startDeadlineSeconds = 0.12
+    let backend = FakeAudioBackend()
+    backend.configureDevices([("builtin", builtInMic), ("buds", budsMic)], defaultUID: "buds")
+
+    let enumEntered = DispatchSemaphore(value: 0)
+    let enumGate = DispatchSemaphore(value: 0)
+    let enumCalls = Locked(0)
+    backend.setAvailableDevicesHook {
+        let count = enumCalls.withLock { n -> Int in
+            n += 1
+            return n
+        }
+        if count == 1 {
+            enumEntered.signal()
+            enumGate.wait()
+        }
+    }
+
+    let controller = AudioCaptureSessionController(
+        backend: backend,
+        config: cfg,
+        clock: SystemAudioCaptureClock(),
+        lifecycleScheduler: DispatchAudioCaptureScheduler(queue: lifecycleQ),
+        deadlineScheduler: DispatchAudioCaptureScheduler(queue: deadlineQ),
+        eventDispatcher: { $0() }
+    )
+    let s1Failed = DispatchSemaphore(value: 0)
+    let s1Failure = Locked<AudioCaptureFailure?>(nil)
+    controller.onSessionEvent = { ev in
+        if case .failed(let id, let f, _) = ev, id == 1 {
+            s1Failure.withLock { $0 = f }
+            s1Failed.signal()
+        }
+    }
+
+    _ = controller.startSession(gestureID: "enum-hang-1", requestedUID: nil)
+    expect(enumEntered.wait(timeout: .now() + 1.0) == .success, "Session 1 blocked inside availableDevices()")
+    expect(s1Failed.wait(timeout: .now() + 1.0) == .success, "Deadline fired while availableDevices() was blocked")
+    expect(enumCalls.withLock { $0 } == 1, "Deadline did not trigger a second blocked availableDevices() call")
+    expect(s1Failure.withLock { $0 }?.reason == .startDeadlineExpired, "Reported startDeadlineExpired")
+    expect(s1Failure.withLock { $0 }?.suggestBuiltInMic == false, "No unverified built-in hint before enumeration completed")
+
+    // Start session 2 while session 1 is still stuck in enumeration; no engine may be created yet.
+    let s2 = controller.startSession(gestureID: "enum-hang-2", requestedUID: "builtin")
+    usleep(30_000)
+    expect(backend.createdEngines.isEmpty, "Session 2 waited without creating an engine while session 1 was stuck")
+
+    // Unblock session 1 enumeration; session 1 must abort without creating an engine, then session 2 starts.
+    enumGate.signal()
+    var s2Started = false
+    for _ in 0..<100 {
+        if backend.createdEngines.count == 1 && backend.createdEngines[0].running {
+            s2Started = true
+            break
+        }
+        usleep(10_000)
+    }
+    expect(s2Started, "Session 2 started cleanly after session 1 enumeration returned")
+    expect(enumCalls.withLock { $0 } == 2, "Only one enumeration per session")
+    backend.createdEngines[0].emitBuffer([0.4, 0.5], format: widebandFormat)
+    if case .finished(let r)? = controller.stopSession(waitForTeardown: true) {
+        expect(r.sessionID == s2.sessionID && r.actualTransport == .builtIn, "Session 2 succeeded cleanly")
+    } else {
+        expect(false, "Expected session 2 finished")
+    }
+    expect(backend.activeEngines == 0, "Zero active engines")
+}
+
+print("AudioRecorderSessionTests: \(Tally.passed) passed, \(Tally.failed) failed")
+if Tally.failed > 0 {
+    exit(1)
+}

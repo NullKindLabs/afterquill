@@ -162,13 +162,21 @@ struct DictationView: View {
     private var actionButtons: some View {
         HStack(spacing: 10) {
             if isRecording {
-                Button("Stop & transcribe") {
-                    state.stopAndProcessDictation()
+                if state.isCaptureStarting {
+                    Button("Cancel") {
+                        state.cancelActiveDictation()
+                    }
+                    .controlSize(.large)
+                    .fixedSize()
+                } else {
+                    Button("Stop & transcribe") {
+                        state.stopAndProcessDictation()
+                    }
+                    .buttonStyle(GlassButtonStyle(recording: true))
+                    .tint(.red)
+                    .controlSize(.large)
+                    .fixedSize()
                 }
-                .buttonStyle(GlassButtonStyle(recording: true))
-                .tint(.red)
-                .controlSize(.large)
-                .fixedSize()
             } else {
                 HewnPrimaryButton("Start dictation") {
                     state.startDictation(triggerMode: "toggle")
@@ -238,13 +246,17 @@ struct DictationView: View {
 
     private var headlineLines: [String] {
         if isRecording {
+            if state.isCaptureStarting { return ["Starting", "microphone…"] }
             return state.isHandsFreeRecording ? ["Listening,", "hands-free."] : ["Listening."]
         }
         if isWriting { return ["Writing", "it down."] }
         if let receipt = state.activeSession?.receipt {
-            if receipt.pasted { return ["Inserted."] }
+            if receipt.insertionSucceeded {
+                if receipt.clipboardWriteFailed { return ["Inserted,", "not copied."] }
+                return ["Inserted."]
+            }
             if receipt.outcome == .unconfirmed { return ["Check", "the field."] }
-            return receipt.copiedToClipboard ? ["Copied."] : ["Not pasted."]
+            return receipt.copiedToClipboard ? ["Copied."] : ["Not inserted."]
         }
         switch state.activeSession?.stage {
         case .error: return ["Dictation", "stopped."]
@@ -255,6 +267,9 @@ struct DictationView: View {
 
     private var guidance: String {
         if isRecording {
+            if state.isCaptureStarting {
+                return "Waiting for audio from your microphone · Esc cancels."
+            }
             guard state.hotkeyActive else { return "Click Stop when you finish speaking." }
             if state.isHandsFreeRecording {
                 return "Tap Option once to finish · Esc cancels."
@@ -274,20 +289,22 @@ struct DictationView: View {
     private var notice: some View {
         let isDark = colorScheme == .dark
         if let receipt = state.activeSession?.receipt {
-            // Keep a renderer warning visible after the paste instead of hiding it in Review.
+            // Keep a renderer warning visible after delivery instead of hiding it in Review.
             let warning = state.activeSession?.renderResult?.warnings.first?.message
             let message = [receipt.detail, warning].compactMap { $0 }.joined(separator: " ")
             let tone: Color = {
-                if warning != nil || receipt.outcome == .unconfirmed {
+                if warning != nil
+                    || receipt.outcome == .unconfirmed
+                    || (receipt.insertionSucceeded && (receipt.clipboardWriteFailed || receipt.clipboardPreservedExternalCopy)) {
                     return HewnPalette.cautionInk(isDark: isDark)
                 }
-                if receipt.pasted {
+                if receipt.insertionSucceeded {
                     return HewnPalette.positiveInk(isDark: isDark)
                 }
                 return Color.secondary
             }()
             noticeRow(title: receipt.headline, message: message, stripe: tone) {
-                if let text = state.activeSession?.renderResult?.renderedText, !text.isEmpty {
+                if let text = DraftCopyText.bestCopyableText(for: state.activeSession) {
                     Button("Copy") { state.copyTextExplicit(text) }
                         .accessibilityLabel("Copy transcript")
                 }
@@ -297,7 +314,20 @@ struct DictationView: View {
                   let message = session.errorMessage,
                   !message.isEmpty {
             noticeRow(title: nil, message: message, stripe: HewnPalette.errorInk(isDark: isDark)) {
-                privacyButton
+                HStack(spacing: 8) {
+                    if let text = DraftCopyText.bestCopyableText(for: session) {
+                        Button("Copy") { state.copyTextExplicit(text) }
+                            .accessibilityLabel("Copy transcript")
+                    }
+                    if state.hasInterruptedPartialSpeech {
+                        Button("Recover speech") { state.recoverInterruptedSpeech() }
+                    }
+                    Button("Retry") { state.startDictation(triggerMode: "toggle") }
+                    if state.lastFailureSuggestsBuiltInMic {
+                        Button("Use MacBook Microphone") { state.useBuiltInMicrophone() }
+                    }
+                    privacyButton
+                }
             }
         } else if state.activeSession?.stage == .cancelled {
             noticeRow(title: nil, message: "Nothing was inserted or saved.", stripe: Color.secondary) {
@@ -431,6 +461,11 @@ struct DictationView: View {
         let microphoneGranted = state.permissions.microphone == .granted
         let accessibilityGranted = state.permissions.accessibility
 
+        let accessibilityCopy = AccessibilityReadinessCopy.make(
+            accessibilityGranted: accessibilityGranted,
+            copyToClipboard: state.appSettings.copyDictationToClipboard
+        )
+
         let all: [ReadinessItem] = [
             ReadinessItem(
                 id: "speech",
@@ -466,20 +501,18 @@ struct DictationView: View {
             ),
             ReadinessItem(
                 id: "accessibility",
-                title: "Auto-paste",
-                status: accessibilityGranted ? "On" : "Copy only",
+                title: accessibilityCopy.title,
+                status: accessibilityCopy.status,
                 level: accessibilityGranted ? .ready : .optional,
-                detail: accessibilityGranted
-                    ? "Pastes directly where your cursor is."
-                    : "Text is copied for you to paste until you allow Accessibility.",
+                detail: accessibilityCopy.detail,
                 actionTitle: accessibilityGranted ? nil : "Allow",
-                actionLabel: "Allow Accessibility",
+                actionLabel: accessibilityCopy.allowButtonLabel,
                 action: { state.requestAccessibilityPermission() }
             ),
             ReadinessItem(
                 id: "rewrites",
                 title: "Suggested edits",
-                status: rewriteMissing ? "Missing model" : (rewriteEnabled ? "Reviewed before paste" : "Off"),
+                status: rewriteMissing ? "Missing model" : (rewriteEnabled ? "Reviewed before insert" : "Off"),
                 level: rewriteMissing ? .attention : (rewriteEnabled ? .ready : .optional),
                 detail: rewriteEnabled
                     ? (state.rewriteModelInstalled?.displayName ?? "Turned on, but no edit model is installed.")
@@ -507,12 +540,16 @@ struct DictationView: View {
 
     private func setupDisclosure(_ readiness: ReadinessSummary) -> some View {
         let isDark = colorScheme == .dark
+        let accessibilityCopy = AccessibilityReadinessCopy.make(
+            accessibilityGranted: !readiness.copyOnly,
+            copyToClipboard: state.appSettings.copyDictationToClipboard
+        )
         let summary: String = {
             if !readiness.attention.isEmpty {
                 let count = readiness.attention.count
                 return count == 1 ? "1 item needs attention" : "\(count) items need attention"
             }
-            return readiness.copyOnly ? "Ready · Copy only" : "All ready"
+            return accessibilityCopy.readySummary
         }()
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -548,12 +585,12 @@ struct DictationView: View {
                 .accessibilityValue(showSetupDetails ? "Expanded" : "Collapsed")
 
                 if readiness.copyOnly && !showSetupDetails {
-                    Button("Allow auto-paste") {
+                    Button(accessibilityCopy.allowButtonTitle) {
                         state.requestAccessibilityPermission()
                     }
                     .controlSize(.small)
                     .fixedSize()
-                    .accessibilityLabel("Allow Accessibility for automatic pasting")
+                    .accessibilityLabel(accessibilityCopy.allowButtonLabel)
                 }
             }
 

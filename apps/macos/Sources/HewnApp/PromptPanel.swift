@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct PromptModelPicker: View {
     @ObservedObject var models: PromptModels
-    @AppStorage(PromptPanel.enabledKey) private var enabled = true
+    @AppStorage(PromptButtonPreference.enabledKey) private var enabled = PromptButtonPreference.defaultEnabled
     @State private var error: String?
 
     var body: some View {
@@ -54,8 +54,10 @@ private final class DraftPanelWindow: NSPanel {
 
 @MainActor
 final class PromptPanel {
-    static let enabledKey = "afterquill.promptButton"
+    static let enabledKey = PromptButtonPreference.enabledKey
+    static let defaultEnabled = PromptButtonPreference.defaultEnabled
     private let models: PromptModels
+    private let copyToClipboard: () -> Bool
     private let settings: () -> Void
     private var panel: NSPanel?
     private var inputMonitor: Any?
@@ -66,8 +68,13 @@ final class PromptPanel {
     private var position = CGPoint.zero
     private var generation = 0
 
-    init(models: PromptModels, settings: @escaping () -> Void) {
+    init(
+        models: PromptModels,
+        copyToClipboard: @escaping () -> Bool = { false },
+        settings: @escaping () -> Void
+    ) {
         self.models = models
+        self.copyToClipboard = copyToClipboard
         self.settings = settings
     }
 
@@ -151,10 +158,11 @@ final class PromptPanel {
                  help: "Keep the original draft focused. Some editors don’t expose editable text to macOS.")
             return
         }
-        improve(target: target, draft: draft, model: model.url)
+        let clickClipboardCount = NSPasteboard.general.changeCount
+        improve(target: target, draft: draft, model: model.url, clickClipboardCount: clickClipboardCount)
     }
 
-    private func improve(target: CapturedTarget, draft: DraftField, model: URL) {
+    private func improve(target: CapturedTarget, draft: DraftField, model: URL, clickClipboardCount: Int) {
         let original = draft.text
         let ticket = generation
         show("Improving draft…", symbol: "sparkles", seconds: nil)
@@ -166,25 +174,75 @@ final class PromptPanel {
                     self.show("No rewrite suggested", symbol: "info.circle", seconds: 5)
                     return
                 }
-                let applied = await draft.apply(improved)
+                let outcome = await draft.applyDetailed(
+                    improved,
+                    copyToClipboard: self.copyToClipboard(),
+                    expectedClipboardChangeCount: clickClipboardCount
+                )
                 guard self.generation == ticket, !Task.isCancelled else { return }
-                guard applied else {
+                switch outcome {
+                case .applied(_, let clipboardWriteFailed, let preservedExternalCopy):
+                    let label: String
+                    let help: String
+                    if clipboardWriteFailed {
+                        label = "Improved — could not copy"
+                        help = "Your improved draft was inserted, but copying it to the clipboard failed. Afterquill did not insert again."
+                    } else if preservedExternalCopy {
+                        label = "Improved — kept newer copy"
+                        help = "Your improved draft was inserted. Your clipboard changed meanwhile, so Afterquill kept your newer copy."
+                    } else {
+                        label = "Undo improvement"
+                        help = "Restore the original draft locally."
+                    }
+                    self.show(label, symbol: "arrow.uturn.backward", seconds: 20, help: help) { [weak self] in
+                        let undoClipboardCount = NSPasteboard.general.changeCount
+                        self?.show("Undoing…", symbol: "arrow.uturn.backward", seconds: nil)
+                        self?.work = Task { [weak self] in
+                            guard let self, self.generation == ticket, !Task.isCancelled else { return }
+                            guard let current = DraftField.capture(target: target, pasted: improved),
+                                  current.text.utf16.elementsEqual(improved.utf16) else {
+                                if self.generation == ticket { self.show("Couldn’t undo edit", symbol: "lock", seconds: 4) }
+                                return
+                            }
+                            let undoOutcome = await current.applyDetailed(
+                                draft.text,
+                                copyToClipboard: self.copyToClipboard(),
+                                expectedClipboardChangeCount: undoClipboardCount
+                            )
+                            guard self.generation == ticket, !Task.isCancelled else { return }
+                            switch undoOutcome {
+                            case .applied:
+                                self.dismiss()
+                            case .skippedClipboardChanged:
+                                self.show("Kept your newer copy", symbol: "lock", seconds: 5,
+                                          help: "Your clipboard changed, so Afterquill didn’t overwrite it or paste.")
+                            case .unsupportedWithoutCopy:
+                                self.show("Can’t edit without copy", symbol: "lock", seconds: 5,
+                                          help: "This field does not support direct replacement with automatic copying off.")
+                            case .unconfirmed(let mayBePartial):
+                                self.show("Check the field", symbol: "lock", seconds: 5,
+                                          help: mayBePartial
+                                            ? "Check the draft before retrying; the edit may be partial."
+                                            : "Check the draft before retrying. Afterquill didn’t retry or overwrite a changed field.")
+                            case .failed:
+                                self.show("Couldn’t undo edit", symbol: "lock", seconds: 4)
+                            }
+                        }
+                    }
+                case .unsupportedWithoutCopy:
+                    self.show("Can’t edit without copy", symbol: "lock", seconds: 6,
+                              help: "This field doesn’t support direct replacement while Copy dictation to clipboard is off.")
+                case .skippedClipboardChanged:
+                    self.show("Kept your newer copy", symbol: "lock", seconds: 6,
+                              help: "Your clipboard changed, so Afterquill didn’t overwrite it or paste.")
+                case .unconfirmed(let mayBePartial):
+                    self.show("Check the field", symbol: "lock", seconds: 6,
+                              help: mayBePartial
+                                ? "Check the draft before retrying; the edit may be partial. Afterquill didn’t retry."
+                                : "Check the draft before retrying. Afterquill didn’t retry or overwrite a changed field.")
+                case .failed:
                     self.show("Couldn’t verify edit", symbol: "lock", seconds: 5,
                               help: "Check the draft. Afterquill won’t retry or overwrite a changed field.")
-                    return
-                }
-                self.show("Undo improvement", symbol: "arrow.uturn.backward", seconds: 20) { [weak self] in
-                    self?.show("Undoing…", symbol: "arrow.uturn.backward", seconds: nil)
-                    self?.work = Task { [weak self] in
-                        guard let self, self.generation == ticket, !Task.isCancelled else { return }
-                        guard let current = DraftField.capture(target: target, pasted: improved),
-                              current.text.utf16.elementsEqual(improved.utf16),
-                              await current.apply(draft.text) else {
-                            if self.generation == ticket { self.show("Couldn’t undo edit", symbol: "lock", seconds: 4) }
-                            return
-                        }
-                        if self.generation == ticket { self.dismiss() }
-                    }
                 }
             } catch {
                 guard let self, self.generation == ticket, !Task.isCancelled else { return }

@@ -275,12 +275,23 @@ pub struct AppSettings {
     pub onboarding_complete: bool,
     /// Optional local rewrite before insertion. Off until a rewrite model is installed and chosen.
     pub rewrite_enabled: bool,
-    /// Retained history is opt-in, local and deletable.
+    /// Local dictation history (transcript text and source app, never audio).
+    /// Defaults on with seven-day retention for fresh macOS profiles; other platforms default
+    /// off. Missing keys in existing persisted files decode as `false` to preserve legacy privacy.
+    #[serde(default = "legacy_save_history_default")]
     pub save_history: bool,
-    /// Explicit history retention choice. Absent on legacy records: see
-    /// `effective_history_retention`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Explicit history retention choice. Fresh macOS profiles default to `Some(SevenDays)`.
+    /// Absent on legacy records: see `effective_history_retention`.
+    #[serde(
+        default = "legacy_history_retention_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub history_retention: Option<HistoryRetention>,
+    /// Automatically copy delivered dictation text to the system clipboard.
+    /// Off by default on all platforms and for upgrades without this key. Manual Copy stays
+    /// independent of this setting.
+    #[serde(default)]
+    pub copy_dictation_to_clipboard: bool,
     pub shortcut: String,
     /// Experimental warm speech helper. Enabled by default.
     pub warm_speech_helper: bool,
@@ -295,28 +306,54 @@ pub struct AppSettings {
 }
 
 pub const CURRENT_APP_SETTINGS_SCHEMA: u32 = 1;
+pub const DEFAULT_SAVE_HISTORY: bool = cfg!(target_os = "macos");
+pub const DEFAULT_HISTORY_RETENTION: Option<HistoryRetention> = if cfg!(target_os = "macos") {
+    Some(HistoryRetention::SevenDays)
+} else {
+    None
+};
+pub const DEFAULT_COPY_DICTATION_TO_CLIPBOARD: bool = false;
 pub const DEFAULT_WARM_HELPER_IDLE_SECS: u64 = if cfg!(target_os = "macos") { 0 } else { 90 };
+
+fn legacy_save_history_default() -> bool {
+    false
+}
+
+fn legacy_history_retention_default() -> Option<HistoryRetention> {
+    None
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
+        Self::default_for_macos(cfg!(target_os = "macos"))
+    }
+}
+
+impl AppSettings {
+    /// Fresh-profile defaults parameterized by platform so macOS and non-macOS privacy defaults
+    /// are both directly testable regardless of host OS.
+    pub fn default_for_macos(is_macos: bool) -> Self {
         Self {
             schema_version: CURRENT_APP_SETTINGS_SCHEMA,
             theme: ThemePreference::Dark,
             accent: AccentPreference::Graphite,
             onboarding_complete: false,
             rewrite_enabled: false,
-            save_history: false,
-            history_retention: None,
-            shortcut: if cfg!(target_os = "macos") { "Option" } else { "Control+Shift+Space" }.to_string(),
+            save_history: is_macos,
+            history_retention: if is_macos {
+                Some(HistoryRetention::SevenDays)
+            } else {
+                None
+            },
+            copy_dictation_to_clipboard: DEFAULT_COPY_DICTATION_TO_CLIPBOARD,
+            shortcut: if is_macos { "Option" } else { "Control+Shift+Space" }.to_string(),
             warm_speech_helper: true,
             warm_helper_idle_secs: None,
             latency_diagnostics: false,
             use_parakeet: false,
         }
     }
-}
 
-impl AppSettings {
     /// Seconds to keep the warm speech helper idle before unloading (`0` = until memory pressure).
     pub fn effective_warm_helper_idle_secs(&self) -> u64 {
         self.warm_helper_idle_secs.unwrap_or(DEFAULT_WARM_HELPER_IDLE_SECS)
@@ -477,8 +514,8 @@ mod tests {
 
     #[test]
     fn history_retention_defaults_safely_for_legacy_and_new_opt_ins() {
-        let mut settings = AppSettings::default();
-        settings.save_history = false;
+        let mut settings = AppSettings::default_for_macos(false);
+        assert!(!settings.save_history);
         assert_eq!(settings.history_retention, None);
         assert_eq!(settings.effective_history_retention(), HistoryRetention::SevenDays);
         // Legacy opted-in record without retention keeps all existing entries.
@@ -493,6 +530,12 @@ mod tests {
         assert!(wire.contains("\"historyRetention\":\"keepAll\""), "{wire}");
         let decoded: AppSettings = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded.history_retention, Some(HistoryRetention::KeepAll));
+
+        // Fresh macOS profile starts with history enabled and explicit seven-day retention.
+        let mac_defaults = AppSettings::default_for_macos(true);
+        assert!(mac_defaults.save_history);
+        assert_eq!(mac_defaults.history_retention, Some(HistoryRetention::SevenDays));
+        assert_eq!(mac_defaults.effective_history_retention(), HistoryRetention::SevenDays);
     }
 
     #[test]
@@ -682,5 +725,109 @@ mod tests {
         let with_null = r#"{"schemaVersion":1,"spokenLanguage":"en","hiScript":"native","knScript":"native","outputMode":null}"#;
         let decoded = GlobalPreferences::from_json_str(with_null).unwrap();
         assert_eq!(decoded.output_mode, None);
+    }
+
+    #[test]
+    fn copy_dictation_to_clipboard_persists_when_set() {
+        let input = r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":false,"shortcut":"Option","copyDictationToClipboard":true}"#;
+        let decoded: AppSettings = serde_json::from_str(input).unwrap();
+        assert!(decoded.copy_dictation_to_clipboard);
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert!(encoded.contains("\"copyDictationToClipboard\":true"), "missing persisted copyDictationToClipboard: {encoded}");
+    }
+
+    #[test]
+    fn app_settings_platform_defaults_for_history_and_clipboard() {
+        assert!(!DEFAULT_COPY_DICTATION_TO_CLIPBOARD);
+        assert_eq!(DEFAULT_SAVE_HISTORY, cfg!(target_os = "macos"));
+        assert_eq!(
+            DEFAULT_HISTORY_RETENTION,
+            if cfg!(target_os = "macos") {
+                Some(HistoryRetention::SevenDays)
+            } else {
+                None
+            }
+        );
+
+        let mac = AppSettings::default_for_macos(true);
+        assert!(mac.save_history);
+        assert_eq!(mac.history_retention, Some(HistoryRetention::SevenDays));
+        assert_eq!(mac.effective_history_retention(), HistoryRetention::SevenDays);
+        assert!(!mac.copy_dictation_to_clipboard);
+        assert_eq!(mac.shortcut, "Option");
+        let mac_wire = serde_json::to_string(&mac).unwrap();
+        assert!(mac_wire.contains("\"saveHistory\":true"), "{mac_wire}");
+        assert!(mac_wire.contains("\"historyRetention\":\"sevenDays\""), "{mac_wire}");
+        assert!(mac_wire.contains("\"copyDictationToClipboard\":false"), "{mac_wire}");
+
+        let other = AppSettings::default_for_macos(false);
+        assert!(!other.save_history);
+        assert_eq!(other.history_retention, None);
+        assert_eq!(other.effective_history_retention(), HistoryRetention::SevenDays);
+        assert!(!other.copy_dictation_to_clipboard);
+        assert_eq!(other.shortcut, "Control+Shift+Space");
+        let other_wire = serde_json::to_string(&other).unwrap();
+        assert!(other_wire.contains("\"saveHistory\":false"), "{other_wire}");
+        assert!(!other_wire.contains("\"historyRetention\""), "{other_wire}");
+        assert!(other_wire.contains("\"copyDictationToClipboard\":false"), "{other_wire}");
+
+        assert_eq!(AppSettings::default(), AppSettings::default_for_macos(cfg!(target_os = "macos")));
+    }
+
+    #[test]
+    fn legacy_missing_keys_preserve_opted_out_history_and_clipboard_off() {
+        for raw in [
+            r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"shortcut":"Option"}"#,
+            r#"{}"#,
+        ] {
+            let decoded: AppSettings = serde_json::from_str(raw).unwrap();
+            assert!(!decoded.save_history, "missing saveHistory must decode false: {raw}");
+            assert_eq!(decoded.history_retention, None, "missing historyRetention must decode None: {raw}");
+            assert!(
+                !decoded.copy_dictation_to_clipboard,
+                "missing copyDictationToClipboard must decode false: {raw}"
+            );
+        }
+
+        // Legacy opted-in record without historyRetention keeps None (KeepAll), never SevenDays.
+        let legacy_on: AppSettings = serde_json::from_str(
+            r#"{"schemaVersion":1,"theme":"dark","onboardingComplete":true,"rewriteEnabled":false,"saveHistory":true,"shortcut":"Option"}"#,
+        )
+        .unwrap();
+        assert!(legacy_on.save_history);
+        assert_eq!(legacy_on.history_retention, None);
+        assert_eq!(legacy_on.effective_history_retention(), HistoryRetention::KeepAll);
+        assert!(!legacy_on.copy_dictation_to_clipboard);
+
+        // Corrupt null booleans fail decoding instead of silently coercing.
+        assert!(serde_json::from_str::<AppSettings>(r#"{"saveHistory":null}"#).is_err());
+        assert!(serde_json::from_str::<AppSettings>(r#"{"copyDictationToClipboard":null}"#).is_err());
+    }
+
+    #[test]
+    fn explicit_history_and_clipboard_settings_roundtrip_independently() {
+        let cases = [
+            (false, None, false),
+            (false, None, true),
+            (true, None, false),
+            (true, Some(HistoryRetention::SevenDays), true),
+            (true, Some(HistoryRetention::KeepAll), false),
+        ];
+        for (save_history, history_retention, copy_dictation_to_clipboard) in cases {
+            let mut settings = AppSettings::default_for_macos(true);
+            settings.save_history = save_history;
+            settings.history_retention = history_retention;
+            settings.copy_dictation_to_clipboard = copy_dictation_to_clipboard;
+            let wire = serde_json::to_string(&settings).unwrap();
+            let decoded: AppSettings = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded.save_history, save_history, "{wire}");
+            assert_eq!(decoded.history_retention, history_retention, "{wire}");
+            assert_eq!(
+                decoded.copy_dictation_to_clipboard,
+                copy_dictation_to_clipboard,
+                "{wire}"
+            );
+            assert_eq!(decoded, settings, "{wire}");
+        }
     }
 }
