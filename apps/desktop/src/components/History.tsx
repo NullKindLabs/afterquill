@@ -24,7 +24,9 @@ export default function History({ boot, onBootChange, onOpenDictation, onOpenSet
   const dev = deviceLabel(boot.app);
 
   const filtered = useMemo(() => filterHistory(boot.history, search), [boot.history, search]);
-  const groups = useMemo(() => groupHistoryByDay(filtered), [filtered]);
+  // Recompute per render (~0.045ms for 200 rows) so day buckets and headings stay in sync
+  // with clockFormatter across midnight or timezone/locale changes.
+  const groups = groupHistoryByDay(filtered);
   // Fresh per render so locale/timezone changes apply immediately, reused across every row.
   let clockFormatter: Intl.DateTimeFormat | undefined;
   if (settings.saveHistory && groups.length > 0) {

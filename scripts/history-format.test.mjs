@@ -141,3 +141,171 @@ test("groupHistoryByDay reflects timezone changes and preserves grouping/edge se
     else process.env.TZ = originalTZ;
   }
 });
+
+function loadTsCjs(ts, filePath, customRequire) {
+  const source = readFileSync(filePath, "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2021,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+    fileName: filePath,
+  });
+  const mod = { exports: {} };
+  const fn = new Function("require", "exports", "module", outputText);
+  fn(customRequire, mod.exports, mod);
+  return mod.exports;
+}
+
+function collectText(node) {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join("");
+  return collectText(node.props?.children);
+}
+
+function findElements(node, predicate, out = []) {
+  if (node == null || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) findElements(child, predicate, out);
+    return out;
+  }
+  if (predicate(node)) out.push(node);
+  findElements(node.props?.children, predicate, out);
+  return out;
+}
+
+test("History re-renders updated day headings and clocks across midnight and TZ changes with unchanged entries", (t) => {
+  const require = createRequire(import.meta.url);
+  let ts;
+  try {
+    ts = require("typescript");
+  } catch {
+    t.skip("typescript is not installed");
+    return;
+  }
+
+  // Minimal persistent hook store so any stale useMemo(..., [filtered]) stays cached across renders.
+  let hooks = [];
+  let cursor = 0;
+  const reactStub = {
+    useState(initial) {
+      const idx = cursor++;
+      if (!(idx in hooks)) {
+        hooks[idx] = { value: typeof initial === "function" ? initial() : initial };
+      }
+      return [hooks[idx].value, (next) => {
+        hooks[idx].value = typeof next === "function" ? next(hooks[idx].value) : next;
+      }];
+    },
+    useMemo(factory, deps) {
+      const idx = cursor++;
+      const prev = hooks[idx];
+      if (prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, i) => Object.is(d, prev.deps[i]))) {
+        return prev.value;
+      }
+      const value = factory();
+      hooks[idx] = { value, deps };
+      return value;
+    },
+  };
+  const jsxStub = {
+    jsx: (type, props) => ({ type, props: props ?? {} }),
+    jsxs: (type, props) => ({ type, props: props ?? {} }),
+    Fragment: Symbol("Fragment"),
+  };
+
+  const formatMod = loadTsCjs(ts, formatPath, () => {
+    throw new Error("Unexpected import from format.ts");
+  });
+  const platformMod = loadTsCjs(ts, join(root, "apps/desktop/src/lib/platform.ts"), () => {
+    throw new Error("Unexpected import from platform.ts");
+  });
+  const historyMod = loadTsCjs(ts, join(root, "apps/desktop/src/components/History.tsx"), (id) => {
+    if (id === "react") return reactStub;
+    if (id === "react/jsx-runtime") return jsxStub;
+    if (id === "../lib/format") return formatMod;
+    if (id === "../lib/platform") return platformMod;
+    if (id === "../lib/bridge") return { errorMessage: String, invoke: async () => undefined };
+    throw new Error(`Unexpected import from History.tsx: ${id}`);
+  });
+
+  const History = historyMod.default;
+  const renderOnce = (props) => {
+    cursor = 0;
+    return History(props);
+  };
+  const getHeadingsAndClocks = (tree) => ({
+    headings: findElements(tree, (el) => el.type === "h2" && el.props.className === "history-day-title").map(collectText),
+    clocks: findElements(tree, (el) => el.type === "span" && el.props.className === "history-meta").map(collectText),
+  });
+
+  const originalTZ = process.env.TZ;
+  const RealDate = globalThis.Date;
+  let fakeNowMs = Date.parse("2026-12-27T23:59:00Z");
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(fakeNowMs);
+      else super(...args);
+    }
+    static now() {
+      return fakeNowMs;
+    }
+  }
+  globalThis.Date = FakeDate;
+
+  try {
+    // 1. Midnight rollover with the exact same boot/history array reference.
+    hooks = [];
+    process.env.TZ = "UTC";
+    const midnightEntries = [
+      { id: "m1", createdAtUnix: Math.floor(Date.parse("2026-12-27T12:00:00Z") / 1000), appName: "Notes", text: "lunch note" },
+    ];
+    const midnightProps = {
+      boot: {
+        app: { name: "Afterquill", version: "0.1.0", os: "macos", arch: "arm64", bundleId: "test", dataRoot: "/tmp" },
+        settings: { schemaVersion: 1, theme: "dark", accent: "graphite", onboardingComplete: true, rewriteEnabled: false, saveHistory: true, historyRetention: "sevenDays", shortcut: "Option", warmSpeechHelper: true, latencyDiagnostics: false },
+        history: midnightEntries,
+      },
+      onBootChange() {},
+      onOpenDictation() {},
+      onOpenSettings() {},
+      onToast() {},
+    };
+    assert.deepEqual(getHeadingsAndClocks(renderOnce(midnightProps)).headings, ["Today"]);
+    fakeNowMs = Date.parse("2026-12-28T00:01:00Z");
+    assert.deepEqual(getHeadingsAndClocks(renderOnce(midnightProps)).headings, ["Yesterday"]);
+
+    // 2. Timezone change with the exact same boot/history array reference updates both headings and clocks.
+    hooks = [];
+    const boundaryTs = 1_700_013_600; // 2023-11-15T02:00:00Z (Nov 15 UTC, Nov 14 America/New_York)
+    const tzProps = {
+      ...midnightProps,
+      boot: {
+        ...midnightProps.boot,
+        history: [{ id: "tz1", createdAtUnix: boundaryTs, appName: "Notes", text: "boundary" }],
+      },
+    };
+    process.env.TZ = "UTC";
+    const utcView = getHeadingsAndClocks(renderOnce(tzProps));
+    const expectedUtcHeading = new RealDate(boundaryTs * 1000).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+    const expectedUtcClock = new RealDate(boundaryTs * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    assert.deepEqual(utcView.headings, [expectedUtcHeading]);
+    assert.ok(utcView.clocks[0].includes(expectedUtcClock), `Expected UTC clock ${expectedUtcClock} in ${utcView.clocks[0]}`);
+
+    process.env.TZ = "America/New_York";
+    const nyView = getHeadingsAndClocks(renderOnce(tzProps));
+    const expectedNyHeading = new RealDate(boundaryTs * 1000).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+    const expectedNyClock = new RealDate(boundaryTs * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    assert.notEqual(expectedNyHeading, expectedUtcHeading);
+    assert.notEqual(expectedNyClock, expectedUtcClock);
+    assert.deepEqual(nyView.headings, [expectedNyHeading]);
+    assert.ok(nyView.clocks[0].includes(expectedNyClock), `Expected NY clock ${expectedNyClock} in ${nyView.clocks[0]}`);
+  } finally {
+    globalThis.Date = RealDate;
+    if (originalTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTZ;
+  }
+});
