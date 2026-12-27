@@ -24,7 +24,7 @@ private func makeDeliveryTimingHandler(
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var destination: SidebarDestination = .dictation
+    @Published private(set) var navigation = NavigationState()
     @Published var preferences: GlobalPreferences = .default
     @Published var appSettings: AppSettings = .default
     @Published private(set) var appSettingsMigration: AppSettingsMigration? = nil
@@ -43,7 +43,13 @@ final class AppState: ObservableObject {
     @Published var version = "0.1.0"
     @Published var bootstrapError: String?
 
-    @Published var activeSession: ActiveSession?
+    @Published var activeSession: ActiveSession? {
+        didSet {
+            if activeSession == nil {
+                navigation.ensureValidDestination(hasActiveSession: false)
+            }
+        }
+    }
     var audioLevel: Double = 0
     @Published private(set) var indicatorVisible = false
     @Published var hotkeyActive = false
@@ -51,32 +57,47 @@ final class AppState: ObservableObject {
     @Published var osReduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @Published var activeDownloads: [String: DownloadProgressEvent] = [:]
     @Published var toast: ToastMessage?
-    @Published var settingsTab: SettingsTab = .dictation
     @Published var isBusyModelOp = false
     @Published var typedInput = "क्या कर रहे हो?"
     @Published var systemIsDark: Bool = AppState.detectSystemDark()
 
-    enum SettingsTab: String, CaseIterable, Identifiable {
-        case dictation, languages, models, appearance, privacy
-        var id: String { rawValue }
-        var title: String {
-            switch self {
-            case .dictation: return "Dictation"
-            case .languages: return "Languages"
-            case .models: return "Local models"
-            case .appearance: return "Appearance"
-            case .privacy: return "Privacy"
-            }
-        }
-        var systemImage: String {
-            switch self {
-            case .dictation: return "mic"
-            case .languages: return "globe"
-            case .models: return "shippingbox"
-            case .appearance: return "circle.lefthalf.filled"
-            case .privacy: return "lock.shield"
-            }
-        }
+    var destination: SidebarDestination { navigation.destination }
+    var settingsSection: SettingsContentSection? { navigation.settingsSection }
+    var dictationSettingsRevealRequest: DictationSettingsRevealRequest? {
+        navigation.dictationSettingsRevealRequest
+    }
+
+    func isDestinationSelected(_ target: SidebarDestination) -> Bool {
+        navigation.isSelected(target)
+    }
+
+    func selectDestination(_ target: SidebarDestination) {
+        navigation.select(target, hasActiveSession: activeSession != nil)
+    }
+
+    func selectBrandHome() {
+        navigation.selectBrandHome()
+    }
+
+    func openDictationSettings() {
+        navigation.openDictationSettings()
+    }
+
+    @discardableResult
+    func consumeDictationSettingsReveal(token: UInt64) -> Bool {
+        navigation.consumeDictationSettingsReveal(token: token)
+    }
+
+    func dismissSetup() {
+        navigation.dismissSetup(hasActiveSession: activeSession != nil)
+    }
+
+    func applyMenuCommand(_ command: AppMenuCommand) {
+        navigation.applyMenuCommand(
+            command,
+            hasActiveSession: activeSession != nil,
+            requiredOnboarding: !appSettings.onboardingComplete
+        )
     }
 
     var effectiveReduceMotion: Bool {
@@ -151,11 +172,12 @@ final class AppState: ObservableObject {
         models: promptModels,
         copyToClipboard: { [weak self] in self?.appSettings.copyDictationToClipboard ?? false }
     ) { [weak self] in
-        self?.settingsTab = .models
-        self?.destination = .settings
+        self?.selectDestination(.models)
         self?.onShowMainWindow?()
     }
     private var currentSessionId: String?
+    private var microphoneSelectionRevision: UInt64 = 0
+    private var isResolvingBuiltInMicrophone = false
     private var indicatorSampler = IndicatorSampler()
     private var captureWatchdogTimer: Timer?
     private var recordedHistorySessionId: String?
@@ -409,7 +431,7 @@ final class AppState: ObservableObject {
             installedModels = payload.installedModels
             workerStatus = payload.workerStatus
             if !payload.appSettings.onboardingComplete {
-                destination = .setup
+                selectDestination(.setup)
             }
             onAppearanceChanged?(effectiveNSAppearance)
             refreshIndicatorVisibility()
@@ -599,6 +621,7 @@ final class AppState: ObservableObject {
     }
 
     func setPreferredMicrophoneUID(_ uid: String) {
+        microphoneSelectionRevision &+= 1
         if uid.isEmpty {
             UserDefaults.standard.removeObject(forKey: AudioInputDevices.defaultsKey)
             recorder.setPreferredDeviceUID(nil)
@@ -748,7 +771,7 @@ final class AppState: ObservableObject {
         var next = appSettings
         next.onboardingComplete = true
         saveAppSettings(next)
-        destination = .dictation
+        dismissSetup()
     }
 
     // MARK: - Models
@@ -923,17 +946,29 @@ final class AppState: ObservableObject {
     }
 
     func useBuiltInMicrophone() {
-        guard let builtIn = AudioInputDevices.builtInDevice() else {
-            showToast("Built-in microphone unavailable", tone: .warn)
-            return
+        guard !isResolvingBuiltInMicrophone else { return }
+        isResolvingBuiltInMicrophone = true
+        let selectionRevision = microphoneSelectionRevision
+        Task { [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                AudioInputDeviceSnapshot.discover()
+            }.value
+            guard let self else { return }
+            self.isResolvingBuiltInMicrophone = false
+            // A microphone selection made while enumerating wins over this action.
+            guard self.microphoneSelectionRevision == selectionRevision else { return }
+            guard let builtIn = AudioInputDevices.builtInDevice(in: snapshot.devices) else {
+                self.showToast("Built-in microphone unavailable", tone: .warn)
+                return
+            }
+            self.setPreferredMicrophoneUID(builtIn.uid)
+            self.lastFailureSuggestsBuiltInMic = false
+            self.showToast(
+                "Switched to \(builtIn.displayLabel)",
+                detail: "Your system input and headphone playback were left unchanged.",
+                tone: .ok
+            )
         }
-        setPreferredMicrophoneUID(builtIn.uid)
-        lastFailureSuggestsBuiltInMic = false
-        showToast(
-            "Switched to \(builtIn.displayLabel)",
-            detail: "Your system input and headphone playback were left unchanged.",
-            tone: .ok
-        )
     }
 
     func recoverInterruptedSpeech() {
@@ -1377,7 +1412,7 @@ final class AppState: ObservableObject {
                 case .openReview(let runRewrite):
                     self.activeSession?.stage = .review
                     finishLatency(outcome: "review", confirmationAt: ProcessInfo.processInfo.systemUptime)
-                    self.destination = .review
+                    self.selectDestination(.review)
                     self.onShowMainWindow?()
                     self.refreshIndicatorVisibility()
                     if runRewrite {
@@ -1912,7 +1947,7 @@ final class AppState: ObservableObject {
                 errorMessage: nil,
                 task: plan.task
             )
-            destination = .review
+            selectDestination(.review)
             refreshIndicatorVisibility()
         } catch {
             showToast("Render failed", detail: error.localizedDescription, tone: .error)

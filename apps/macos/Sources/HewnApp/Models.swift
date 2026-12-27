@@ -1018,18 +1018,6 @@ struct PermissionStatus: Equatable, Sendable {
     }
 }
 
-enum SidebarDestination: String, CaseIterable, Identifiable {
-    case dictation
-    case history
-    case languages
-    case models
-    case settings
-    case setup
-    case review
-
-    var id: String { rawValue }
-}
-
 struct ToastMessage: Equatable, Identifiable {
     var id = UUID()
     var headline: String

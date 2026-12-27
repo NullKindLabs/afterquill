@@ -15,73 +15,101 @@ struct DictationView: View {
     private var scrolled: Bool { scrollProgress > 0.01 }
     @State private var showSetupDetails = false
     @State private var showTypedTest = false
+    @AppStorage(PromptButtonPreference.enabledKey) private var promptEnabled = PromptButtonPreference.defaultEnabled
+    @AppStorage("hewn.recordingStartSound") private var recordingStartSound = true
+    @AppStorage(AudioInputDevices.defaultsKey) private var preferredMicrophoneUID = ""
+    @State private var inputDevices: [AudioInputDevice] = []
+    @State private var bluetoothDefaultMic = false
+    @State private var microphoneDiscovery = MicrophoneDiscoveryState()
+    @State private var settingsPresentation = DictationSettingsPresentationState()
+    @FocusState private var focusedControl: DictationHomeFocus?
 
     var body: some View {
         GeometryReader { proxy in
             let layout = HomeLayout(paneWidth: proxy.size.width, paneHeight: proxy.size.height)
             let readiness = readinessItems
 
-            ScrollView {
-                Group {
-                    if layout.wide {
-                        HStack(alignment: .top, spacing: HomeLayout.gap) {
-                            primary(layout)
-                            controls(layout, readiness)
-                                .padding(22)
-                                .frame(width: HomeLayout.panelWidth)
-                                .background {
-                                    if solidSurfaces {
-                                        RoundedRectangle(cornerRadius: 20).fill(Color(nsColor: .controlBackgroundColor))
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 20).fill(.thinMaterial)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    Group {
+                        if layout.wide {
+                            HStack(alignment: .top, spacing: HomeLayout.gap) {
+                                primary(layout)
+                                controls(layout, readiness, scrollProxy: scrollProxy)
+                                    .padding(22)
+                                    .frame(width: HomeLayout.panelWidth)
+                                    .background {
+                                        if solidSurfaces {
+                                            RoundedRectangle(cornerRadius: 20).fill(Color(nsColor: .controlBackgroundColor))
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 20).fill(.thinMaterial)
+                                        }
                                     }
-                                }
-                                .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Color.primary.opacity(0.13)))
-                                .padding(.top, layout.panelTopOffset)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 22) {
-                            primary(layout)
-                            hairline
-                            controls(layout, readiness)
+                                    .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Color.primary.opacity(0.13)))
+                                    .padding(.top, layout.panelTopOffset)
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 22) {
+                                primary(layout)
+                                hairline
+                                controls(layout, readiness, scrollProxy: scrollProxy)
+                            }
                         }
                     }
-                }
-                .frame(width: layout.totalWidth, alignment: .leading)
-                .padding(.top, layout.topPadding)
-                .padding(.bottom, 28)
-                .frame(maxWidth: .infinity)
-                .background(GeometryReader { content in
-                    Color.clear.preference(key: HomeScrollKey.self,
-                        value: min(1, max(0, -content.frame(in: .named("homePane")).minY / max(1, content.size.height - proxy.size.height))))
-                })
-            }
-            .coordinateSpace(name: "homePane")
-            .onPreferenceChange(HomeScrollKey.self) { scrollProgress = $0 }
-            .overlay(alignment: .topTrailing) {
-                if !solidSurfaces && !state.effectiveReduceMotion {
-                    LinearGradient(colors: [.clear, accent.theme.ink(colorScheme == .dark).opacity(0.7), .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(width: 2, height: 98)
-                        .shadow(color: accent.theme.ink(colorScheme == .dark).opacity(0.5), radius: 7)
-                        .offset(x: -13, y: 58 + (0.18 + 0.82 * scrollProgress) * max(0, proxy.size.height - 162))
-                        .animation(.easeOut(duration: 0.16), value: scrollProgress)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .overlay(alignment: .top) {
-                navigation
-                    .padding(.horizontal, layout.navMargin)
+                    .frame(width: layout.totalWidth, alignment: .leading)
+                    .padding(.top, layout.topPadding)
+                    .padding(.bottom, 28)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                    .background {
-                        if scrolled {
-                            if solidSurfaces { Color(nsColor: .windowBackgroundColor) }
-                            else { Rectangle().fill(.ultraThinMaterial) }
-                        }
+                    .id(DictationSettingsIDs.workspaceTop)
+                    .background(GeometryReader { content in
+                        Color.clear.preference(key: HomeScrollKey.self,
+                            value: min(1, max(0, -content.frame(in: .named("homePane")).minY / max(1, content.size.height - proxy.size.height))))
+                    })
+                }
+                .coordinateSpace(name: "homePane")
+                .onPreferenceChange(HomeScrollKey.self) { scrollProgress = $0 }
+                .overlay(alignment: .topTrailing) {
+                    if !solidSurfaces && !state.effectiveReduceMotion {
+                        LinearGradient(colors: [.clear, accent.theme.ink(colorScheme == .dark).opacity(0.7), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(width: 2, height: 98)
+                            .shadow(color: accent.theme.ink(colorScheme == .dark).opacity(0.5), radius: 7)
+                            .offset(x: -13, y: 58 + (0.18 + 0.82 * scrollProgress) * max(0, proxy.size.height - 162))
+                            .animation(.easeOut(duration: 0.16), value: scrollProgress)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-                    .overlay(alignment: .bottom) { if scrolled { hairline } }
-                    .animation(state.effectiveReduceMotion ? nil : .easeOut(duration: 0.18), value: scrolled)
+                }
+                .overlay(alignment: .top) {
+                    if state.activeSession != nil {
+                        navigation
+                            .padding(.horizontal, layout.navMargin)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background {
+                                if scrolled {
+                                    if solidSurfaces { Color(nsColor: .windowBackgroundColor) }
+                                    else { Rectangle().fill(.ultraThinMaterial) }
+                                }
+                            }
+                            .overlay(alignment: .bottom) { if scrolled { hairline } }
+                            .animation(state.effectiveReduceMotion ? nil : .easeOut(duration: 0.18), value: scrolled)
+                    }
+                }
+                .onAppear {
+                    refreshInputDevices()
+                    let token = state.dictationSettingsRevealRequest?.token
+                    let update = settingsPresentation.handleAppear(revealToken: token)
+                    applySettingsUpdate(update, scrollProxy: scrollProxy)
+                }
+                .onChange(of: state.dictationSettingsRevealRequest) { request in
+                    guard let request else { return }
+                    let update = settingsPresentation.applyRevealRequest(token: request.token)
+                    applySettingsUpdate(update, scrollProxy: scrollProxy)
+                }
+                .onDisappear {
+                    microphoneDiscovery.invalidate()
+                    settingsPresentation.handleDisappear()
+                }
             }
         }
     }
@@ -95,16 +123,339 @@ struct DictationView: View {
         .frame(width: layout.contentWidth)
     }
 
-    private func controls(_ layout: HomeLayout, _ readiness: ReadinessSummary) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+    private func controls(
+        _ layout: HomeLayout,
+        _ readiness: ReadinessSummary,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        let settingsLayout = DictationSettingsLayoutPolicy.resolve(
+            wide: layout.wide,
+            contentWidth: Double(layout.contentWidth)
+        )
+        return VStack(alignment: .leading, spacing: 0) {
             languageRow(layout)
             if !showSetupDetails && !readiness.attention.isEmpty {
                 attentionSection(readiness.attention).padding(.top, 20)
             }
             hairline.padding(.top, 20)
+            DictationSettingsDisclosure(
+                isExpanded: settingsPresentation.isExpanded,
+                microphoneSummary: microphoneSummary,
+                layout: settingsLayout,
+                reduceMotion: state.effectiveReduceMotion,
+                focusedControl: $focusedControl,
+                onToggle: {
+                    let update = settingsPresentation.toggle()
+                    applySettingsUpdate(update, scrollProxy: scrollProxy)
+                }
+            ) {
+                DictationSettingsSection(layout: settingsLayout) { stacked in
+                    VStack(alignment: .leading, spacing: 0) {
+                        settingsRow(pushToTalkRow(stacked: stacked))
+                            .id(DictationSettingsIDs.firstPreference)
+                        hairline
+                        settingsRow(promptsRow)
+                        hairline
+                        settingsRow(recordingSoundRow)
+                        hairline
+                        settingsRow(microphoneRow(stacked: stacked))
+                        hairline
+                        settingsRow(rewritesRow)
+                        hairline
+                        settingsRow(copyToClipboardRow)
+                        hairline
+                        settingsRow(warmSpeechHelperRow(stacked: stacked))
+                    }
+                }
+            }
+            hairline
             setupDisclosure(readiness)
             hairline
             typedTestDisclosure
+        }
+    }
+
+    private func settingsRow<Content: View>(_ content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 12)
+    }
+
+    private var microphoneSummaryItems: [DictationMicrophoneSummaryItem] {
+        inputDevices.map {
+            DictationMicrophoneSummaryItem(
+                uid: $0.uid,
+                displayLabel: $0.displayLabel,
+                isBuiltIn: $0.isBuiltIn
+            )
+        }
+    }
+
+    private var microphoneSummary: String {
+        DictationSettingsSummary.microphoneLabel(
+            preferredUID: preferredMicrophoneUID,
+            devices: microphoneSummaryItems,
+            devicesLoaded: microphoneDiscovery.hasResult
+        )
+    }
+
+    private var microphoneHelpText: String {
+        DictationSettingsSummary.helpText(
+            preferredUID: preferredMicrophoneUID,
+            devices: microphoneSummaryItems,
+            devicesLoaded: microphoneDiscovery.hasResult,
+            bluetoothDefaultMic: bluetoothDefaultMic
+        )
+    }
+
+    /// Coalesced off-main discovery. Never writes the preferred microphone UID.
+    private func refreshInputDevices() {
+        guard let generation = microphoneDiscovery.requestRefresh() else { return }
+        discoverInputDevices(generation: generation)
+    }
+
+    private func discoverInputDevices(generation: UInt64) {
+        Task { @MainActor in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                AudioInputDeviceSnapshot.discover()
+            }.value
+            switch microphoneDiscovery.complete(generation: generation) {
+            case .stale:
+                return
+            case .accepted(let nextGeneration):
+                inputDevices = snapshot.devices
+                bluetoothDefaultMic = snapshot.bluetoothDefaultMic
+                if let nextGeneration {
+                    discoverInputDevices(generation: nextGeneration)
+                }
+            }
+        }
+    }
+
+    private func applySettingsUpdate(
+        _ update: DictationSettingsUpdate,
+        scrollProxy: ScrollViewProxy
+    ) {
+        if let token = update.consumedRevealToken {
+            state.consumeDictationSettingsReveal(token: token)
+        }
+        if update.isExpanded {
+            refreshInputDevices()
+        }
+        if update.shouldFocusDisclosure {
+            DispatchQueue.main.async {
+                focusedControl = .dictationSettingsDisclosure
+            }
+        }
+        guard let command = update.scrollCommand else { return }
+        let reduceMotion = state.effectiveReduceMotion
+        DispatchQueue.main.async {
+            guard self.settingsPresentation.shouldExecuteScroll(command: command) else { return }
+            let scrollBlock = {
+                switch command.anchor {
+                case .top:
+                    scrollProxy.scrollTo(command.targetID, anchor: .top)
+                case .minimum:
+                    scrollProxy.scrollTo(command.targetID, anchor: nil)
+                case .belowTopOverlay:
+                    scrollProxy.scrollTo(command.targetID, anchor: UnitPoint(x: 0.5, y: 0.14))
+                }
+            }
+            if reduceMotion {
+                scrollBlock()
+            } else {
+                withAnimation(.easeOut(duration: 0.18), scrollBlock)
+            }
+        }
+    }
+
+    private func pushToTalkRow(stacked: Bool) -> some View {
+        DictationSettingsRowLayout(stacked: stacked) {
+            HStack(alignment: .top, spacing: 12) {
+                KeyCap(text: "⌥ Option")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Push-to-talk shortcut")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("Hold Option on its own to talk and release to paste once. Two quick clean taps lock hands-free recording until one more clean tap finishes or Esc cancels. Option combinations pass through.")
+                        .font(.system(size: 12.5))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } control: {
+            if state.hotkeyActive {
+                StatusBadge(text: "Active", tone: .ok)
+            } else {
+                HewnPrimaryButton("Enable Option shortcut") {
+                    state.enableOptionShortcut()
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var promptsRow: some View {
+        Toggle(isOn: $promptEnabled) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Make your prompts ambitious")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("Show Prompt after inserting. Click it to sharpen your draft before you send it.")
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: promptEnabled) { if !$0 { state.promptPanel.dismiss() } }
+    }
+
+    private var recordingSoundRow: some View {
+        Toggle(isOn: $recordingStartSound) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Recording start sound")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("Play a short sound when dictation starts so you know Afterquill is listening.")
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func microphoneRow(stacked: Bool) -> some View {
+        DictationSettingsRowLayout(stacked: stacked) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Microphone")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(microphoneHelpText)
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } control: {
+            HStack(spacing: 6) {
+                Picker("Microphone", selection: Binding(
+                    get: { preferredMicrophoneUID },
+                    set: { uid in
+                        preferredMicrophoneUID = uid
+                        state.setPreferredMicrophoneUID(uid)
+                    }
+                )) {
+                    Text("System default").tag("")
+                    ForEach(inputDevices) { device in
+                        Text(device.displayLabel).tag(device.uid)
+                    }
+                    if !preferredMicrophoneUID.isEmpty && !inputDevices.contains(where: { $0.uid == preferredMicrophoneUID }) {
+                        Text(
+                            DictationSettingsSummary.pickerFallbackLabel(
+                                devicesLoaded: microphoneDiscovery.hasResult
+                            )
+                        )
+                        .tag(preferredMicrophoneUID)
+                    }
+                }
+                .labelsHidden()
+                .frame(
+                    minWidth: stacked ? nil : 190,
+                    maxWidth: stacked ? .infinity : 260,
+                    alignment: .leading
+                )
+
+                if microphoneDiscovery.isDiscovering {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Checking microphones")
+                }
+
+                Button {
+                    refreshInputDevices()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Refresh microphones")
+                .accessibilityLabel("Refresh microphones")
+            }
+        }
+    }
+
+    private var rewritesRow: some View {
+        Toggle(isOn: Binding(
+            get: { state.appSettings.rewriteEnabled },
+            set: { enabled in
+                var next = state.appSettings
+                next.rewriteEnabled = enabled
+                state.saveAppSettings(next)
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Optional local rewrites")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("When enabled with a local rewrite model, Review always opens so you can inspect changes before inserting.")
+                    .font(.system(size: 12))
+                    .quietInk()
+            }
+        }
+    }
+
+    private var copyToClipboardRow: some View {
+        Toggle(isOn: Binding(
+            get: { state.appSettings.copyDictationToClipboard },
+            set: { state.setCopyDictationToClipboard($0) }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Copy dictation to clipboard")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("Off by default. When on, the final inserted text is left available on your clipboard for pasting elsewhere. Manual Copy in Dictation, Review, and History always works regardless of this switch.")
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(state.settingsReadFailed)
+    }
+
+    private func warmSpeechHelperRow(stacked: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle(isOn: Binding(
+                get: { state.appSettings.warmSpeechHelper },
+                set: { state.setWarmSpeechHelper($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Warm speech helper (experimental)")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text("Keeps the local speech model loaded between dictations to reduce release-to-text time. On by default. It uses the same pinned whisper.cpp build and weights and falls back once to whisper-cli on failure.")
+                        .font(.system(size: 12))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(state.speechModelInstalled == nil)
+
+            if state.appSettings.warmSpeechHelper {
+                hairline
+                DictationSettingsRowLayout(stacked: stacked) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep model loaded")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("By default, the model stays loaded after dictation until memory pressure, a model change, or quit. Choose a timer to free memory sooner.")
+                            .font(.system(size: 11.5))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } control: {
+                    Picker("Keep model loaded", selection: Binding(
+                        get: { state.appSettings.effectiveWarmHelperIdleSecs },
+                        set: { state.setWarmHelperIdleSecs($0) }
+                    )) {
+                        Text("Until memory pressure").tag(0)
+                        Text("30 seconds").tag(30)
+                        Text("90 seconds").tag(90)
+                        Text("5 minutes").tag(300)
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .disabled(state.speechModelInstalled == nil)
+            }
         }
     }
 
@@ -114,9 +465,8 @@ struct DictationView: View {
         HStack(spacing: 18) {
             Spacer(minLength: 0)
             if state.activeSession != nil {
-                Button("Open Review") { state.destination = .review }
+                Button("Open Review") { state.selectDestination(.review) }
             }
-            Button("History") { state.destination = .history }
         }
         .buttonStyle(QuillControlStyle())
         .font(.system(size: 13))
@@ -338,8 +688,7 @@ struct DictationView: View {
 
     private var privacyButton: some View {
         Button("Open Privacy") {
-            state.settingsTab = .privacy
-            state.destination = .settings
+            state.selectDestination(.privacy)
         }
     }
 
@@ -396,14 +745,10 @@ struct DictationView: View {
         .frame(maxWidth: 310, alignment: .leading)
         .disabled(state.isEnglishOnly)
 
-        let languagesButton = Button("Languages") {
-            state.settingsTab = .languages
-            state.destination = .settings
-        }
-        .buttonStyle(QuillControlStyle())
-        .font(.system(size: 12.5))
-        .fixedSize()
-        .accessibilityLabel("Open language settings")
+        let languagesHint = Text("More options in Languages")
+            .font(.system(size: 12))
+            .quietInk()
+            .fixedSize()
 
         if layout.isCompact || layout.wide {
             VStack(alignment: .leading, spacing: 8) {
@@ -411,7 +756,7 @@ struct DictationView: View {
                 HStack(spacing: 12) {
                     outputNote
                     Spacer(minLength: 0)
-                    languagesButton
+                    languagesHint
                 }
             }
         } else {
@@ -421,7 +766,7 @@ struct DictationView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
-                languagesButton
+                languagesHint
             }
         }
     }
@@ -520,8 +865,8 @@ struct DictationView: View {
                 actionTitle: rewriteMissing ? "Models" : "Settings",
                 actionLabel: "Configure suggested edits",
                 action: {
-                    if rewriteMissing { openModels() }
-                    else { state.settingsTab = .dictation; state.destination = .settings }
+                    if rewriteMissing { state.selectDestination(.models) }
+                    else { state.openDictationSettings() }
                 }
             )
         ]
@@ -608,8 +953,7 @@ struct DictationView: View {
     }
 
     private func openModels() {
-        state.settingsTab = .models
-        state.destination = .settings
+        state.selectDestination(.models)
     }
 
     private enum ReadinessLevel {

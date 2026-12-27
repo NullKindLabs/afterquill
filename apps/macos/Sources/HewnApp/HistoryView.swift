@@ -106,8 +106,7 @@ struct HistoryView: View {
                             .controlSize(.small)
                         }
                         Button("Open Privacy settings") {
-                            state.settingsTab = .privacy
-                            state.destination = .settings
+                            state.selectDestination(.privacy)
                         }
                         .controlSize(.small)
                     }
@@ -126,7 +125,7 @@ struct HistoryView: View {
                     .quietInk()
                     .fixedSize(horizontal: false, vertical: true)
                 HewnPrimaryButton("Go to Dictation") {
-                    state.destination = .dictation
+                    state.selectDestination(.dictation)
                 }
                 .controlSize(.small)
             }

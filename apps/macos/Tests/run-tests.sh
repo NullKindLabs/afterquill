@@ -101,8 +101,16 @@ run_swift_test AppIntegrationWiringTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/AppSessionWiring.swift" \
   "$APP_DIR/Tests/AppIntegrationWiringTests/main.swift"
 
+run_swift_test NavigationTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/AppNavigation.swift" \
+  "$APP_DIR/Tests/NavigationTests/main.swift"
+
+run_swift_test DictationSettingsPresentationTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/DictationSettingsPresentation.swift" \
+  "$APP_DIR/Tests/DictationSettingsPresentationTests/main.swift"
+
 if [[ "$MODE" == "portable" ]]; then
-  echo "Portable suites complete (8 suites)."
+  echo "Portable suites complete (10 suites)."
   exit 0
 fi
 
@@ -154,4 +162,4 @@ run_swift_test DraftFieldTests -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/DraftField.swift" \
   "$APP_DIR/Tests/DraftFieldTests/main.swift"
 
-echo "Full macOS suites complete (12 suites)."
+echo "Full macOS suites complete (14 suites)."

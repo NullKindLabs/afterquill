@@ -18,6 +18,12 @@ struct HewnMacApp: App {
         .defaultSize(width: 1020, height: 700)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    delegate.openSettings()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
         }
     }
 }
@@ -367,17 +373,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.startDictation(triggerMode: "toggle")
     }
 
+    @objc func openSettings() {
+        state.applyMenuCommand(.openSettings)
+        showMainWindow()
+    }
+
     @objc private func openHewn() {
         showMainWindow()
     }
 
     @objc private func openHistory() {
-        state.destination = .history
+        state.applyMenuCommand(.openHistory)
         showMainWindow()
     }
 
     @objc private func openReview() {
-        state.destination = .review
+        state.applyMenuCommand(.openReview)
         showMainWindow()
     }
 
@@ -418,6 +429,7 @@ struct RootView: View {
     @ObservedObject var state: AppState
 
     @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var focusedDestination: SidebarDestination?
 
     var body: some View {
         let isDark = (state.effectiveColorScheme ?? colorScheme) == .dark
@@ -464,12 +476,13 @@ struct RootView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let sections = SidebarLayoutModel.mainSections(hasActiveSession: state.activeSession != nil)
+        return VStack(alignment: .leading, spacing: 0) {
             // Clears native macOS traffic lights cleanly.
             Spacer().frame(height: 30)
 
             Button {
-                state.destination = .dictation
+                state.selectBrandHome()
             } label: {
                 HStack(spacing: 9) {
                     BrandMark(size: 24, finish: logo, palette: theme.iconPalette)
@@ -480,26 +493,50 @@ struct RootView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(QuillControlStyle())
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
 
-            navButton(.dictation, title: "Dictation", icon: "waveform")
-            navButton(.history, title: "History", icon: "clock.arrow.circlepath")
-            navButton(.languages, title: "Languages", icon: "globe")
-            navButton(.models, title: "Local models", icon: "shippingbox")
-            navButton(.settings, title: "Settings", icon: "gearshape")
-
-            if state.activeSession != nil {
-                navButton(.review, title: "Review", icon: "doc.text.magnifyingglass")
+            GeometryReader { proxy in
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(sections.enumerated()), id: \.offset) { index, section in
+                                if let heading = section.heading {
+                                    Text(heading)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .tracking(0.8)
+                                        .quietInk()
+                                        .padding(.horizontal, 10)
+                                        .padding(.top, index == 0 ? 4 : 16)
+                                        .padding(.bottom, 4)
+                                        .allowsHitTesting(false)
+                                        .accessibilityAddTraits(.isHeader)
+                                }
+                                ForEach(section.destinations) { target in
+                                    navButton(target)
+                                }
+                            }
+                            Spacer(minLength: 16)
+                            navButton(SidebarLayoutModel.footerDestination)
+                        }
+                        .frame(minHeight: proxy.size.height, alignment: .top)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Navigation")
+                    .onChange(of: focusedDestination) { target in
+                        guard let target else { return }
+                        withAnimation(state.effectiveReduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            scrollProxy.scrollTo(target, anchor: .center)
+                        }
+                    }
+                }
             }
-
-            Spacer()
-
-            navButton(.setup, title: "Setup", icon: "sparkles")
 
             HStack(spacing: 6) {
                 Circle()
                     .fill(state.speechModelInstalled != nil ? Color(red: 0.30, green: 0.80, blue: 0.58) : Color(red: 0.94, green: 0.68, blue: 0.24))
                     .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
                 Text(state.speechModelInstalled != nil ? "Offline ready" : "Model needed")
                     .font(.system(size: 11.5))
                     .quietInk()
@@ -522,48 +559,67 @@ struct RootView: View {
             }
             .ignoresSafeArea()
         )
+        .onChange(of: state.activeSession != nil) { hasActiveSession in
+            if !hasActiveSession && focusedDestination == .review {
+                focusedDestination = nil
+            }
+        }
     }
 
-    private func navButton(_ target: SidebarDestination, title: String, icon: String) -> some View {
-        let selected: Bool = {
-            if target == .languages { return state.destination == .settings && state.settingsTab == .languages }
-            if target == .models { return state.destination == .settings && state.settingsTab == .models }
-            if target == .settings { return state.destination == .settings && state.settingsTab != .languages && state.settingsTab != .models }
-            return state.destination == target
-        }()
-
+    private func navButton(_ target: SidebarDestination) -> some View {
+        let selected = state.isDestinationSelected(target)
+        let focused = focusedDestination == target
         return Button {
-            switch target {
-            case .languages:
-                state.settingsTab = .languages
-                state.destination = .settings
-            case .models:
-                state.settingsTab = .models
-                state.destination = .settings
-            case .settings:
-                if state.settingsTab == .languages || state.settingsTab == .models {
-                    state.settingsTab = .dictation
-                }
-                state.destination = .settings
-            default:
-                state.destination = target
-            }
+            state.selectDestination(target)
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: icon)
+                Image(systemName: target.systemImage)
                     .font(.system(size: 13))
                     .frame(width: 18)
-                Text(title)
+                    .accessibilityHidden(true)
+                Text(target.title)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background { if selected { GlassLens() } }
+            .overlay {
+                if focused {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 2)
+                        .padding(1)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(QuillControlStyle())
+        .id(target)
+        .focused($focusedDestination, equals: target)
+        .onMoveCommand { direction in
+            moveNavigationFocus(from: target, direction: direction)
+        }
+        .accessibilityLabel(target.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func moveNavigationFocus(from target: SidebarDestination, direction: MoveCommandDirection) {
+        let rows = SidebarLayoutModel.allVisibleDestinations(
+            hasActiveSession: state.activeSession != nil
+        )
+        guard let index = rows.firstIndex(of: target) else { return }
+        let delta: Int
+        switch direction {
+        case .up: delta = -1
+        case .down: delta = 1
+        default: return
+        }
+        let nextIndex = min(max(index + delta, 0), rows.count - 1)
+        let next = rows[nextIndex]
+        focusedDestination = next
+        state.selectDestination(next)
     }
 
     @ViewBuilder
@@ -581,7 +637,7 @@ struct RootView: View {
                 DictationView(state: state)
             case .history:
                 HistoryView(state: state)
-            case .settings, .languages, .models:
+            case .languages, .models, .appearance, .privacy:
                 SettingsView(state: state)
             case .review:
                 ReviewView(state: state)

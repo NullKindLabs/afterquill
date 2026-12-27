@@ -307,6 +307,20 @@ enum AudioInputDevices {
     }
 }
 
+/// Read-only CoreAudio enumeration snapshot. Run `discover()` off the main actor.
+struct AudioInputDeviceSnapshot: Equatable, Sendable {
+    let devices: [AudioInputDevice]
+    let bluetoothDefaultMic: Bool
+
+    static func discover() -> AudioInputDeviceSnapshot {
+        let devices = AudioInputDevices.available()
+        return AudioInputDeviceSnapshot(
+            devices: devices,
+            bluetoothDefaultMic: AudioInputDevices.isBluetoothDefault(in: devices)
+        )
+    }
+}
+
 /// Runs slow audio engine teardown away from the caller.
 /// Retained for existing `RecordingSegmentsTests` compatibility.
 final class EngineTeardown: Sendable {
