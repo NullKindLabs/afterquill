@@ -637,4 +637,40 @@ mod tests {
         assert!(streaming.write(&(50..10)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn truncation_after_open_streaming_errors_and_cleans_up() {
+        let dir = temp_dir("trunc-stream");
+        let wav = dir.join("capture.wav");
+        let samples = speech(MAX_WINDOW * 2);
+
+        for (label, truncate_before_windows, new_len) in [
+            ("before_windows_zero", true, 0u64),
+            ("before_windows_partial", true, 44 + (MAX_WINDOW as u64 * 2) + 100),
+            ("before_write_zero", false, 0u64),
+        ] {
+            std::fs::write(&wav, wav_bytes(&samples)).unwrap();
+            let streaming = Recording::open_streaming(&wav).unwrap();
+            let truncate = || {
+                let file = std::fs::OpenOptions::new().write(true).open(&wav).unwrap();
+                file.set_len(new_len).unwrap();
+            };
+
+            let windows = if truncate_before_windows {
+                truncate();
+                streaming.windows()
+            } else {
+                let windows = streaming.windows();
+                truncate();
+                windows
+            };
+            assert!(windows.len() >= 2, "{label}: expected windows to be retained, got {windows:?}");
+
+            // Mirror `dictation::write_windows`: collect into Result so any earlier TempGuard drops.
+            let result: io::Result<Vec<_>> = windows.iter().map(|w| streaming.write(w)).collect();
+            assert!(result.is_err(), "{label}: expected write error after truncation");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{label}: partial window file leaked");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
