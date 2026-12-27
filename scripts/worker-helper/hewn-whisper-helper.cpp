@@ -259,7 +259,9 @@ int main() {
                 cparams.use_gpu = true;
                 cparams.flash_attn = true;
                 auto started = std::chrono::steady_clock::now();
-                ctx = whisper_init_from_file_with_params(model_path.c_str(), cparams);
+                // Each transcribe request allocates a fresh whisper_state, so skip the unused
+                // default state allocated by whisper_init_from_file_with_params().
+                ctx = whisper_init_from_file_with_params_no_state(model_path.c_str(), cparams);
                 uint64_t load_ms = elapsed_ms(started);
                 if (ctx == nullptr) {
                     respond(error_reply(id, "model_load_failed", "failed to initialize local speech model"));
