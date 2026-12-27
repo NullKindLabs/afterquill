@@ -1,6 +1,30 @@
 import Foundation
 import os
 
+/// The two pipeline tasks share this holder rather than capturing the samples directly.
+/// A rejected partial transcript can still require the original full recording.
+struct PendingRecording: Sendable {
+    private let storage: OSAllocatedUnfairLock<AudioChunkSlice?>
+
+    init(_ audio: AudioChunkSlice) {
+        storage = OSAllocatedUnfairLock(initialState: audio)
+    }
+
+    func snapshot() throws -> AudioChunkSlice {
+        guard let audio = storage.withLock({ $0 }) else { throw CancellationError() }
+        return audio
+    }
+
+    func release() {
+        storage.withLock { $0 = nil }
+    }
+
+    func write(from offset: Int, using writer: (AudioChunkSlice) throws -> URL) throws -> URL {
+        defer { if offset == 0 { release() } }
+        return try writer(snapshot())
+    }
+}
+
 /// What working ahead needs from the recorder.
 protocol LiveAudio: Sendable {
     func isRecording() -> Bool

@@ -1310,6 +1310,7 @@ final class AppState: ObservableObject {
 
         let recorder = self.recorder
         let processingActive = self.processingActive
+        let pending = PendingRecording(captured)
         Task { [weak self] in
             defer {
                 self?.liveTranscription = nil
@@ -1319,15 +1320,18 @@ final class AppState: ObservableObject {
             let work = await Task.detached { () -> DictationPipelineWork in
                 var metrics = TranscriptionMetrics()
                 do {
-                    let ready = try await live?.finish(captured) ?? LiveTranscription.Ready()
+                    let ready = try await live?.finish(pending.snapshot()) ?? LiveTranscription.Ready()
                     func transcribe(from offset: Int) throws -> TranscriptionResponse {
                         try live?.checkCancellation()
                         if let tail = ready.tail, tail.start == offset {
+                            if offset == 0 { pending.release() }
                             metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
                             metrics.workerStartAt = metrics.wavDoneAt
                             return tail.response
                         }
-                        let url = try recorder.writeRecording(captured, in: tmpDirURL, droppingFirst: offset)
+                        let url = try pending.write(from: offset) { audio in
+                            try recorder.writeRecording(audio, in: tmpDirURL, droppingFirst: offset)
+                        }
                         defer { try? FileManager.default.removeItem(at: url) }
                         metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
                         metrics.workerStartAt = metrics.wavDoneAt
@@ -1335,6 +1339,7 @@ final class AppState: ObservableObject {
                         return try bridge.transcribeWav(path: url.path, language: language, task: task)
                     }
                     let transcription = try ready.prefix.finalize(transcribe: transcribe)
+                    pending.release()
                     metrics.workerDoneAt = ProcessInfo.processInfo.systemUptime
                     metrics.timings = transcription.timings
                     // A failed translation is a plain transcript, and must be rendered as one.

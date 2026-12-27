@@ -265,5 +265,21 @@ do {
     expect(sliceCount > 0 && writeSliceCount == sliceCount, "chunked slice and write overloads are used")
 }
 
+do {
+    let audio = AudioChunkSlice([0.1, 0.2, 0.3])
+    let pending = PendingRecording(audio)
+    let url = FileManager.default.temporaryDirectory
+    _ = try pending.write(from: 1) { _ in url }
+    expect((try? pending.snapshot()) == audio, "partial export preserves audio for a full retry")
+    _ = try pending.write(from: 0) { original in
+        expect(original == audio, "full retry receives original samples")
+        return url
+    }
+    expect((try? pending.snapshot()) == nil, "full export releases audio before inference")
+    let failed = PendingRecording(audio)
+    _ = try? failed.write(from: 0) { _ in throw CancellationError() }
+    expect((try? failed.snapshot()) == nil, "failed full export also releases audio")
+}
+
 print("LiveTranscriptionTests: \(Tally.passed) passed, \(Tally.failed) failed")
 if Tally.failed > 0 { exit(1) }
