@@ -190,6 +190,22 @@ enum AudioInputDevices {
     }
 }
 
+/// Runs slow audio engine teardown away from the caller.
+final class EngineTeardown: Sendable {
+    private let pending = DispatchGroup()
+
+    func run(on queue: DispatchQueue, _ work: @escaping () -> Void) {
+        queue.async(group: pending, execute: DispatchWorkItem(block: work))
+    }
+
+    /// Returns false when teardown is still running after `seconds`. The limit keeps a stuck audio
+    /// driver from blocking the caller, which can be the main thread.
+    @discardableResult
+    func wait(atMost seconds: TimeInterval) -> Bool {
+        pending.wait(timeout: .now() + seconds) == .success
+    }
+}
+
 /// Captures microphone audio into a bounded 120-second 16 kHz mono Float32 buffer and writes
 /// a private 0600 temporary WAV file when stopped. RMS amplitude is emitted only while recording.
 final class AudioRecorder: @unchecked Sendable {
@@ -207,6 +223,7 @@ final class AudioRecorder: @unchecked Sendable {
     private let configResetSeconds = 3.0
     private let lock = NSLock()
     private let lifecycleQueue = DispatchQueue(label: "dev.nullkind.hewn.audio.lifecycle")
+    private let teardown = EngineTeardown()
     private var engine: AVAudioEngine?
     private var tapInstalled = false
     private var samples: [Float] = []
@@ -295,6 +312,8 @@ final class AudioRecorder: @unchecked Sendable {
         let requestedUID = preferredDeviceUID
         lock.unlock()
 
+        // The previous engine must let go of the microphone first. It almost always has by now.
+        teardown.wait(atMost: 0.5)
         let engine = AVAudioEngine()
         // Register before applying a device or starting so self-triggered or fast
         // configuration-change notifications are never missed.
@@ -683,7 +702,7 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     func cancel() {
-        _ = stopCapture()
+        _ = stopCapture(waitForTeardown: true)
     }
 
     private func writeWav(samples: ArraySlice<Float>, in directory: URL, prefix: String) throws -> URL {
@@ -725,7 +744,9 @@ final class AudioRecorder: @unchecked Sendable {
         return url
     }
 
-    func stopCapture() -> [Float] {
+    /// Returns the audio at once. Stopping and releasing the engine takes tens of milliseconds and
+    /// adds no audio, so by default it runs in the background while transcription starts.
+    func stopCapture(waitForTeardown: Bool = false) -> [Float] {
         lock.lock()
         captureGeneration &+= 1
         let eng = engine
@@ -745,7 +766,11 @@ final class AudioRecorder: @unchecked Sendable {
         lock.unlock()
 
         if let eng {
-            tearDown(engine: eng, observer: obs, removeTap: hadTap)
+            if waitForTeardown {
+                tearDown(engine: eng, observer: obs, removeTap: hadTap)
+            } else {
+                teardown.run(on: lifecycleQueue) { self.tearDown(engine: eng, observer: obs, removeTap: hadTap) }
+            }
         } else if let obs {
             NotificationCenter.default.removeObserver(obs)
         }

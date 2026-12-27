@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 private let sampleRate = 16_000
 @MainActor private enum Tally {
@@ -264,6 +265,23 @@ do {
     expect(RecordingSegments.findStableSegmentEnd(in: buf, after: -1) == nil, "Negative offset returns nil")
     expect(RecordingSegments.findStableSegmentEnd(in: buf, after: buf.count) == nil, "Offset == count returns nil")
     expect(RecordingSegments.findStableSegmentEnd(in: buf, after: buf.count + 100) == nil, "Offset > count returns nil")
+}
+
+// Engine teardown runs in the background, in order, and a new capture can wait for it.
+do {
+    let queue = DispatchQueue(label: "teardown-test")
+    let teardown = EngineTeardown()
+    expect(teardown.wait(atMost: 0), "Nothing pending must not block a new capture")
+
+    let gate = DispatchSemaphore(value: 0)
+    let order = OSAllocatedUnfairLock(initialState: [Int]())
+    teardown.run(on: queue) { gate.wait(); order.withLock { $0.append(1) } }
+    teardown.run(on: queue) { order.withLock { $0.append(2) } }
+    expect(order.withLock { $0.isEmpty }, "run must return before the teardown finishes")
+    expect(!teardown.wait(atMost: 0.05), "wait must give up on a stuck teardown")
+    gate.signal()
+    expect(teardown.wait(atMost: 5), "wait must return once teardown is done")
+    expect(order.withLock { $0 } == [1, 2], "Teardowns must run in order")
 }
 
 // 15. AudioRecorder API & private temporary WAV writing (no microphone needed).
