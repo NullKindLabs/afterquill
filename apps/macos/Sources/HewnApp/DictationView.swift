@@ -350,8 +350,8 @@ struct DictationView: View {
 
     @ViewBuilder
     private func languageRow(_ layout: HomeLayout) -> some View {
-        let mode = effectiveOutputMode(for: state.preferences)
-        let outputNote = Text(mode == .plain ? "Same language" : mode.displayName)
+        let mode = effectiveOutputMode(for: state.activePreferences)
+        let outputNote = Text(state.isEnglishOnly ? "Only English with Parakeet" : mode == .plain ? "Same language" : mode.displayName)
             .font(.system(size: 12.5))
             .quietInk()
         let picker = LanguagePicker(
@@ -363,6 +363,7 @@ struct DictationView: View {
         }
         .font(.system(size: 13))
         .frame(maxWidth: 310, alignment: .leading)
+        .disabled(state.isEnglishOnly)
 
         let languagesButton = Button("Languages") {
             state.settingsTab = .languages
@@ -396,7 +397,7 @@ struct DictationView: View {
 
     private var spokenLanguage: Binding<SpokenLanguage> {
         Binding(
-            get: { state.preferences.spokenLanguage },
+            get: { state.activePreferences.spokenLanguage },
             set: { language in
                 state.selectSpokenLanguage(language)
             }

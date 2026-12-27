@@ -852,7 +852,10 @@ do {
     var enabledLatency = legacyLatency
     enabledLatency.warmSpeechHelper = false
     enabledLatency.latencyDiagnostics = true
+    expect(!legacyLatency.useParakeet, "legacy settings keep Whisper")
+    enabledLatency.useParakeet = true
     let roundtrip = try decoder.decode(AppSettings.self, from: try encoder.encode(enabledLatency))
+    expect(roundtrip.useParakeet, "the choice of Parakeet is saved")
     expect(!roundtrip.warmSpeechHelper && roundtrip.latencyDiagnostics, "diagnostics/helper settings roundtrip")
     expect(AppSettings.default.warmSpeechHelper && !AppSettings.default.latencyDiagnostics, "helper defaults on and diagnostics default off")
 } catch {
@@ -1219,6 +1222,25 @@ sampler.reset()
 expect(sampler.sample(at: 1.0) == .silence, "reset clears sampler history")
 expect(IndicatorSample.staticShape.current > 0 && IndicatorSample.staticShape.delayed > 0, "Reduce Motion uses the approved static shape")
 expect(IndicatorSampler.shoulderDelaySeconds == 0.075, "indicator shoulder delay matches ~75 ms plan")
+
+// Parakeet writes only English, so the app must agree with the backend on when it is in use.
+do {
+    func model(_ id: String, _ runtime: String = "whisper-cli") -> InstalledModel {
+        InstalledModel(id: id, kind: "speech", displayName: id, modelVersion: "1", runtime: runtime, promptTemplate: nil,
+                       installedAtUnix: 1, verifiedAtUnix: nil, files: [], licenseName: "", contextTokens: nil,
+                       downloadSizeBytes: 1, sourceUrl: nil)
+    }
+    let parakeet = model("parakeet", parakeetRuntime)
+    let small = model(defaultSpeechModelId), large = model(largeSpeechModelId)
+    var chosen = AppSettings.default
+    chosen.useParakeet = true
+    expect(parakeetInUse(models: [parakeet, small], settings: .default) == nil, "installing Parakeet does not replace Whisper")
+    expect(parakeetInUse(models: [parakeet, small], settings: chosen) == parakeet, "Parakeet is used when chosen")
+    expect(parakeetInUse(models: [parakeet], settings: .default) == parakeet, "Parakeet is used when it is the only model")
+    expect(parakeetInUse(models: [small], settings: chosen) == nil, "without its file, the choice of Parakeet has no effect")
+    expect(whisperModel(in: [parakeet, large, small]) == small, "Whisper Small comes first")
+    expect(whisperModel(in: [parakeet, large]) == large, "Parakeet is never taken for Whisper")
+}
 
 // Language guidance: point at the model that helps, and stay silent when nothing needs saying.
 func guidance(_ spoken: SpokenLanguage, _ mode: OutputMode, large: Bool = false, translator: Bool = false) -> LanguageGuidance? {

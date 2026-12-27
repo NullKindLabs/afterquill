@@ -249,6 +249,16 @@ pub fn validate_whisper_bin(path: &Path) -> Result<(), String> {
     Err("speech imports must be whisper.cpp ggml (.bin) models with the lmgg magic header".into())
 }
 
+/// Whether a valid speech model file holds a Parakeet model. The size of the vocabulary follows the
+/// magic number: 51864 or more for Whisper, 8192 or fewer for Parakeet.
+/// Keep in step with is_parakeet_file in scripts/worker-helper/hewn-whisper-helper.cpp.
+pub fn is_parakeet_bin(path: &Path) -> bool {
+    let mut header = [0u8; 8];
+    let read = File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    let vocabulary = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    read.is_ok() && header.starts_with(b"lmgg") && (1..51_864).contains(&vocabulary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

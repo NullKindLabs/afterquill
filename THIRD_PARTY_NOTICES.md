@@ -27,6 +27,7 @@ The worker bundle includes `LICENSES.txt` next to the two static binaries and li
 | --- | --- | --- | --- |
 | Whisper Small multilingual weights, q5_1 ggml (`ggml-small-q5_1.bin`) | Speech recognition for 22 languages | MIT (OpenAI Whisper weights; conversion by whisper.cpp) | https://huggingface.co/ggerganov/whisper.cpp |
 | Whisper Large v3 multilingual weights, q5_0 ggml (`ggml-large-v3-q5_0.bin`) | Optional speech recognition for Kannada, Hindi, Tamil and the Beta languages | MIT (OpenAI Whisper weights; conversion by whisper.cpp) | https://huggingface.co/ggerganov/whisper.cpp |
+| Parakeet TDT 0.6B v3 weights, q8_0 ggml (`ggml-parakeet-tdt-0.6b-v3-q8_0.bin`) | Optional speech recognition for English | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (model: NVIDIA; converted to ggml and quantized by ggml-org) | https://huggingface.co/ggml-org/parakeet-GGUF |
 | Gemma 4 E2B Instruct Q4_0 GGUF (`gemma-4-E2B-it-Q4_0.gguf`) | Optional local translation | Apache-2.0 (model: Google DeepMind; GGUF conversion by ggml-org) | https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF |
 | SmolLM2-360M-Instruct Q4_K_M GGUF | Optional local rewrite draft | Apache-2.0 (model: Hugging Face SmolLM2-360M-Instruct; quantization by bartowski) | https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF |
 

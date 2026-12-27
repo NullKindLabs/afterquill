@@ -30,7 +30,7 @@ use hewn_runtime::dictation::{speech_path, transcribe_dictation, translate_local
 use hewn_runtime::download::{fetch_catalog_model, DownloadProgress, DownloadService};
 use hewn_runtime::models::{
     active_model_for, check_entry_compatibility, import_rewrite_model, import_speech_model,
-    list_installed, remove_model, rollback_model, speech_model_for,
+    is_parakeet, list_installed, parakeet_in_use, remove_model, rollback_model, speech_model_for,
     supports_english_translation, verify_model, InstalledModel, ENGLISH_TRANSLATION_MODEL_ID,
 };
 use hewn_runtime::paths::HewnPaths;
@@ -158,6 +158,20 @@ fn prepare_render_preferences(
         prefs.kn_script = v;
     }
     prefs
+}
+
+/// Parakeet writes only English. Every other request gets a Whisper model.
+fn dictation_model(
+    paths: &HewnPaths,
+    settings: &AppSettings,
+    language: SpokenLanguage,
+    task: SpeechTask,
+) -> Option<InstalledModel> {
+    let english = language == SpokenLanguage::En && task == SpeechTask::Transcribe;
+    english
+        .then(|| parakeet_in_use(paths, settings))
+        .flatten()
+        .or_else(|| speech_model_for(paths, language, task))
 }
 
 fn ensure_translation_model(task: SpeechTask, model: &InstalledModel) -> Result<(), String> {
@@ -605,7 +619,11 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             let app_id = args.get("appId").and_then(Value::as_str);
             let global = load_preferences(&handle.paths).unwrap_or_default();
             let overrides = load_overrides(&handle.paths).unwrap_or_default();
-            let resolved = resolve_preferences(&global, &overrides, app_id);
+            let mut resolved = resolve_preferences(&global, &overrides, app_id);
+            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            if parakeet_in_use(&handle.paths, &settings).is_some() {
+                resolved = resolved.english_only();
+            }
             Ok(serde_json::to_value(resolved).map_err(|e| e.to_string())?)
         }
 
@@ -671,7 +689,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                 Some(value) => serde_json::from_value(value.clone()).map_err(|e| e.to_string())?,
                 None => SpeechTask::default(),
             };
-            let Some(model) = speech_model_for(&handle.paths, language, task) else {
+            let Some(model) = dictation_model(&handle.paths, &settings, language, task) else {
                 return Ok(json!({ "prepared": false, "worker": "cli", "reason": "no_model" }));
             };
             let Ok(model_path) = model.primary_path(&handle.paths) else {
@@ -712,21 +730,23 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             let task = req.task.unwrap_or_default();
             let cancel = if req.ahead { &handle.ahead_cancel } else { &handle.worker_cancel };
             cancel.store(false, Ordering::SeqCst);
-            let model = speech_model_for(&handle.paths, req.language, task)
+            let settings = load_app_settings(&handle.paths).unwrap_or_default();
+            let model = dictation_model(&handle.paths, &settings, req.language, task)
                 .ok_or("No local speech model is installed. Download or import one in Local models.")?;
             ensure_translation_model(task, &model)?;
             let whisper_cli = handle
                 .find_worker(WHISPER_BIN)
                 .ok_or_else(|| "Bundled whisper-cli worker is missing".to_string())?;
-            let settings = load_app_settings(&handle.paths).unwrap_or_default();
             handle
                 .speech_helper
                 .set_idle_timeout(idle_timeout_from_settings(&settings));
             let warm = settings.warm_speech_helper;
+            // Only the helper can run Parakeet, so it runs even when it must not stay loaded.
+            let parakeet = is_parakeet(&model);
             let workers = DictationWorkers {
                 paths: &handle.paths,
                 whisper_cli,
-                helper: warm
+                helper: (warm || parakeet)
                     .then(|| handle.find_worker(HELPER_BIN))
                     .flatten()
                     .map(|bin| (bin, &handle.speech_helper)),
@@ -735,8 +755,11 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                 cancel,
                 ahead: req.ahead,
             };
-            let result = transcribe_dictation(&workers, model, Path::new(&req.wav_path), req.language, task)
-                .map_err(|e| e.to_string())?;
+            let result = transcribe_dictation(&workers, model, Path::new(&req.wav_path), req.language, task);
+            if parakeet && !warm {
+                handle.speech_helper.release_in_background();
+            }
+            let result = result.map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
         }
 
@@ -1381,6 +1404,39 @@ mod tests {
             sink: Arc::new(Mutex::new(EventSink { ctx: 0, cb: None })),
         };
         (handle, root)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parakeet_makes_every_app_english_and_gets_no_other_language() {
+        use hewn_runtime::models::ModelSource;
+        let (handle, root) = temp_handle("parakeet", "whisper-small-q5_1", ModelSource::Curated);
+        let file = root.join("parakeet.bin");
+        let mut bytes = b"lmgg\0\x20\0\0".to_vec();
+        bytes.resize(1024 * 1024 + 16, 0);
+        std::fs::write(&file, bytes).unwrap();
+        let parakeet = import_speech_model(&handle.paths, &file, None).unwrap();
+        let hindi = GlobalPreferences { spoken_language: SpokenLanguage::Hi, ..GlobalPreferences::default() };
+        save_preferences(&handle.paths, &hindi).unwrap();
+        let language = || dispatch(&handle, "resolve_prefs", json!({"appId": "com.apple.Notes"})).unwrap()["spokenLanguage"].clone();
+        assert_eq!(language(), "hi");
+
+        let settings = AppSettings { use_parakeet: true, ..AppSettings::default() };
+        save_app_settings(&handle.paths, &settings).unwrap();
+        assert_eq!(language(), "en");
+        let model = |language, task| dictation_model(&handle.paths, &settings, language, task).unwrap().id;
+        assert_eq!(model(SpokenLanguage::En, SpeechTask::Transcribe), parakeet.id);
+        for language in SpokenLanguage::ALL {
+            assert_eq!(model(language, SpeechTask::TranslateToEnglish), "whisper-small-q5_1");
+            if language != SpokenLanguage::En {
+                assert_eq!(model(language, SpeechTask::Transcribe), "whisper-small-q5_1");
+            }
+        }
+
+        // The saved language comes back with Whisper.
+        save_app_settings(&handle.paths, &AppSettings::default()).unwrap();
+        assert_eq!(language(), "hi");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]

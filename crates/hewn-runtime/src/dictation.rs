@@ -15,16 +15,16 @@ use hewn_core::SpokenLanguage;
 use serde::Serialize;
 
 use crate::models::{
-    active_model_for, is_large_speech_model, speech_model_for, standard_speech_model, supports_english_translation,
+    active_model_for, is_large_speech_model, is_parakeet, speech_model_for, standard_speech_model, supports_english_translation,
     InstalledModel,
 };
 use crate::paths::HewnPaths;
-use crate::speech_helper::{transcribe_speech, WarmSpeechManager};
+use crate::speech_helper::{transcribe_speech, WarmSpeechManager, HELPER_BIN};
 use crate::speech_windows::Recording;
 use crate::store::load_glossary;
 use crate::temp::TempGuard;
 use crate::workers::{
-    translate_with_llama, SpeechTask, TranscriptionOutput, TranscriptionTimings, WorkerError, LLAMA_BIN,
+    translate_with_llama, worker_threads, SpeechTask, TranscriptionOutput, TranscriptionTimings, WorkerError, LLAMA_BIN,
 };
 
 /// Limit for all speech passes of one dictation together, plus the length of the recording. The
@@ -91,7 +91,7 @@ pub fn speech_path(task: SpeechTask, model_id: &str, text_translated: bool) -> S
     }
 }
 
-/// `model` comes from [`speech_model_for`]. Auto may switch to the large model on the way.
+/// `model` comes from [`speech_model_for`], or is a Parakeet model for English. Auto may switch to the large model on the way.
 pub fn transcribe_dictation(
     workers: &DictationWorkers,
     model: InstalledModel,
@@ -130,6 +130,11 @@ pub fn transcribe_dictation(
             let mut heard = speech.transcribe(standard, language, language, standard_task)?;
             heard.review = heard.review.or(Some(FELL_BACK));
             heard
+        }
+        // Whisper is as good in English, only slower.
+        Err(error) if is_parakeet(&model) && worth_retrying(&error) => {
+            let Some(whisper) = speech_model_for(workers.paths, language, task) else { return Err(error) };
+            speech.transcribe(&whisper, language, language, task)?
         }
         result => result?,
     };
@@ -373,6 +378,15 @@ impl<'a> Speech<'a> {
         let model_path = model
             .primary_path(workers.paths)
             .map_err(|e| WorkerError::NotAvailable(e.to_string()))?;
+        if is_parakeet(model) {
+            // whisper-cli cannot read this model.
+            let (helper, manager) =
+                workers.helper.as_ref().ok_or_else(|| WorkerError::NotAvailable(HELPER_BIN.into()))?;
+            let threads = worker_threads();
+            return manager.transcribe(
+                helper, &model.id, &model_path, wav, language, task, threads, timeout, workers.cancel, workers.ahead,
+            );
+        }
         transcribe_speech(
             &workers.whisper_cli,
             workers.helper.as_ref().map(|(bin, _)| bin.as_path()),
@@ -595,6 +609,25 @@ mod tests {
         let words: Vec<_> = (2..=runs.len()).map(|n| format!("w{n}")).collect();
         assert_eq!(output.text, words.join(" "));
         assert_eq!((output.detected_language.as_deref(), output.needs_review), (Some("kn"), None));
+    }
+
+    #[test]
+    fn a_failed_parakeet_run_falls_back_to_whisper() {
+        let fake = Fake::new("parakeet", &[ENGLISH_TRANSLATION_MODEL_ID], 2, "echo words");
+        let mut parakeet = installed("parakeet");
+        parakeet.runtime = hewn_core::packs::PARAKEET_RUNTIME.into();
+        std::fs::write(fake.paths.blob_path("parakeet"), b"model").unwrap();
+        let dictate = |model: &InstalledModel| {
+            transcribe_dictation(&fake.workers(), model.clone(), &fake.wav(), SpokenLanguage::En, SpeechTask::Transcribe)
+        };
+        // Without the helper nothing can run Parakeet, and whisper-cli must not get its file.
+        let output = dictate(&parakeet).unwrap();
+        assert_eq!((output.text.as_str(), output.model_id.as_str()), ("words", ENGLISH_TRANSLATION_MODEL_ID));
+        assert_eq!(fake.runs(), ["whisper-small-q5_1 en capture.wav "]);
+
+        std::fs::remove_file(fake.paths.installed_record_path(ENGLISH_TRANSLATION_MODEL_ID).unwrap()).unwrap();
+        assert!(matches!(dictate(&parakeet), Err(WorkerError::NotAvailable(_))));
+        assert_eq!(fake.runs().len(), 1);
     }
 
     #[test]

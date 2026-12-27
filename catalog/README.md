@@ -14,7 +14,7 @@
 ```
 
 - Signature is Ed25519 over the compact canonical JSON of `payload` (object keys sorted because `serde_json::Map` uses `BTreeMap` by default). Whitespace in the file does not matter.
-- `crates/hewn-runtime/src/catalog.rs` embeds the trusted key id and hex public key. Unknown key ids, bad signatures, unsupported schema versions, duplicate ids, invalid SHA-256 values, missing https/allowlisted hosts, size mismatches, non-`whisper-cli`/`llama-cli` runtimes, rewrite context below 2,048, translation context below 4,096, or language packs other than exactly en/es/fr/hi/kn are rejected.
+- `crates/hewn-runtime/src/catalog.rs` embeds the trusted key id and hex public key. Unknown key ids, bad signatures, unsupported schema versions, duplicate ids, invalid SHA-256 values, missing https/allowlisted hosts, size mismatches, runtimes other than `whisper-cli`, `llama-cli` and `parakeet` (speech only), rewrite context below 2,048, translation context below 4,096, or language packs other than exactly en/es/fr/hi/kn are rejected.
 - The signing key is `afterquill-2026`. It replaced `hewn-dev-2026` on 25 December 2026. A maintainer holds the secret key file (mode 0600) outside the repository, with a backup. It is never in CI, in the repository or in the app. If it is lost, generate a new pair, embed the new public key and change the key id in the same commit. Each app version trusts only the catalog it was built with, so a new key does not affect installed apps.
 
 ### Signing workflow
@@ -30,6 +30,17 @@ cargo run -q -p hewn-cli -- catalog verify
 # 4. Rebuild the app (catalog is embedded at compile time):
 ./apps/macos/scripts/build-dmg.sh
 ```
+
+### Entries that wait for a signature
+
+`catalog/unsigned/` has entries that are ready but not in the signed catalog, so the app does not offer them. A test checks that they pass validation. To add Parakeet, run this before step 2, then delete the unsigned file:
+
+```bash
+jq '.payload.models += [input] | .payload.sequence += 1' \
+  catalog/catalog.json catalog/unsigned/parakeet-tdt-0.6b-v3-q8_0.json > /tmp/catalog.json && mv /tmp/catalog.json catalog/catalog.json
+```
+
+Parakeet runs only in the speech helper (runtime `parakeet`), only on macOS and only for English. Until the entry is signed, import the file from its `url` in Settings, Local models.
 
 Generate a new key pair, outside the repository:
 

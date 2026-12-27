@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hewn_core::packs::{file_sha256_hex, ModelEntry, ModelFile, ModelKind};
+use hewn_core::packs::{file_sha256_hex, ModelEntry, ModelFile, ModelKind, PARAKEET_RUNTIME};
+use hewn_core::prefs::AppSettings;
 use hewn_core::rewrite::PromptTemplate;
 use hewn_core::SpokenLanguage;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::gguf::{inspect_gguf, validate_whisper_bin};
+use crate::gguf::{inspect_gguf, is_parakeet_bin, validate_whisper_bin};
 use crate::paths::{safe_model_id, HewnPaths};
 use crate::store::{atomic_write, now_unix};
 use crate::temp::{unique_temp_path, TempGuard};
@@ -240,7 +241,21 @@ pub fn is_large_speech_model(model: &InstalledModel) -> bool {
     model.id == LARGE_SPEECH_MODEL_ID && model.source == ModelSource::Curated
 }
 
-/// Speech model for one dictation: the large one, when installed, for languages that need it and
+pub fn is_parakeet(model: &InstalledModel) -> bool {
+    model.kind == ModelKind::Speech && model.runtime == PARAKEET_RUNTIME
+}
+
+/// The Parakeet model to dictate with: when the user chose it, or when there is no Whisper model.
+/// All dictation is in English then. Keep in step with parakeetInUse in Models.swift.
+pub fn parakeet_in_use(paths: &HewnPaths, settings: &AppSettings) -> Option<InstalledModel> {
+    let models = list_installed(paths);
+    if !settings.use_parakeet && select_active_model(&models, ModelKind::Speech).is_some() {
+        return None;
+    }
+    models.into_iter().find(is_parakeet)
+}
+
+/// Whisper model for one dictation: the large one, when installed, for languages that need it and
 /// for English translation that the active model cannot do; otherwise the normal active model.
 pub fn speech_model_for(paths: &HewnPaths, language: SpokenLanguage, task: SpeechTask) -> Option<InstalledModel> {
     let mut models = list_installed(paths);
@@ -274,17 +289,16 @@ fn select_speech_model(models: &[InstalledModel], language: SpokenLanguage, task
     active
 }
 
-/// Select the active model for a kind without letting user imports silently replace the
+/// Select the active model for a kind, never a Parakeet one (see [`parakeet_in_use`]), without letting user imports silently replace the
 /// curated default. Curated installs always take precedence (preferring Afterquill's defaults, then
 /// the newest catalog sequence). The large speech model is an addition for some languages, so it
 /// becomes active only when there is no other speech model. If only user imports exist, the earliest-installed import stays
 /// active so importing another file does not change which model dictation uses.
 pub fn select_active_model(models: &[InstalledModel], kind: ModelKind) -> Option<InstalledModel> {
-    let mut curated: Vec<&InstalledModel> = models
-        .iter()
-        .filter(|m| m.kind == kind && m.source == ModelSource::Curated)
-        .collect();
-    if models.iter().any(|m| m.kind == kind && !is_large_speech_model(m)) {
+    let models: Vec<&InstalledModel> = models.iter().filter(|m| m.kind == kind && !is_parakeet(m)).collect();
+    let mut curated: Vec<&InstalledModel> =
+        models.iter().copied().filter(|m| m.source == ModelSource::Curated).collect();
+    if models.iter().any(|m| !is_large_speech_model(m)) {
         curated.retain(|m| !is_large_speech_model(m));
     }
     let preferred_id = match kind {
@@ -303,10 +317,8 @@ pub fn select_active_model(models: &[InstalledModel], kind: ModelKind) -> Option
     if let Some(first) = curated.first() {
         return Some((*first).clone());
     }
-    let mut imported: Vec<&InstalledModel> = models
-        .iter()
-        .filter(|m| m.kind == kind && m.source == ModelSource::Imported)
-        .collect();
+    let mut imported: Vec<&InstalledModel> =
+        models.iter().copied().filter(|m| m.source == ModelSource::Imported).collect();
     imported.sort_by(|a, b| a.installed_at_unix.cmp(&b.installed_at_unix).then(a.id.cmp(&b.id)));
     imported.first().map(|m| (*m).clone())
 }
@@ -669,7 +681,11 @@ fn import_model_locked(
         }
         ModelKind::Speech => {
             validate_whisper_bin(source_path).map_err(ModelError::InvalidFile)?;
-            (None, "whisper-cli", "user-import".to_string())
+            let parakeet = is_parakeet_bin(source_path);
+            if parakeet && !cfg!(target_os = "macos") {
+                return Err(ModelError::Incompatible("Parakeet models work only in the macOS app".into()));
+            }
+            (None, if parakeet { PARAKEET_RUNTIME } else { "whisper-cli" }, "user-import".to_string())
         }
         ModelKind::Rewrite => {
             let info = inspect_gguf(source_path).map_err(ModelError::InvalidFile)?;
@@ -941,6 +957,38 @@ mod tests {
         let bad_path = dir.join("bad.bin");
         std::fs::write(&bad_path, b"not a model").unwrap();
         assert!(matches!(import_speech_model(&paths, &bad_path, None), Err(ModelError::InvalidFile(_))));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parakeet_is_used_only_when_chosen_or_alone() {
+        let paths = temp_paths("parakeet");
+        let file = |name: &str, vocabulary: u32| {
+            let mut bytes = b"lmgg".to_vec();
+            bytes.extend_from_slice(&vocabulary.to_le_bytes());
+            bytes.resize(1024 * 1024 + 16, 0);
+            let path = paths.tmp_dir().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let chosen = AppSettings { use_parakeet: true, ..AppSettings::default() };
+        let default = AppSettings::default();
+        assert_eq!(parakeet_in_use(&paths, &chosen), None);
+
+        let parakeet = import_speech_model(&paths, &file("parakeet.bin", 8192), None).unwrap();
+        assert!(is_parakeet(&parakeet));
+        assert_eq!(parakeet_in_use(&paths, &default).unwrap().id, parakeet.id);
+        assert_eq!(speech_model_for(&paths, SpokenLanguage::En, SpeechTask::Transcribe), None);
+
+        let whisper = import_speech_model(&paths, &file("whisper.bin", 51_865), None).unwrap();
+        assert!(!is_parakeet(&whisper));
+        assert_eq!(parakeet_in_use(&paths, &default), None);
+        assert_eq!(parakeet_in_use(&paths, &chosen).unwrap().id, parakeet.id);
+        for language in SpokenLanguage::ALL {
+            let model = speech_model_for(&paths, language, SpeechTask::Transcribe).unwrap();
+            assert_eq!(model.id, whisper.id, "{language:?}");
+        }
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 

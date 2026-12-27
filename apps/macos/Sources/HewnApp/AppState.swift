@@ -98,12 +98,25 @@ final class AppState: ObservableObject {
     }
 
     var speechModelInstalled: InstalledModel? {
-        // Same order as the backend: the default model, then an import. The large model is an
-        // addition for some languages, so it comes last.
-        let speech = installedModels.filter { $0.kind == "speech" }
-        return speech.first { $0.id == defaultSpeechModelId }
-            ?? speech.first { $0.id != largeSpeechModelId }
-            ?? speech.first
+        parakeetInUse(models: installedModels, settings: appSettings) ?? whisperModel(in: installedModels)
+    }
+
+    /// Whether the speech model writes only English. The saved languages stay as they are, for the
+    /// return to Whisper.
+    var isEnglishOnly: Bool { speechModelInstalled?.isParakeet == true }
+
+    /// The language and output that dictation really uses.
+    var activePreferences: GlobalPreferences {
+        isEnglishOnly ? preferences.selectingLanguage(.en) : preferences
+    }
+
+    func selectParakeet(_ selected: Bool) {
+        guard appSettings.useParakeet != selected else { return }
+        var next = appSettings
+        next.useParakeet = selected
+        saveAppSettings(next)
+        // The other model is not needed any more.
+        bridge?.releaseSpeechHelper()
     }
 
     var hasLargeSpeechModel: Bool {
@@ -452,6 +465,7 @@ final class AppState: ObservableObject {
     // MARK: - Persistence
 
     func selectSpokenLanguage(_ language: SpokenLanguage) {
+        guard !isEnglishOnly else { return }
         let next = preferences.selectingLanguage(language)
         guard next != preferences else { return }
         savePreferences(next)
@@ -817,14 +831,14 @@ final class AppState: ObservableObject {
         capturedTarget = target
         let resolved = (try? bridge.resolvePreferences(appId: target?.bundleId)) ?? ResolvedPreferences(
             schemaVersion: 1,
-            spokenLanguage: preferences.spokenLanguage,
-            hiScript: preferences.hiScript,
-            knScript: preferences.knScript,
+            spokenLanguage: activePreferences.spokenLanguage,
+            hiScript: activePreferences.hiScript,
+            knScript: activePreferences.knScript,
             resolvedFromApp: nil,
             spokenLanguageOverridden: false,
             hiScriptOverridden: false,
             knScriptOverridden: false,
-            outputMode: preferences.outputMode,
+            outputMode: activePreferences.outputMode,
             outputModeOverridden: false
         )
         // Capture one immutable preference snapshot and derived speech task for the whole
