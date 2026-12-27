@@ -263,39 +263,14 @@ fn push_name_matches(text: &str, out: &mut Vec<ValueSpan>) {
 }
 
 fn push_term_matches(text: &str, terms: &[String], out: &mut Vec<ValueSpan>) {
-    for term in terms {
-        let term = term.trim();
-        if term.is_empty() {
-            continue;
-        }
-        let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(term))) else {
-            continue;
-        };
-        let first_alnum = term.chars().next().is_some_and(|c| c.is_alphanumeric());
-        let last_alnum = term.chars().last().is_some_and(|c| c.is_alphanumeric());
-        for m in re.find_iter(text) {
-            if first_alnum {
-                if let Some(prev) = text[..m.start()].chars().next_back() {
-                    if crate::lang::continues_word(prev) {
-                        continue;
-                    }
-                }
-            }
-            if last_alnum {
-                if let Some(next) = text[m.end()..].chars().next() {
-                    if crate::lang::continues_word(next) {
-                        continue;
-                    }
-                }
-            }
-            out.push(ValueSpan {
-                category: ValueCategory::Term,
-                value: text[m.start()..m.end()].to_string(),
-                start: m.start(),
-                end: m.end(),
-            });
-        }
-    }
+    crate::protect::for_each_literal_term_match(text, terms, |start, end| {
+        out.push(ValueSpan {
+            category: ValueCategory::Term,
+            value: text[start..end].to_string(),
+            start,
+            end,
+        });
+    });
 }
 
 /// Extract protected values with non-overlapping, deterministic spans.
