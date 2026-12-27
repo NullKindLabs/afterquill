@@ -13,7 +13,7 @@ concurrency:
   group: pr33-mac-captures-${{ github.ref }}
   cancel-in-progress: true
 
-# Retry trigger after run 52156041160 was cancelled while queued for a macOS runner.
+# Retry trigger after runs 52156041160 and 52159756086 were cancelled while queued for a macOS runner.
 
 jobs:
   capture:
