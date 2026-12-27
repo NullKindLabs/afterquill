@@ -210,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard mainWindow === sender else { return }
         guard lifecycle.consumePendingHide(token: token, windowID: ObjectIdentifier(sender)) else { return }
         sender.orderOut(nil)
+        WindowVisibilityMonitor.notifyWindowChanged(sender)
     }
 
     private func finishReopenCheck(token: UInt64) {
@@ -254,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard mainWindow == nil, let window = findMainWindow() else { return }
         configureMainWindowIfNeeded(window)
         window.makeKeyAndOrderFront(nil)
+        WindowVisibilityMonitor.notifyWindowChanged(window)
     }
 
     private func installWindowDelegateProxy(on window: NSWindow) {
@@ -304,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
+        WindowVisibilityMonitor.notifyWindowChanged(window)
         NSApp.activate(ignoringOtherApps: true)
         return true
     }
@@ -464,6 +467,7 @@ struct RootView: View {
         }
         .buttonStyle(GlassButtonStyle())
         .glassTracking()
+        .trackWindowVisibility()
         .background(Color.clear)
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.hewnAccent, StudioInk(theme: theme, override: custom || raw.isEmpty ? state.appSettings.accent : nil))

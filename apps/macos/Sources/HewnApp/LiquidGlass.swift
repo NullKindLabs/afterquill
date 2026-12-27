@@ -87,11 +87,13 @@ struct GlassLens: View {
     @Environment(\.accessibilityReduceTransparency) private var solid
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.hewnAccent) private var accent
+    @Environment(\.hewnWindowVisible) private var windowVisible
 
     var body: some View {
         let tint = accent.theme.ink(scheme == .dark)
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving || solid)) { time in
-            let phase = moving && !solid ? time.date.timeIntervalSinceReferenceDate * 4.2 : 0
+        let animating = moving && !solid && windowVisible
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animating)) { time in
+            let phase = animating ? time.date.timeIntervalSinceReferenceDate * 4.2 : 0
             let wave = sin(phase)
             let shape = LiquidOutline(wave: wave)
             let rim = solid || contrast == .increased ? 0.78 : 0.40

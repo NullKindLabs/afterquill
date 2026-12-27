@@ -467,3 +467,4 @@ struct CaptureSampleBuffer {
         }
         return AudioChunkSlice(pieces: pieces)
     }
+}

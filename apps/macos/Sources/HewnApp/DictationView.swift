@@ -11,6 +11,7 @@ struct DictationView: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     @Environment(\.accessibilityReduceTransparency) private var solidSurfaces
+    @Environment(\.hewnWindowVisible) private var windowVisible
     @State private var scrollProgress: CGFloat = 0
     private var scrolled: Bool { scrollProgress > 0.01 }
     @State private var showSetupDetails = false
@@ -483,7 +484,7 @@ struct DictationView: View {
                 voiceLevel: { state.indicatorSample(at: $0).current }
             )
             .animation(
-                state.effectiveReduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.82),
+                windowVisible && !state.effectiveReduceMotion ? .spring(response: 0.55, dampingFraction: 0.82) : nil,
                 value: pose
             )
             .frame(width: layout.quillWidth, height: layout.quillHeight)
@@ -1152,6 +1153,7 @@ private struct QuillWaveform: View, Animatable {
     let ink: Color
     let reduceMotion: Bool
     let voiceLevel: (TimeInterval) -> Double
+    @Environment(\.hewnWindowVisible) private var windowVisible
     private var spread: Double
 
     init(
@@ -1173,7 +1175,7 @@ private struct QuillWaveform: View, Animatable {
     }
 
     private var isMoving: Bool {
-        !reduceMotion && (pose == .listening || pose == .writing)
+        windowVisible && !reduceMotion && (pose == .listening || pose == .writing)
     }
 
     var body: some View {
