@@ -38,7 +38,7 @@ struct PromptModelPicker: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
                 if models.choices.isEmpty {
-                    Text("Download a text model below or add a trusted GGUF file.").font(.caption).quietInk()
+                    Text("Download a text model above or add a trusted GGUF file.").font(.caption).quietInk()
                 } else {
                     Text(models.selected?.name.lowercased().contains("smollm2") == true ? "SmolLM2 works best with short requests. Check the result before sending." : "Use a chat or instruction model. Larger models may take longer.").font(.caption).quietInk()
                 }

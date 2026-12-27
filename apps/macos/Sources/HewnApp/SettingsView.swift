@@ -599,32 +599,17 @@ struct SettingsView: View {
     // MARK: - Local Models
 
     private var modelsTab: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Local models").font(.system(size: 24, weight: .semibold))
-            Text("Catalog sequence \(state.catalog?.sequence ?? 1) · signed Ed25519 (\(state.catalog?.keyId ?? "dev")). All inference runs offline inside a network-denied sandbox.")
-                .font(.system(size: 12))
-                .quietInk()
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Local models").font(.system(size: 24, weight: .semibold))
+                SpeechSummaryText(markdown: state.speechStatus.summary)
+            }
+
+            LocalModelsSections(state: state)
 
             PromptModelPicker(models: state.promptModels)
                 .onAppear { state.promptModels.refresh(state.installedModels) }
-            SpeechModelPicker(state: state)
-            if let models = state.catalog?.models {
-                ForEach(models) { entry in
-                    ModelCardView(
-                        entry: entry,
-                        installed: state.installedModels.first(where: { $0.id == entry.id }),
-                        progress: state.activeDownloads[entry.id],
-                        busy: state.isBusyModelOp,
-                        workerAvailable: entry.kind == "speech" ? state.workerStatus.whisperAvailable : state.workerStatus.llamaAvailable,
-                        onDownload: { state.downloadModel(entry.id) },
-                        onCancel: { state.cancelDownload() },
-                        onImport: entry.isDefault == true ? { state.importModelPrompt(kind: entry.kind) } : nil,
-                        onVerify: { state.verifyModel(entry.id) },
-                        onRollback: { state.rollbackModel(entry.id) },
-                        onRemove: { state.removeModel(entry.id) }
-                    )
-                }
-            }
+                .onChange(of: state.installedModels) { state.promptModels.refresh($0) }
         }
     }
 
@@ -891,144 +876,3 @@ private struct LanguageCell: View {
 }
 
 let parakeetLanguageNote = "Parakeet writes only English, in every app. To speak another language, choose Whisper in Local models."
-
-/// Choose the model for dictation. The language settings follow it: Parakeet knows only English.
-struct SpeechModelPicker: View {
-    @ObservedObject var state: AppState
-
-    private var whisper: InstalledModel? { whisperModel(in: state.installedModels) }
-    private var parakeet: InstalledModel? { state.installedModels.first { $0.isParakeet } }
-    /// Models from the catalog have their own card with Download and Remove.
-    private var isInCatalog: Bool {
-        state.catalog?.models.contains { $0.runtime == parakeetRuntime } == true
-    }
-
-    var body: some View {
-        GlassCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Speech model for dictation")
-                    .font(.system(size: 14.5, weight: .semibold))
-                Picker("Speech model for dictation", selection: Binding(
-                    get: { state.isEnglishOnly },
-                    set: { state.selectParakeet($0) }
-                )) {
-                    Text("Whisper: all languages").tag(false)
-                    Text("Parakeet: fastest, only English").tag(true)
-                }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-                .disabled(parakeet == nil || whisper == nil)
-
-                Text(note)
-                    .font(.system(size: 12))
-                    .quietInk()
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let parakeet, parakeet.id.hasPrefix("imported-") {
-                    Button("Remove \(parakeet.displayName)", role: .destructive) { state.removeModel(parakeet.id) }
-                        .controlSize(.small)
-                        .disabled(state.isBusyModelOp)
-                } else if parakeet == nil {
-                    Button("Import a Parakeet file…") { state.importModelPrompt(kind: "speech") }
-                        .controlSize(.small)
-                        .disabled(state.isBusyModelOp)
-                }
-            }
-        }
-    }
-
-    private var note: String {
-        if parakeet == nil {
-            return isInCatalog
-                ? "To use Parakeet, download it below."
-                : "To use Parakeet, import its ggml model file."
-        }
-        if state.isEnglishOnly {
-            return whisper == nil ? "To speak another language, download Whisper below." : parakeetLanguageNote
-        }
-        return "Parakeet is faster than Whisper, but writes only English."
-    }
-}
-
-struct ModelCardView: View {
-    let entry: ModelEntry
-    let installed: InstalledModel?
-    let progress: DownloadProgressEvent?
-    let busy: Bool
-    let workerAvailable: Bool
-    let onDownload: () -> Void
-    let onCancel: () -> Void
-    /// Nil for optional models, which only come from the signed catalog.
-    let onImport: (() -> Void)?
-    let onVerify: () -> Void
-    let onRollback: () -> Void
-    let onRemove: () -> Void
-
-    private var isRequired: Bool { entry.kind == "speech" && entry.isDefault == true }
-    private var badge: (text: String, tone: StatusBadge.Tone) {
-        guard installed != nil else { return isRequired ? ("Required", .warn) : ("Optional", .neutral) }
-        return workerAvailable ? ("Offline ready", .ok) : ("Worker missing", .warn)
-    }
-
-    var body: some View {
-        GlassCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            Text(entry.displayName)
-                                .font(.system(size: 14.5, weight: .semibold))
-                            StatusBadge(
-                                text: badge.text,
-                                tone: badge.tone
-                            )
-                        }
-                        Text("\(formatBytes(entry.downloadSizeBytes)) · \(entry.licenseName) · \(entry.modelVersion)")
-                            .font(.system(size: 12))
-                            .quietInk()
-                    }
-                    Spacer()
-                }
-
-                if let desc = entry.description {
-                    Text(desc)
-                        .font(.system(size: 12.5))
-                        .quietInk()
-                }
-
-                if let progress {
-                    VStack(alignment: .leading, spacing: 4) {
-                        let total = Double(progress.totalBytes ?? entry.downloadSizeBytes)
-                        let done = Double(progress.bytesDownloaded ?? 0)
-                        ProgressView(value: total > 0 ? min(1.0, done / total) : 0)
-                        HStack {
-                            Text("\(progress.state.capitalized): \(formatBytes(progress.bytesDownloaded ?? 0)) / \(formatBytes(progress.totalBytes ?? entry.downloadSizeBytes))")
-                                .font(.system(size: 11.5))
-                                .quietInk()
-                            Spacer()
-                            Button("Cancel", action: onCancel)
-                                .controlSize(.small)
-                        }
-                    }
-                } else {
-                    HStack(spacing: 8) {
-                        if installed == nil {
-                            HewnPrimaryButton("Download", action: onDownload)
-                                .controlSize(.small)
-                                .disabled(busy)
-                            if let onImport {
-                                Button("Import local file…", action: onImport)
-                                    .controlSize(.small)
-                                    .disabled(busy)
-                            }
-                        } else {
-                            Button("Verify", action: onVerify).controlSize(.small).disabled(busy)
-                            Button("Rollback", action: onRollback).controlSize(.small).disabled(busy)
-                            Button("Remove", role: .destructive, action: onRemove).controlSize(.small).disabled(busy)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
