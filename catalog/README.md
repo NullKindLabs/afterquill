@@ -27,7 +27,7 @@ scripts/sign-catalog.sh /path/outside/the/repository/signing-key.json
 
 The command adds the entries, increases `sequence` by 1, signs the catalog, checks the signature against the embedded public key and deletes the unsigned files. If a step fails, it puts all files back. Then commit `catalog/` and build the app again, because the catalog is embedded at compile time.
 
-Parakeet runs only in the speech helper (runtime `parakeet`), only on macOS and only for English. Until the entry is signed, import the file from its `url` in Settings, Local models.
+Parakeet runs only in the speech helper (runtime `parakeet`), only on macOS and only for English.
 
 ### Change an entry that is already signed
 
