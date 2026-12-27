@@ -253,6 +253,11 @@ extension DeliveryReceipt {
         ClipboardWriteStatus(rawValue: clipboardStatusRaw) ?? .notRequested
     }
 
+    /// Command-V was sent as intended. Nothing went wrong; the field just was not read back.
+    var pasteWasSent: Bool {
+        outcome == .unconfirmed && insertionMethod == .commandV
+    }
+
     init(from result: DirectDeliveryResult) {
         let mappedOutcome: DeliveryOutcome
         switch result.outcome {
@@ -335,7 +340,7 @@ enum DeliveryMessagePolicy {
             return "Rendering failed. Copying to your clipboard failed; copy or review in Afterquill if needed."
         case .overwrittenByUser:
             return "Rendering failed. Your clipboard changed during dictation, so your newer copy was kept; copy or review in Afterquill if needed."
-        case .notRequested:
+        case .notRequested, .temporary:
             return "Rendering failed. Clipboard was left unchanged; copy or review in Afterquill if needed."
         }
     }
@@ -356,8 +361,8 @@ struct AccessibilityReadinessCopy: Equatable, Sendable {
         if accessibilityGranted {
             status = "On"
             detail = copyToClipboard
-                ? "Inserts directly where your cursor is and leaves a copy on your clipboard."
-                : "Inserts directly where your cursor is while leaving your clipboard unchanged."
+                ? "Inserts where your cursor is and leaves a copy on your clipboard."
+                : "Inserts where your cursor is. If an app only accepts a paste, Afterquill uses your clipboard briefly, then restores it."
             readySummary = "All ready"
         } else if copyToClipboard {
             status = "Copy only"
