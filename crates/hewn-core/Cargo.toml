@@ -9,6 +9,7 @@ description = "Pure, offline Afterquill core: preferences, deterministic script 
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+regex-syntax = "0.8"
 sha2.workspace = true
 hex.workspace = true
 base64.workspace = true

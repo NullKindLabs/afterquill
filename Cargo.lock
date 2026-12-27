@@ -217,6 +217,7 @@ dependencies = [
  "hex",
  "rand_core",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha2",
