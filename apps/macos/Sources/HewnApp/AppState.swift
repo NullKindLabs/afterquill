@@ -981,7 +981,7 @@ final class AppState: ObservableObject {
         lastFailureSuggestsBuiltInMic = false
         let target = capturedTarget
         runTranscriptionPipeline(
-            captured: samples,
+            captured: AudioChunkSlice(samples),
             session: session,
             target: target,
             live: nil,
@@ -1195,7 +1195,7 @@ final class AppState: ObservableObject {
                 return
             }
             runTranscriptionPipeline(
-                captured: result.samples,
+                captured: result.chunks,
                 session: session,
                 target: target,
                 live: live,
@@ -1270,7 +1270,7 @@ final class AppState: ObservableObject {
     }
 
     private func runTranscriptionPipeline(
-        captured: [Float],
+        captured: AudioChunkSlice,
         session initialSession: ActiveSession,
         target: CapturedTarget?,
         live: LiveTranscription?,
@@ -1663,7 +1663,7 @@ final class AppState: ObservableObject {
             }
             if result.hasUsableAudio {
                 runTranscriptionPipeline(
-                    captured: result.samples,
+                    captured: result.chunks,
                     session: session,
                     target: capturedTarget,
                     live: live,

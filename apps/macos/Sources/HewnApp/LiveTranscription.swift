@@ -6,7 +6,26 @@ protocol LiveAudio: Sendable {
     func isRecording() -> Bool
     func audio(from offset: Int) -> [Float]
     func nextStableSegment(after offset: Int) -> [Float]?
+    func nextStableSegmentEnd(after offset: Int) -> Int?
+    func sampleSlice(in range: Range<Int>) -> AudioChunkSlice?
     func writeSegment(_ samples: [Float], in directory: URL) throws -> URL
+    func writeSegment(_ samples: AudioChunkSlice, in directory: URL) throws -> URL
+}
+
+extension LiveAudio {
+    func nextStableSegmentEnd(after offset: Int) -> Int? {
+        nextStableSegment(after: offset).map { offset + $0.count }
+    }
+
+    func sampleSlice(in range: Range<Int>) -> AudioChunkSlice? {
+        let samples = Array(audio(from: range.lowerBound).prefix(range.count))
+        guard samples.count == range.count else { return nil }
+        return AudioChunkSlice(samples)
+    }
+
+    func writeSegment(_ samples: AudioChunkSlice, in directory: URL) throws -> URL {
+        try writeSegment(samples.toArray(), in: directory)
+    }
 }
 
 extension AudioRecorder: LiveAudio {}
@@ -60,10 +79,18 @@ final class LiveTranscription: Sendable {
         worker = Task.detached(priority: .utility) {
             var progress = Progress(joinsParts: joinsParts)
             func start(_ range: Range<Int>, isPart: Bool) {
-                let samples = Array(recorder.audio(from: range.lowerBound).prefix(range.count))
-                guard samples.count == range.count else { return }
+                guard let slice = recorder.sampleSlice(in: range), slice.count == range.count else { return }
+                // Release the slice reference deterministically once the WAV is written, before
+                // transcription blocks inside `transcribe(url)`.
+                let pending = OSAllocatedUnfairLock<AudioChunkSlice?>(initialState: slice)
                 progress.start(Job(range: range, isPart: isPart) {
-                    let url = try recorder.writeSegment(samples, in: directory)
+                    func prepareURL() throws -> URL {
+                        guard let chunk = pending.withLock({ let s = $0; $0 = nil; return s }) else {
+                            throw CancellationError()
+                        }
+                        return try recorder.writeSegment(chunk, in: directory)
+                    }
+                    let url = try prepareURL()
                     defer { try? FileManager.default.removeItem(at: url) }
                     return try transcribe(url)
                 })
@@ -74,8 +101,8 @@ final class LiveTranscription: Sendable {
                 await progress.update(stopRequest)
                 if progress.canStart {
                     if progress.joinsParts, ticks % 9 == 0,
-                       let part = recorder.nextStableSegment(after: progress.prefix.count) {
-                        start(progress.prefix.count..<progress.prefix.count + part.count, isPart: true)
+                       let end = recorder.nextStableSegmentEnd(after: progress.prefix.count) {
+                        start(progress.prefix.count..<end, isPart: true)
                     } else if progress.shouldTry(), !Self.isSavingPower {
                         start(progress.prefix.count..<progress.tracker.count, isPart: false)
                     }
@@ -102,9 +129,15 @@ final class LiveTranscription: Sendable {
 
     /// `captured` is the whole recording. Returns only when the helper is free for the next request.
     func finish(_ captured: [Float]) async throws -> Ready {
+        try await finish(AudioChunkSlice(captured))
+    }
+
+    func finish(_ captured: AudioChunkSlice) async throws -> Ready {
         worker.cancel()
         var progress = await worker.value
-        progress.tracker.append(captured.dropFirst(progress.tracker.count))
+        for piece in captured.dropFirst(progress.tracker.count).pieces {
+            progress.tracker.append(piece)
+        }
         var ready = Ready()
         if let job = progress.job {
             if !job.isPart && progress.isQuiet(after: job) {

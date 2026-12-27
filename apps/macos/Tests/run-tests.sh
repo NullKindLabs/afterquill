@@ -67,6 +67,7 @@ run_swift_test HotkeyGestureTests -O -swift-version 6 \
 
 run_swift_test AudioRecorderSessionTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
+  "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
   "$APP_DIR/Tests/AudioRecorderSessionTests/main.swift"
 
 run_swift_test RecordingCueAuditTests -O -swift-version 6 \
@@ -95,6 +96,7 @@ run_swift_test AppIntegrationWiringTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/DictationGesture.swift" \
   "$APP_DIR/Sources/HewnApp/HotkeyState.swift" \
   "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
+  "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
   "$APP_DIR/Sources/HewnApp/DirectDelivery.swift" \
   "$APP_DIR/Sources/HewnApp/Models.swift" \
   "$APP_DIR/Sources/HewnApp/LatencyDiagnostics.swift" \
