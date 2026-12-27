@@ -1493,12 +1493,12 @@ final class AppState: ObservableObject {
         stopCaptureWatchdog()
         liveTranscription?.cancel()
         liveTranscription = nil
+        let activeGesture = sessionGate.activeGestureID
         sessionGate.clear()
         sessionCueGate.cancel()
         isCaptureStarting = false
         isCaptureRecovering = false
         let triggerMode = activeSession?.triggerMode ?? "hold"
-        let activeGesture = sessionGate.activeGestureID
         let outcome = recorder.cancelSession(waitForTeardown: false)
         if case .cancelled(_, _, let diagnostics) = outcome {
             recordCaptureOnlyLatency(
