@@ -235,9 +235,10 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Keep model loaded")
                                     .font(.system(size: 13, weight: .medium))
-                                Text("Unloads automatically on memory pressure, model change, or quit.")
+                                Text("Default is 30 seconds after last use. Stays loaded while recording, and unloads on memory pressure, model change, or quit.")
                                     .font(.system(size: 11.5))
                                     .quietInk()
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer()
                             Picker("Keep model loaded", selection: Binding(

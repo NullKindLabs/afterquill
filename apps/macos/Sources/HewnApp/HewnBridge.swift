@@ -231,6 +231,15 @@ final class HewnBridge: @unchecked Sendable {
         let _: Out? = try? invoke("release_speech_helper")
     }
 
+    func setSpeechHelperIdlePaused(_ paused: Bool) {
+        struct Args: Encodable { let paused: Bool }
+        struct Out: Decodable { let paused: Bool }
+        let _: Out? = try? invoke(
+            "set_speech_helper_idle_paused",
+            argsData: encodeJSON(Args(paused: paused))
+        )
+    }
+
     func rewriteText(renderedText: String, preferences: ResolvedPreferences) throws -> RewriteReview {
         struct Args: Encodable { let renderedText: String; let preferences: ResolvedPreferences }
         return try invoke("rewrite_text", argsData: encodeJSON(Args(renderedText: renderedText, preferences: preferences)))

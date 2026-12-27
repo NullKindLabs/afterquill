@@ -278,7 +278,7 @@ pub struct AppSettings {
     /// Experimental warm speech helper. Enabled by default.
     pub warm_speech_helper: bool,
     /// Idle timeout in seconds before unloading the warm speech helper.
-    /// `None` defaults to 90 s; `Some(0)` keeps it warm until memory pressure, model change, or quit.
+    /// `None` defaults to 30 s on macOS (90 s elsewhere); `Some(0)` keeps it warm until memory pressure, model change, or quit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_helper_idle_secs: Option<u64>,
     /// Opt-in local numeric latency diagnostics (no audio, transcript, app names or paths).
@@ -286,7 +286,7 @@ pub struct AppSettings {
 }
 
 pub const CURRENT_APP_SETTINGS_SCHEMA: u32 = 1;
-pub const DEFAULT_WARM_HELPER_IDLE_SECS: u64 = 90;
+pub const DEFAULT_WARM_HELPER_IDLE_SECS: u64 = if cfg!(target_os = "macos") { 30 } else { 90 };
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -416,7 +416,12 @@ mod tests {
         .unwrap();
         assert!(legacy.warm_speech_helper);
         assert_eq!(legacy.warm_helper_idle_secs, None);
-        assert_eq!(legacy.effective_warm_helper_idle_secs(), 90);
+        assert_eq!(legacy.effective_warm_helper_idle_secs(), DEFAULT_WARM_HELPER_IDLE_SECS);
+        if cfg!(target_os = "macos") {
+            assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, 30);
+        } else {
+            assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, 90);
+        }
         assert!(!legacy.latency_diagnostics);
         let mut explicit_settings = defaults.clone();
         explicit_settings.warm_speech_helper = false;
@@ -429,6 +434,18 @@ mod tests {
         let decoded: AppSettings = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded, explicit_settings);
         assert_eq!(decoded.effective_warm_helper_idle_secs(), 0);
+        for explicit_secs in [30_u64, 90, 300] {
+            let mut explicit = defaults.clone();
+            explicit.warm_helper_idle_secs = Some(explicit_secs);
+            let json = serde_json::to_string(&explicit).unwrap();
+            assert!(
+                json.contains(&format!("\"warmHelperIdleSecs\":{explicit_secs}")),
+                "{json}"
+            );
+            let roundtrip: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip.warm_helper_idle_secs, Some(explicit_secs));
+            assert_eq!(roundtrip.effective_warm_helper_idle_secs(), explicit_secs);
+        }
     }
 
     #[test]
