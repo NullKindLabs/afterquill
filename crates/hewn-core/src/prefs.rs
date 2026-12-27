@@ -303,6 +303,9 @@ pub struct AppSettings {
     pub latency_diagnostics: bool,
     /// Dictate with an installed Parakeet model instead of Whisper. It writes only English.
     pub use_parakeet: bool,
+    /// macOS: when the system default input is a Bluetooth microphone, record from another real
+    /// microphone if there is one. On by default, also for records without this key.
+    pub avoid_bluetooth_microphone: bool,
 }
 
 pub const CURRENT_APP_SETTINGS_SCHEMA: u32 = 1;
@@ -351,6 +354,7 @@ impl AppSettings {
             warm_helper_idle_secs: None,
             latency_diagnostics: false,
             use_parakeet: false,
+            avoid_bluetooth_microphone: true,
         }
     }
 
@@ -485,11 +489,13 @@ mod tests {
         }
         assert!(!legacy.latency_diagnostics);
         assert!(!legacy.use_parakeet);
+        assert!(legacy.avoid_bluetooth_microphone);
         let mut explicit_settings = defaults.clone();
         explicit_settings.warm_speech_helper = false;
         explicit_settings.warm_helper_idle_secs = Some(0);
         explicit_settings.latency_diagnostics = true;
         explicit_settings.use_parakeet = true;
+        explicit_settings.avoid_bluetooth_microphone = false;
         let wire = serde_json::to_string(&explicit_settings).unwrap();
         assert!(wire.contains("\"warmSpeechHelper\":false"), "{wire}");
         assert!(wire.contains("\"warmHelperIdleSecs\":0"), "{wire}");

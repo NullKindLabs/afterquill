@@ -70,7 +70,7 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 
 ### Verified Paste & Privacy
 - Captures frontmost app, Accessibility element, and **UTF-16 caret range** before recording — re-verifies all three before pasting
-- Never auto-pastes into secure fields, changed targets, or failed renders; falls back cleanly to clipboard copy
+- Never auto-pastes into secure fields, changed targets, or failed renders; the text stays ready to copy
 - **OS-enforced network denial** on every worker: `sandbox-exec` (macOS), `bubblewrap` (Linux), AppContainer (Windows)
 - Opt-in **History** (default 7-day retention on new opt-ins) stores transcript & app name only — **never audio**
 
@@ -230,8 +230,8 @@ python3 scripts/benchmark-dictation-latency.py \
 <summary><strong>Deep Dive: Delivery Safety, Warm Helper, Diagnostics & Limits</strong></summary>
 
 ### Delivery, clipboard & history guarantees
-- Before automatic paste, Afterquill reads the field baseline immediately before posting, computes the exact expected post-paste text in UTF-16 caret units, rejects no-op expectations, and requires exact readback equality before counting the paste as confirmed.
-- Clipboard writes are attempted once; failures fall back to manual copy without retrying. macOS provides no ownership-conditioned pasteboard restore primitive, so after a confirmed paste the transcript remains on your clipboard and the receipt states this explicitly.
+- On macOS, Afterquill first inserts through Accessibility and counts the text as inserted only after reading it back. This does not touch the clipboard. Browsers, Electron apps and other fields that ignore that write get one `⌘V` instead; delivery does not wait for it to show up.
+- For that `⌘V`, Afterquill saves your clipboard, writes the text marked as transient so clipboard managers can skip it, and puts your clipboard back after about a second. It restores only if nothing else changed the clipboard, and it does not mistake its own writes for yours. Password-manager content, promised files and clipboards over 64 MiB are never replaced; the text is then typed or left ready to copy. macOS has no atomic check-and-restore, so a copy made at the exact moment of the restore can be lost. Turn on **Keep dictation on clipboard** to leave the text there instead.
 - **History** (opt-in, off by default, max 200 newest-first entries) saves transcript text and source app name only — never audio. New opt-ins default to **7-day retention**; legacy opted-in records keep all entries until changed. Turning history off deletes it immediately.
 - Optional **local rewrites** remain off by default and always open in **Review** with per-hunk diff accept/reject and protected-span checks (URLs, emails, numbers, dates/times, names, glossary terms).
 

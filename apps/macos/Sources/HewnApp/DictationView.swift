@@ -161,6 +161,8 @@ struct DictationView: View {
                         hairline
                         settingsRow(microphoneRow(stacked: stacked))
                         hairline
+                        settingsRow(bluetoothMicrophoneRow)
+                        hairline
                         settingsRow(rewritesRow)
                         hairline
                         settingsRow(copyToClipboardRow)
@@ -205,7 +207,8 @@ struct DictationView: View {
             preferredUID: preferredMicrophoneUID,
             devices: microphoneSummaryItems,
             devicesLoaded: microphoneDiscovery.hasResult,
-            bluetoothDefaultMic: bluetoothDefaultMic
+            bluetoothDefaultMic: bluetoothDefaultMic,
+            avoidsBluetoothMicrophone: state.appSettings.avoidBluetoothMicrophone
         )
     }
 
@@ -322,6 +325,27 @@ struct DictationView: View {
         }
     }
 
+    private var bluetoothMicrophoneRow: some View {
+        let row = BluetoothMicrophoneToggle.resolve(
+            isOn: state.appSettings.avoidBluetoothMicrophone,
+            preferredUID: preferredMicrophoneUID
+        )
+        return Toggle(isOn: Binding(
+            get: { state.appSettings.avoidBluetoothMicrophone },
+            set: { state.setAvoidBluetoothMicrophone($0) }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(BluetoothMicrophoneToggle.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(row.detail)
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(!row.isEnabled)
+    }
+
     private func microphoneRow(stacked: Bool) -> some View {
         DictationSettingsRowLayout(stacked: stacked) {
             VStack(alignment: .leading, spacing: 2) {
@@ -403,9 +427,9 @@ struct DictationView: View {
             set: { state.setCopyDictationToClipboard($0) }
         )) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Copy dictation to clipboard")
+                Text("Keep dictation on clipboard")
                     .font(.system(size: 13.5, weight: .semibold))
-                Text("Off by default. When on, the final inserted text is left available on your clipboard for pasting elsewhere. It also lets Afterquill paste long or multi-line text into browser and Electron fields. Manual Copy in Dictation, Review, and History always works regardless of this switch.")
+                Text("Off by default. When on, the final text stays on your clipboard for pasting elsewhere. When off, Afterquill uses the clipboard only for apps that need a paste, such as browsers and Electron apps, and then restores what you had. Manual Copy in Dictation, Review, and History always works.")
                     .font(.system(size: 12))
                     .quietInk()
                     .fixedSize(horizontal: false, vertical: true)
@@ -606,6 +630,7 @@ struct DictationView: View {
                 if receipt.clipboardWriteFailed { return ["Inserted,", "not copied."] }
                 return ["Inserted."]
             }
+            if receipt.pasteWasSent { return ["Paste sent."] }
             if receipt.outcome == .unconfirmed { return ["Check", "the field."] }
             return receipt.copiedToClipboard ? ["Copied."] : ["Not inserted."]
         }
@@ -645,7 +670,7 @@ struct DictationView: View {
             let message = [receipt.detail, warning].compactMap { $0 }.joined(separator: " ")
             let tone: Color = {
                 if warning != nil
-                    || receipt.outcome == .unconfirmed
+                    || (receipt.outcome == .unconfirmed && !receipt.pasteWasSent)
                     || (receipt.insertionSucceeded && (receipt.clipboardWriteFailed || receipt.clipboardPreservedExternalCopy)) {
                     return HewnPalette.cautionInk(isDark: isDark)
                 }

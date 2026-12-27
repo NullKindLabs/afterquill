@@ -79,7 +79,12 @@ run_swift_test MainWindowLifecycleTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/MainWindowLifecycle.swift" \
   "$APP_DIR/Tests/MainWindowLifecycleTests/main.swift"
 
+run_swift_test ClipboardLeaseTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/ClipboardLease.swift" \
+  "$APP_DIR/Tests/ClipboardLeaseTests/main.swift"
+
 run_swift_test DirectDeliveryTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/ClipboardLease.swift" \
   "$APP_DIR/Sources/HewnApp/DirectDelivery.swift" \
   "$APP_DIR/Tests/DirectDeliveryTests/main.swift"
 
@@ -97,6 +102,7 @@ run_swift_test AppIntegrationWiringTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/HotkeyState.swift" \
   "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
   "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
+  "$APP_DIR/Sources/HewnApp/ClipboardLease.swift" \
   "$APP_DIR/Sources/HewnApp/DirectDelivery.swift" \
   "$APP_DIR/Sources/HewnApp/Models.swift" \
   "$APP_DIR/Sources/HewnApp/LatencyDiagnostics.swift" \
@@ -112,7 +118,7 @@ run_swift_test DictationSettingsPresentationTests -O -swift-version 6 \
   "$APP_DIR/Tests/DictationSettingsPresentationTests/main.swift"
 
 if [[ "$MODE" == "portable" ]]; then
-  echo "Portable suites complete (10 suites)."
+  echo "Portable suites complete (11 suites)."
   exit 0
 fi
 
@@ -168,4 +174,4 @@ run_swift_test WindowVisibilityTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/WindowVisibility.swift" \
   "$APP_DIR/Tests/WindowVisibilityTests/main.swift"
 
-echo "Full macOS suites complete (15 suites)."
+echo "Full macOS suites complete (16 suites)."

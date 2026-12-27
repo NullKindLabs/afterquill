@@ -225,7 +225,7 @@ struct SetupView: View {
             permissionRow(
                 icon: "hand.point.up.left",
                 title: "Accessibility",
-                detail: "Verifies the focused field and caret before inserting once. Without it, your clipboard stays unchanged unless Copy dictation to clipboard is turned on; copy drafts anytime from Dictation or Review.",
+                detail: "Verifies the focused field and caret before inserting once. Apps that only accept a paste use your clipboard briefly, and it is then restored. Without Accessibility, nothing is inserted; copy drafts anytime from Dictation or Review.",
                 statusText: state.permissions.accessibility ? "Granted" : "Off",
                 isGranted: state.permissions.accessibility,
                 primaryTitle: state.permissions.accessibility ? nil : "Allow Accessibility",

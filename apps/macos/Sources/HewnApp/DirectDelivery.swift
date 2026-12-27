@@ -1,24 +1,40 @@
 import Foundation
 
-/// Portable, AppKit-free direct insertion and optional clipboard delivery engine.
+/// Portable, AppKit-free direct insertion and clipboard delivery engine.
 ///
 /// Separation of concerns:
 /// - `insertionStatus` reports whether text landed in the target field (and via `insertionMethod`).
-/// - `clipboardStatus` reports whether Afterquill wrote to the general pasteboard.
+/// - `clipboardStatus` reports what Afterquill did with the general pasteboard.
 /// - History persistence is intentionally NOT represented here; `AppState` owns history separately.
 ///
+/// Order of attempts:
+/// 1. Accessibility selected-text replacement in a verified native field. Never touches the clipboard
+///    unless the user keeps dictations on it. Chromium web content reports success for this write but
+///    never applies it, so those fields skip straight to step 2.
+/// 2. One Command-V, under `.keep` or `.restore`. Delivery returns as soon as it is posted.
+/// 3. Unicode typing into a verified field, only when the clipboard may not or cannot be used.
+///
 /// Safety rules:
-/// - When `copyToClipboard` is `false`, the pasteboard is NEVER written (not even temporarily) and
-///   Command-V is NEVER dispatched.
-/// - When `copyToClipboard` is `true`, the pasteboard is written AT MOST ONCE. A failed copy never
-///   repeats insertion, and a newer user copy is never overwritten or restored over.
-/// - Direct AX selected-text replacement is preferred. Unicode keyboard input is tried ONLY when
-///   AX replacement is demonstrably unsupported BEFORE writing and the same editable target is still
-///   valid. Any uncertain or partial write stops immediately without retry, Command-V, or auto-copy.
-/// - Chromium web content (browsers and Electron) reports success for AX selected-text writes it
-///   never applies, so that write is skipped for those fields. With copying on they get one
-///   verified Command-V instead of chunked typing; with copying off, only text that is safe to type
-///   is inserted.
+/// - Text is sent at most once. An uncertain or partial write stops without retry or another method.
+/// - `.restore` borrows the clipboard through `ClipboardLease`: no write without a saved snapshot, and
+///   every stop between that write and Command-V puts the snapshot back.
+/// - A newer user copy is never kept from the user: `.keep` does not write over it, and `.restore`
+///   puts back whatever was on the clipboard at paste time.
+
+/// What Afterquill may do with the clipboard to deliver one text.
+enum ClipboardPolicy: String, Equatable, Sendable {
+    /// Leave the delivered text on the clipboard.
+    case keep
+    /// Use the clipboard for one paste if needed, then put the previous contents back.
+    case restore
+    /// Never write to the clipboard, not even for a moment.
+    case neverTouch
+
+    /// Policy for the persisted `copyDictationToClipboard` setting.
+    static func dictation(keepOnClipboard: Bool) -> ClipboardPolicy {
+        keepOnClipboard ? .keep : .restore
+    }
+}
 
 enum InsertionStatus: String, Equatable, Sendable {
     case confirmed
@@ -37,6 +53,8 @@ enum InsertionMethod: String, Equatable, Sendable {
 enum ClipboardWriteStatus: String, Equatable, Sendable {
     case notRequested
     case written
+    /// Written for one paste only. The previous clipboard is put back right after.
+    case temporary
     case overwrittenByUser
     case failed
 }
@@ -86,6 +104,10 @@ struct LiveFieldCheck: Equatable, Sendable {
     var baselineText: String?
     /// The field is Chromium web content, which accepts AX selected-text writes but never applies them.
     var ignoresSelectedTextWrites = false
+    /// Compares the focused window with the one captured when no field could be identified.
+    var windowMatch: DirectMatch = .unreadable
+    /// The app did not answer Accessibility in time, so a missing field says nothing about focus.
+    var accessibilityTimedOut = false
 }
 
 enum DirectWriteAttempt: Equatable, Sendable {
@@ -107,10 +129,14 @@ struct DirectDeliveryRequest: Equatable, Sendable {
     var text: String
     var target: DirectTargetSnapshot?
     var allowAutoInsert: Bool
-    var copyToClipboard: Bool
+    var clipboardPolicy: ClipboardPolicy
     /// Pasteboard `changeCount` captured when dictation started (or before delivery).
-    /// When set, any automatic clipboard write is skipped if the clipboard changed since capture.
+    /// When set, a `.keep` write is skipped if someone else changed the clipboard since capture.
+    /// Never blocks a `.restore` paste, which puts the newer contents back.
     var initialClipboardChangeCount: Int? = nil
+    /// macOS secure keyboard entry was on just before delivery. Only matters when no field is
+    /// readable, because the focused control could then be a password field.
+    var secureInputActive = false
     var unicodeMaxUTF16Length: Int = DirectDeliveryEngine.defaultUnicodeMaxUTF16Length
     var unicodeChunkMaxUTF16: Int = DirectDeliveryEngine.defaultUnicodeChunkMaxUTF16
     var pollAttempts: Int = 12
@@ -118,7 +144,28 @@ struct DirectDeliveryRequest: Equatable, Sendable {
     /// Polls allowed for typed text to show up in Accessibility. Chromium batches those updates
     /// (150 ms or more), and giving up early would leave a partly typed transcript.
     var typingPollAttempts: Int = 40
+    /// Pause between the clipboard write and Command-V. The write is synchronous, so this may not be
+    /// needed; keep it until pasting without it was tried live in T3 Code, Brave and native apps.
     var commandVSettleSeconds: TimeInterval = 0.03
+}
+
+extension DirectDeliveryRequest {
+    /// Before `ClipboardPolicy`, `false` meant that the clipboard is never written.
+    init(
+        text: String,
+        target: DirectTargetSnapshot?,
+        allowAutoInsert: Bool,
+        copyToClipboard: Bool,
+        initialClipboardChangeCount: Int? = nil
+    ) {
+        self.init(
+            text: text,
+            target: target,
+            allowAutoInsert: allowAutoInsert,
+            clipboardPolicy: copyToClipboard ? .keep : .neverTouch,
+            initialClipboardChangeCount: initialClipboardChangeCount
+        )
+    }
 }
 
 struct DirectDeliveryResult: Equatable, Sendable {
@@ -154,9 +201,15 @@ struct DirectDeliveryEnvironment {
     var currentClipboardChangeCount: () -> Int
     var copyTextOnce: (_ text: String) -> (success: Bool, changeCount: Int)
     var clipboardHasText: (_ changeCount: Int) -> Bool
-    var postCommandV: () -> Void
+    /// Returns false when the key press could not be created, so nothing was sent.
+    var postCommandV: () -> Bool
     var sleep: (_ seconds: TimeInterval) -> Void
     var onEvent: ((DirectDeliveryEvent) -> Void)?
+    /// Required for `.restore`; without it that policy never writes to the clipboard.
+    var clipboardLease: ClipboardLease? = nil
+    /// Watches the field after a `.restore` paste and calls `ClipboardLease.pasteConfirmed` when
+    /// the text shows up. Must return at once.
+    var confirmPasteInBackground: ((_ expected: String, _ token: ClipboardLease.Token) -> Void)? = nil
 }
 
 enum DirectDeliveryEngine {
@@ -164,6 +217,34 @@ enum DirectDeliveryEngine {
     static let defaultUnicodeChunkMaxUTF16 = 16
     static let allowedRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
     static let editableContainerRoles: Set<String> = ["AXGroup", "AXWebArea"]
+    static let placeholderRoles: Set<String> = ["AXWindow", "AXWebArea", "AXApplication"]
+    /// Native controls that never take text. Tables and custom roles are left out on purpose, because
+    /// spreadsheets and custom editors do accept a paste there.
+    static let nonTextRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXRadioGroup", "AXPopUpButton", "AXMenuButton",
+        "AXMenu", "AXMenuBar", "AXMenuBarItem", "AXMenuItem", "AXSlider", "AXIncrementor", "AXColorWell",
+        "AXDisclosureTriangle", "AXImage", "AXLink", "AXList", "AXOutline", "AXBrowser", "AXTabGroup", "AXToolbar",
+    ]
+
+    /// Apps whose unreadable focus is most likely a password field.
+    private static let passwordManagerBundlePrefixes = [
+        "com.1password.", "com.agilebits.onepassword", "com.bitwarden.", "com.lastpass.",
+        "com.dashlane.", "org.keepassxc.", "com.apple.passwords", "com.apple.keychainaccess",
+        "com.apple.securityagent", "in.sinew.enpass", "me.proton.pass", "com.nordpass.",
+        "com.nordsec.nordpass", "com.markmcguill.strongbox", "com.callpod.keeper", "com.keepersecurity.",
+    ]
+
+    static func isPasswordManager(_ bundleId: String?) -> Bool {
+        guard let id = bundleId?.lowercased() else { return false }
+        return passwordManagerBundlePrefixes.contains { id.hasPrefix($0) }
+    }
+
+    /// Electron reports its window or page as focused until it builds its Accessibility tree. That
+    /// element stands in for the real field and must not count as an identified one.
+    static func isPlaceholder(role: String?, isEditable: Bool?) -> Bool {
+        guard let role, isEditable != true else { return false }
+        return placeholderRoles.contains(role)
+    }
 
     /// Chromium web nodes expose both markers; Chrome's native text fields expose only
     /// `ChromeAXNodeId` and do support direct AX selected-text replacement. This assumes Chromium's
@@ -333,7 +414,7 @@ enum DirectDeliveryEngine {
             return fallbackBeforeWrite(
                 text: request.text,
                 appName: appName,
-                copyToClipboard: request.copyToClipboard,
+                policy: request.clipboardPolicy,
                 expectedClipboardChangeCount: request.initialClipboardChangeCount,
                 reason: "Automatic insertion was skipped.",
                 env: env
@@ -344,7 +425,7 @@ enum DirectDeliveryEngine {
             return fallbackBeforeWrite(
                 text: request.text,
                 appName: appName,
-                copyToClipboard: request.copyToClipboard,
+                policy: request.clipboardPolicy,
                 expectedClipboardChangeCount: request.initialClipboardChangeCount,
                 reason: "No target field was captured.",
                 env: env
@@ -355,7 +436,7 @@ enum DirectDeliveryEngine {
             return fallbackBeforeWrite(
                 text: request.text,
                 appName: appName,
-                copyToClipboard: request.copyToClipboard,
+                policy: request.clipboardPolicy,
                 expectedClipboardChangeCount: request.initialClipboardChangeCount,
                 reason: "Started inside Afterquill. Switch to your destination app to insert.",
                 env: env
@@ -366,7 +447,7 @@ enum DirectDeliveryEngine {
             return fallbackBeforeWrite(
                 text: request.text,
                 appName: appName,
-                copyToClipboard: request.copyToClipboard,
+                policy: request.clipboardPolicy,
                 expectedClipboardChangeCount: request.initialClipboardChangeCount,
                 reason: "Secure field detected. Afterquill never auto-inserts into password fields.",
                 env: env
@@ -378,7 +459,7 @@ enum DirectDeliveryEngine {
             return fallbackBeforeWrite(
                 text: request.text,
                 appName: appName,
-                copyToClipboard: request.copyToClipboard,
+                policy: request.clipboardPolicy,
                 expectedClipboardChangeCount: request.initialClipboardChangeCount,
                 reason: hardBlock,
                 env: env
@@ -389,11 +470,15 @@ enum DirectDeliveryEngine {
         let baseline = initial.isSecure ? nil : initial.baselineText
         let expected: String?
         if let baseline, let range = initial.currentRange {
-            guard let computed = env.expectedText(baseline, range, request.text) else {
+            let computed = env.expectedText(baseline, range, request.text)
+            // Web editors can count their caret differently from their value. That only costs the
+            // readback of a paste, while typing and direct writes need the exact range.
+            let canPasteUnread = initial.ignoresSelectedTextWrites && request.clipboardPolicy != .neverTouch
+            guard computed != nil || canPasteUnread else {
                 return fallbackBeforeWrite(
                     text: request.text,
                     appName: appName,
-                    copyToClipboard: request.copyToClipboard,
+                    policy: request.clipboardPolicy,
                     expectedClipboardChangeCount: request.initialClipboardChangeCount,
                     reason: "The selected range could not be verified safely.",
                     env: env
@@ -419,9 +504,11 @@ enum DirectDeliveryEngine {
         }
 
         // Primary path: direct AX selected-text replacement when target identity and range are verified.
-        var directUnsupportedReason: String?
+        var reason = "This field does not support direct insertion."
+        /// Set only after the field and its caret were verified twice.
+        var typingStart: UTF16Selection?
         if let directBlock = directInsertBlockReason(initial, target: target) {
-            directUnsupportedReason = directBlock
+            reason = directBlock
         } else {
             let axAttempt: DirectWriteAttempt
             if env.isCancelled() {
@@ -445,7 +532,7 @@ enum DirectDeliveryEngine {
                 return fallbackBeforeWrite(
                     text: request.text,
                     appName: appName,
-                    copyToClipboard: request.copyToClipboard,
+                    policy: request.clipboardPolicy,
                     expectedClipboardChangeCount: request.initialClipboardChangeCount,
                     reason: reason,
                     env: env
@@ -463,255 +550,128 @@ enum DirectDeliveryEngine {
                     headline: "Check the field",
                     detail: "\(reason) Check the field before retrying; Afterquill did not retry or copy automatically."
                 )
-            case .unsupportedBeforeWrite(let reason):
-                directUnsupportedReason = reason
-                // Re-verify the target is still valid before trying Unicode keyboard input.
+            case .unsupportedBeforeWrite(let unsupported):
+                reason = unsupported
+                // Re-verify the target is still valid before trying another method.
                 let recheck = env.inspectLiveField()
                 if let recheckBlock = hardSafetyBlockReason(recheck, target: target)
                     ?? directInsertBlockReason(recheck, target: target) {
                     return fallbackBeforeWrite(
                         text: request.text,
                         appName: appName,
-                        copyToClipboard: request.copyToClipboard,
+                        policy: request.clipboardPolicy,
                         expectedClipboardChangeCount: request.initialClipboardChangeCount,
                         reason: recheckBlock,
                         env: env
                     )
                 }
 
-                // One paste is safer than typing in chunks where Accessibility updates lag. Keep
-                // typing if the user copied something newer, because pasting would then be refused.
-                let prefersPaste = initial.ignoresSelectedTextWrites
-                    && request.copyToClipboard
-                    && (request.initialClipboardChangeCount.map { $0 == env.currentClipboardChangeCount() } ?? true)
-
-                if !prefersPaste,
-                   let startSelection = recheck.currentRange,
-                   let chunks = unicodeChunks(
-                       for: request.text,
-                       maxTotalUTF16: request.unicodeMaxUTF16Length,
-                       maxChunkUTF16: request.unicodeChunkMaxUTF16
-                   ) {
-                    var sentAny = false
-                    var cumulativeUTF16 = 0
-                    var fallbackReason: String?
-                    var previousSelection = startSelection
-                    for (index, chunk) in chunks.enumerated() {
-                        let expectedSelection: UTF16Selection
-                        if index == 0 {
-                            expectedSelection = startSelection
-                        } else {
-                            let (nextLoc, overflow) = startSelection.location.addingReportingOverflow(cumulativeUTF16)
-                            guard !overflow else {
-                                return DirectDeliveryResult(
-                                    outcome: .unconfirmed,
-                                    insertionStatus: .unconfirmed,
-                                    insertionMethod: .unicodeKeyboard,
-                                    clipboardStatus: .notRequested,
-                                    draftMayBePartial: true,
-                                    recoverableDraftAvailable: true,
-                                    manualPasteRequired: false,
-                                    targetAppName: appName,
-                                    headline: "Check the field",
-                                    detail: "Caret offset could not be verified during insertion. Only part of the transcript may have been typed; check the field before retrying."
-                                )
-                            }
-                            expectedSelection = UTF16Selection(location: nextLoc, length: 0)
-                            // Wait only while the caret is still where the last chunk started.
-                            // Anywhere else is either the expected position or a reason to stop.
-                            var stepCheck = env.inspectLiveField()
-                            var pollsLeft = max(0, request.typingPollAttempts)
-                            while pollsLeft > 0,
-                                  !env.isCancelled(),
-                                  stepCheck.currentRange == previousSelection,
-                                  midStreamFocusBlockReason(stepCheck, target: target) == nil {
-                                env.sleep(request.pollIntervalSeconds)
-                                stepCheck = env.inspectLiveField()
-                                pollsLeft -= 1
-                            }
-                            if let stepBlock = midStreamFocusBlockReason(stepCheck, target: target) {
-                                return DirectDeliveryResult(
-                                    outcome: .unconfirmed,
-                                    insertionStatus: .unconfirmed,
-                                    insertionMethod: .unicodeKeyboard,
-                                    clipboardStatus: .notRequested,
-                                    draftMayBePartial: true,
-                                    recoverableDraftAvailable: true,
-                                    manualPasteRequired: false,
-                                    targetAppName: appName,
-                                    headline: "Check the field",
-                                    detail: "\(stepBlock) Only part of the transcript may have been typed; check the field before retrying."
-                                )
-                            }
-                            guard let actualRange = stepCheck.currentRange else {
-                                return DirectDeliveryResult(
-                                    outcome: .unconfirmed,
-                                    insertionStatus: .unconfirmed,
-                                    insertionMethod: .unicodeKeyboard,
-                                    clipboardStatus: .notRequested,
-                                    draftMayBePartial: true,
-                                    recoverableDraftAvailable: true,
-                                    manualPasteRequired: false,
-                                    targetAppName: appName,
-                                    headline: "Check the field",
-                                    detail: "Afterquill could not verify caret progress during insertion. Only part of the transcript may have been typed; check the field before retrying."
-                                )
-                            }
-                            guard actualRange == expectedSelection else {
-                                let detail = actualRange == previousSelection
-                                    ? "The cursor did not advance as expected during insertion. Only part of the transcript may have been typed; check the field before retrying."
-                                    : "The cursor moved during insertion. Only part of the transcript may have been typed; check the field before retrying."
-                                return DirectDeliveryResult(
-                                    outcome: .unconfirmed,
-                                    insertionStatus: .unconfirmed,
-                                    insertionMethod: .unicodeKeyboard,
-                                    clipboardStatus: .notRequested,
-                                    draftMayBePartial: true,
-                                    recoverableDraftAvailable: true,
-                                    manualPasteRequired: false,
-                                    targetAppName: appName,
-                                    headline: "Check the field",
-                                    detail: detail
-                                )
-                            }
-                        }
-
-                        let attempt: DirectWriteAttempt = env.isCancelled() ? .failedBeforeWrite(reason: "Dictation cancelled.") : env.writeUnicodeChunk(chunk, expectedSelection)
-                        switch attempt {
-                        case .succeeded:
-                            sentAny = true
-                            previousSelection = expectedSelection
-                            cumulativeUTF16 += chunk.utf16.count
-                        case .uncertainAfterAttempt(let reason, let mayBePartial):
-                            return DirectDeliveryResult(
-                                outcome: .unconfirmed,
-                                insertionStatus: .unconfirmed,
-                                insertionMethod: .unicodeKeyboard,
-                                clipboardStatus: .notRequested,
-                                draftMayBePartial: sentAny || mayBePartial,
-                                recoverableDraftAvailable: true,
-                                manualPasteRequired: false,
-                                targetAppName: appName,
-                                headline: "Check the field",
-                                detail: "\(reason) Check the field before retrying; Afterquill did not retry or copy automatically."
-                            )
-                        case .failedBeforeWrite(let chunkReason):
-                            if sentAny {
-                                return DirectDeliveryResult(
-                                    outcome: .unconfirmed,
-                                    insertionStatus: .unconfirmed,
-                                    insertionMethod: .unicodeKeyboard,
-                                    clipboardStatus: .notRequested,
-                                    draftMayBePartial: true,
-                                    recoverableDraftAvailable: true,
-                                    manualPasteRequired: false,
-                                    targetAppName: appName,
-                                    headline: "Check the field",
-                                    detail: "Insertion stopped partway through. Check the field before retrying; Afterquill did not retry or copy automatically."
-                                )
-                            }
-                            return fallbackBeforeWrite(
-                                text: request.text,
-                                appName: appName,
-                                copyToClipboard: request.copyToClipboard,
-                                expectedClipboardChangeCount: request.initialClipboardChangeCount,
-                                reason: chunkReason,
-                                env: env
-                            )
-                        case .unsupportedBeforeWrite(let chunkReason):
-                            if sentAny {
-                                return DirectDeliveryResult(
-                                    outcome: .unconfirmed,
-                                    insertionStatus: .unconfirmed,
-                                    insertionMethod: .unicodeKeyboard,
-                                    clipboardStatus: .notRequested,
-                                    draftMayBePartial: true,
-                                    recoverableDraftAvailable: true,
-                                    manualPasteRequired: false,
-                                    targetAppName: appName,
-                                    headline: "Check the field",
-                                    detail: "Insertion stopped partway through. Check the field before retrying; Afterquill did not retry or copy automatically."
-                                )
-                            }
-                            fallbackReason = chunkReason
-                        }
-                        if fallbackReason != nil { break }
-                    }
-
-                    if sentAny {
-                        return verifyAfterDirectWrite(
-                            method: .unicodeKeyboard,
-                            baseline: baseline,
-                            expected: expected,
-                            typedAt: startSelection,
-                            request: request,
-                            appName: appName,
-                            env: env
-                        )
-                    }
-                    if let fallbackReason {
-                        directUnsupportedReason = fallbackReason
-                    }
-                } else if initial.ignoresSelectedTextWrites, !request.copyToClipboard {
-                    directUnsupportedReason = "This transcript cannot be typed safely into this web field. Turn on “Copy dictation to clipboard” to let Afterquill paste it."
-                }
+                typingStart = recheck.currentRange
             }
         }
 
-        // Neither AX direct nor Unicode typing wrote anything.
-        let reason = directUnsupportedReason ?? "This field does not support direct insertion."
-        guard request.copyToClipboard else {
-            return DirectDeliveryResult(
-                outcome: .manualOnly,
-                insertionStatus: .notAttempted,
-                insertionMethod: .none,
-                clipboardStatus: .notRequested,
-                draftMayBePartial: false,
-                recoverableDraftAvailable: true,
-                manualPasteRequired: true,
-                targetAppName: appName,
-                headline: "Not inserted — ready to copy",
-                detail: "\(reason) Clipboard was left unchanged; copy manually from Dictation or Review."
-            )
-        }
-
-        // Copying is explicitly ON: ensure we only post Command-V when the target was not
-        // previously readable-and-lost, is still non-secure, enabled, editable, and unchanged.
-        if !canUseCommandVFallback(initial, target: target) {
-            return fallbackBeforeWrite(
-                text: request.text,
+        // One paste is faster and safer than typing in chunks where Accessibility updates lag.
+        if request.clipboardPolicy != .neverTouch {
+            if let pasteBlock = pasteBlockReason(initial, target: target, request: request) {
+                return fallbackBeforeWrite(
+                    text: request.text,
+                    appName: appName,
+                    policy: request.clipboardPolicy,
+                    expectedClipboardChangeCount: request.initialClipboardChangeCount,
+                    reason: pasteBlock,
+                    env: env
+                )
+            }
+            let canReadBack = expected != nil
+                && initial.elementTokenMatch == .same
+                && initial.rangeMatch == .same
+            switch pasteOnce(
+                request: request,
+                target: target,
+                expected: canReadBack ? expected : nil,
                 appName: appName,
-                copyToClipboard: true,
-                expectedClipboardChangeCount: request.initialClipboardChangeCount,
-                reason: reason,
                 env: env
-            )
+            ) {
+            case .finished(let result):
+                return result
+            case .clipboardUnavailable(let why):
+                if let why { reason = why }
+            }
         }
 
-        // Single clipboard write before Command-V; never overwrite a newer user copy, never retry,
-        // and never restore over another app's write.
-        let clipAttempt = writeClipboardIfUnchanged(
+        if let typingStart, let typed = typeText(
+            from: typingStart,
+            request: request,
+            target: target,
+            baseline: baseline,
+            expected: expected,
+            appName: appName,
+            reason: &reason,
+            env: env
+        ) {
+            return typed
+        }
+
+        return fallbackBeforeWrite(
             text: request.text,
-            expectedChangeCount: request.initialClipboardChangeCount,
+            appName: appName,
+            policy: request.clipboardPolicy,
+            expectedClipboardChangeCount: request.initialClipboardChangeCount,
+            reason: reason,
             env: env
         )
+    }
+
+    // MARK: - Paste
+
+    private enum PasteAttempt {
+        case finished(DirectDeliveryResult)
+        /// Nothing was written or sent. The reason is nil when the final fallback explains it.
+        case clipboardUnavailable(reason: String?)
+    }
+
+    /// Writes the clipboard once and posts one Command-V, without waiting for the text to appear.
+    private static func pasteOnce(
+        request: DirectDeliveryRequest,
+        target: DirectTargetSnapshot,
+        expected: String?,
+        appName: String?,
+        env: DirectDeliveryEnvironment
+    ) -> PasteAttempt {
+        let borrowed: (lease: ClipboardLease, token: ClipboardLease.Token)?
         let changeCount: Int
-        switch clipAttempt {
-        case .preservedBeforeWrite:
-            return DirectDeliveryResult(
-                outcome: .manualOnly,
+
+        /// Every stop after the clipboard write goes through here, so a borrowed one is always returned.
+        func stop(_ reason: String?) -> PasteAttempt {
+            let returned = borrowed.map { $0.lease.abort($0.token) }
+            let kept = borrowed == nil && env.clipboardHasText(changeCount)
+            let lost = !(returned ?? kept)
+            let advice: String
+            if lost {
+                advice = "Another app changed your clipboard before paste, so Afterquill kept that clipboard and did not paste. Copy manually from Dictation or Review."
+            } else if kept {
+                advice = "Your text remains on the clipboard."
+            } else {
+                advice = "Your clipboard was put back; copy manually from Dictation or Review."
+            }
+            return .finished(DirectDeliveryResult(
+                outcome: kept ? .copied : .manualOnly,
                 insertionStatus: .notAttempted,
                 insertionMethod: .none,
-                clipboardStatus: .overwrittenByUser,
+                clipboardStatus: lost ? .overwrittenByUser : (kept ? .written : .notRequested),
                 draftMayBePartial: false,
                 recoverableDraftAvailable: true,
                 manualPasteRequired: true,
                 targetAppName: appName,
-                headline: "Not inserted — clipboard changed",
-                detail: "Your clipboard changed during dictation, so Afterquill kept your newer copy and did not paste. Copy manually from Dictation or Review."
-            )
-        case .failed:
-            return DirectDeliveryResult(
+                headline: lost
+                    ? "Paste cancelled — clipboard changed"
+                    : (kept ? "Copied — press ⌘V to paste" : "Not inserted — ready to copy"),
+                detail: [reason, advice].compactMap { $0 }.joined(separator: " ")
+            ))
+        }
+
+        func couldNotWrite() -> PasteAttempt {
+            .finished(DirectDeliveryResult(
                 outcome: .manualOnly,
                 insertionStatus: .notAttempted,
                 insertionMethod: .none,
@@ -722,174 +682,289 @@ enum DirectDeliveryEngine {
                 targetAppName: appName,
                 headline: "Could not write to clipboard",
                 detail: "Clipboard write failed. Afterquill did not paste or retry automatically; copy manually from Dictation or Review."
-            )
-        case .overwrittenAfterWrite:
-            return DirectDeliveryResult(
-                outcome: .manualOnly,
-                insertionStatus: .notAttempted,
-                insertionMethod: .none,
-                clipboardStatus: .overwrittenByUser,
-                draftMayBePartial: false,
-                recoverableDraftAvailable: true,
-                manualPasteRequired: true,
-                targetAppName: appName,
-                headline: "Paste cancelled — clipboard changed",
-                detail: "Another app changed your clipboard before paste, so Afterquill kept that clipboard and did not paste. Copy manually from Dictation or Review."
-            )
-        case .written(let writtenCount):
-            changeCount = writtenCount
+            ))
         }
 
-        env.sleep(request.commandVSettleSeconds)
-
-        // Verify we still own the clipboard before dispatching Command-V so we never paste a
-        // newer user copy into the target field.
-        guard env.clipboardHasText(changeCount) else {
-            return DirectDeliveryResult(
-                outcome: .manualOnly,
-                insertionStatus: .notAttempted,
-                insertionMethod: .none,
-                clipboardStatus: .overwrittenByUser,
-                draftMayBePartial: false,
-                recoverableDraftAvailable: true,
-                manualPasteRequired: true,
-                targetAppName: appName,
-                headline: "Paste cancelled — clipboard changed",
-                detail: "Another app changed your clipboard before paste, so Afterquill kept that clipboard and did not paste. Copy manually from Dictation or Review."
-            )
-        }
-
-        let prePaste = env.inspectLiveField()
-        if let block = hardSafetyBlockReason(prePaste, target: target)
-            ?? (!canUseCommandVFallback(prePaste, target: target)
-                ? "Target field could not be verified before paste."
-                : nil) {
-            let stillOnClipboard = env.clipboardHasText(changeCount)
-            return DirectDeliveryResult(
-                outcome: stillOnClipboard ? .copied : .manualOnly,
-                insertionStatus: .notAttempted,
-                insertionMethod: .none,
-                clipboardStatus: stillOnClipboard ? .written : .overwrittenByUser,
-                draftMayBePartial: false,
-                recoverableDraftAvailable: true,
-                manualPasteRequired: true,
-                targetAppName: appName,
-                headline: stillOnClipboard ? "Copied — press ⌘V to paste" : "Not inserted — clipboard changed",
-                detail: stillOnClipboard
-                    ? block
-                    : "\(block) Another app changed your clipboard; copy manually from Dictation or Review."
-            )
-        }
-
-        // Revalidate clipboard ownership immediately after pre-paste AX inspection and directly
-        // before Command-V so a newer user copy made during inspection is never pasted.
-        guard env.clipboardHasText(changeCount) else {
-            return DirectDeliveryResult(
-                outcome: .manualOnly,
-                insertionStatus: .notAttempted,
-                insertionMethod: .none,
-                clipboardStatus: .overwrittenByUser,
-                draftMayBePartial: false,
-                recoverableDraftAvailable: true,
-                manualPasteRequired: true,
-                targetAppName: appName,
-                headline: "Paste cancelled — clipboard changed",
-                detail: "Another app changed your clipboard before paste, so Afterquill kept that clipboard and did not paste. Copy manually from Dictation or Review."
-            )
-        }
-
-        guard !env.isCancelled() else {
-            return DirectDeliveryResult(
-                outcome: .copied, insertionStatus: .notAttempted, insertionMethod: .none,
-                clipboardStatus: .written, draftMayBePartial: false, recoverableDraftAvailable: true,
-                manualPasteRequired: true, targetAppName: appName,
-                headline: "Paste cancelled", detail: "Your text remains on the clipboard."
-            )
-        }
-        env.onEvent?(.pasteDispatch)
-        env.postCommandV()
-
-        let canVerifyReadback = baseline != nil
-            && expected != nil
-            && initial.elementTokenMatch == .same
-            && initial.rangeMatch == .same
-
-        if canVerifyReadback, let baseline, let expected {
-            let verification = pollReadback(
-                baseline: baseline,
-                expected: expected,
-                attempts: initial.ignoresSelectedTextWrites
-                    ? request.typingPollAttempts
-                    : request.pollAttempts,
-                interval: request.pollIntervalSeconds,
+        switch request.clipboardPolicy {
+        case .neverTouch:
+            return .clipboardUnavailable(reason: nil)
+        case .keep:
+            borrowed = nil
+            switch writeClipboardIfUnchanged(
+                text: request.text,
+                expectedChangeCount: request.initialClipboardChangeCount,
                 env: env
-            )
-            let stillOnClipboard = env.clipboardHasText(changeCount)
-            let clipStatus: ClipboardWriteStatus = stillOnClipboard ? .written : .overwrittenByUser
-            switch verification {
-            case .matched:
-                return DirectDeliveryResult(
-                    outcome: .inserted,
-                    insertionStatus: .confirmed,
-                    insertionMethod: .commandV,
-                    clipboardStatus: clipStatus,
-                    draftMayBePartial: false,
-                    recoverableDraftAvailable: true,
-                    manualPasteRequired: false,
-                    targetAppName: appName,
-                    headline: appName.map { "Inserted in \($0)" } ?? "Inserted at cursor",
-                    detail: stillOnClipboard
-                        ? "Transcript remains on your clipboard."
-                        : "Inserted, and another app changed your clipboard afterwards. Your newer clipboard was kept."
-                )
-            case .unexpectedMutation:
-                return DirectDeliveryResult(
-                    outcome: .unconfirmed,
-                    insertionStatus: .unconfirmed,
-                    insertionMethod: .commandV,
-                    clipboardStatus: clipStatus,
-                    draftMayBePartial: true,
-                    recoverableDraftAvailable: true,
-                    manualPasteRequired: false,
-                    targetAppName: appName,
-                    headline: "Check the field",
-                    detail: stillOnClipboard
-                        ? "The field changed unexpectedly after paste. Check the field before retrying; paste only if missing."
-                        : "The field changed unexpectedly after paste, and another app changed your clipboard."
-                )
-            case .notConfirmed:
-                return DirectDeliveryResult(
-                    outcome: .unconfirmed,
-                    insertionStatus: .unconfirmed,
-                    insertionMethod: .commandV,
-                    clipboardStatus: clipStatus,
-                    draftMayBePartial: false,
-                    recoverableDraftAvailable: true,
-                    manualPasteRequired: false,
-                    targetAppName: appName,
-                    headline: "Paste not confirmed",
-                    detail: stillOnClipboard
-                        ? "Check the field. Paste only if text is missing."
-                        : "Check the field. Another app changed your clipboard, so copy from Dictation or Review if missing."
-                )
+            ) {
+            case .preservedBeforeWrite:
+                return .clipboardUnavailable(reason: nil)
+            case .failed:
+                return couldNotWrite()
+            case .written(let count), .overwrittenAfterWrite(let count):
+                changeCount = count
+            }
+        case .restore:
+            guard let lease = env.clipboardLease else {
+                return .clipboardUnavailable(reason: "Afterquill could not use the clipboard to paste.")
+            }
+            guard !env.isCancelled() else {
+                return .clipboardUnavailable(reason: "Dictation cancelled.")
+            }
+            switch lease.acquire(request.text) {
+            case .acquired(let token):
+                borrowed = (lease, token)
+                changeCount = token.changeCount
+                env.onEvent?(.clipboardWrite)
+            case .unavailable(let why):
+                return .clipboardUnavailable(reason: snapshotReason(why))
+            case .writeFailed:
+                return couldNotWrite()
             }
         }
 
-        let stillOnClipboard = env.clipboardHasText(changeCount)
-        return DirectDeliveryResult(
+        // Never paste a newer user copy into the field.
+        guard env.clipboardHasText(changeCount) else { return stop(nil) }
+        env.sleep(request.commandVSettleSeconds)
+        guard env.clipboardHasText(changeCount) else { return stop(nil) }
+
+        let prePaste = env.inspectLiveField()
+        if let block = hardSafetyBlockReason(prePaste, target: target)
+            ?? pasteBlockReason(prePaste, target: target, request: request) {
+            return stop(block)
+        }
+        // The inspection takes time, so check ownership again directly before Command-V.
+        guard env.clipboardHasText(changeCount) else { return stop(nil) }
+        guard !env.isCancelled() else { return stop("Dictation cancelled.") }
+
+        let couldNotPost = "macOS could not create the ⌘V key press."
+        if let borrowed {
+            switch borrowed.lease.dispatchPaste(borrowed.token, canReadBack: expected != nil, post: env.postCommandV) {
+            case .sent:
+                break
+            case .notOwned:
+                return stop(nil)
+            case .postFailed:
+                return stop(couldNotPost)
+            }
+        } else {
+            guard env.postCommandV() else { return stop(couldNotPost) }
+        }
+        env.onEvent?(.pasteDispatch)
+        if let borrowed, let expected { env.confirmPasteInBackground?(expected, borrowed.token) }
+        let ifMissing = "If text is missing, copy it from Dictation."
+        let clipboardStatus: ClipboardWriteStatus = borrowed != nil
+            ? .temporary
+            : (env.clipboardHasText(changeCount) ? .written : .overwrittenByUser)
+        return .finished(DirectDeliveryResult(
             outcome: .unconfirmed,
             insertionStatus: .unconfirmed,
             insertionMethod: .commandV,
-            clipboardStatus: stillOnClipboard ? .written : .overwrittenByUser,
+            clipboardStatus: clipboardStatus,
             draftMayBePartial: false,
             recoverableDraftAvailable: true,
             manualPasteRequired: false,
             targetAppName: appName,
             headline: appName.map { "Sent paste to \($0)" } ?? "Sent paste",
-            detail: stillOnClipboard
-                ? "Check the field. Paste only if text is missing."
-                : "Check the field. Another app changed your clipboard."
-        )
+            detail: clipboardStatus == .written
+                ? "Transcript remains on your clipboard. \(ifMissing)"
+                : ifMissing
+        ))
+    }
+
+    private static func snapshotReason(_ reason: ClipboardSnapshotUnavailableReason) -> String {
+        switch reason {
+        case .concealed:
+            return "Your clipboard holds private or temporary content that Afterquill does not read, so it did not paste."
+        case .filePromise, .remote, .incomplete, .tooSlow, .changedDuringRead, .closed:
+            return "Afterquill could not save your current clipboard, so it did not paste."
+        case .tooLarge:
+            return "Your clipboard is too large to save and put back, so Afterquill did not paste."
+        case .denied:
+            return "macOS does not let Afterquill read the clipboard, so it could not save it and did not paste. You can allow this in System Settings › Privacy & Security."
+        }
+    }
+
+    // MARK: - Typing
+
+    /// Types text in verified chunks. Returns nil, with `reason` updated, when nothing was typed.
+    private static func typeText(
+        from startSelection: UTF16Selection,
+        request: DirectDeliveryRequest,
+        target: DirectTargetSnapshot,
+        baseline: String?,
+        expected: String?,
+        appName: String?,
+        reason: inout String,
+        env: DirectDeliveryEnvironment
+    ) -> DirectDeliveryResult? {
+        guard let chunks = unicodeChunks(
+            for: request.text,
+            maxTotalUTF16: request.unicodeMaxUTF16Length,
+            maxChunkUTF16: request.unicodeChunkMaxUTF16
+        ) else {
+            if request.clipboardPolicy == .neverTouch {
+                reason = "This transcript cannot be typed safely into this field."
+            }
+            return nil
+        }
+        var sentAny = false
+        var cumulativeUTF16 = 0
+        var fallbackReason: String?
+        var previousSelection = startSelection
+        for (index, chunk) in chunks.enumerated() {
+            let expectedSelection: UTF16Selection
+            if index == 0 {
+                expectedSelection = startSelection
+            } else {
+                let (nextLoc, overflow) = startSelection.location.addingReportingOverflow(cumulativeUTF16)
+                guard !overflow else {
+                    return DirectDeliveryResult(
+                        outcome: .unconfirmed,
+                        insertionStatus: .unconfirmed,
+                        insertionMethod: .unicodeKeyboard,
+                        clipboardStatus: .notRequested,
+                        draftMayBePartial: true,
+                        recoverableDraftAvailable: true,
+                        manualPasteRequired: false,
+                        targetAppName: appName,
+                        headline: "Check the field",
+                        detail: "Caret offset could not be verified during insertion. Only part of the transcript may have been typed; check the field before retrying."
+                    )
+                }
+                expectedSelection = UTF16Selection(location: nextLoc, length: 0)
+                // Wait only while the caret is still where the last chunk started.
+                // Anywhere else is either the expected position or a reason to stop.
+                var stepCheck = env.inspectLiveField()
+                var pollsLeft = max(0, request.typingPollAttempts)
+                while pollsLeft > 0,
+                      !env.isCancelled(),
+                      stepCheck.currentRange == previousSelection,
+                      midStreamFocusBlockReason(stepCheck, target: target) == nil {
+                    env.sleep(request.pollIntervalSeconds)
+                    stepCheck = env.inspectLiveField()
+                    pollsLeft -= 1
+                }
+                if let stepBlock = midStreamFocusBlockReason(stepCheck, target: target) {
+                    return DirectDeliveryResult(
+                        outcome: .unconfirmed,
+                        insertionStatus: .unconfirmed,
+                        insertionMethod: .unicodeKeyboard,
+                        clipboardStatus: .notRequested,
+                        draftMayBePartial: true,
+                        recoverableDraftAvailable: true,
+                        manualPasteRequired: false,
+                        targetAppName: appName,
+                        headline: "Check the field",
+                        detail: "\(stepBlock) Only part of the transcript may have been typed; check the field before retrying."
+                    )
+                }
+                guard let actualRange = stepCheck.currentRange else {
+                    return DirectDeliveryResult(
+                        outcome: .unconfirmed,
+                        insertionStatus: .unconfirmed,
+                        insertionMethod: .unicodeKeyboard,
+                        clipboardStatus: .notRequested,
+                        draftMayBePartial: true,
+                        recoverableDraftAvailable: true,
+                        manualPasteRequired: false,
+                        targetAppName: appName,
+                        headline: "Check the field",
+                        detail: "Afterquill could not verify caret progress during insertion. Only part of the transcript may have been typed; check the field before retrying."
+                    )
+                }
+                guard actualRange == expectedSelection else {
+                    let detail = actualRange == previousSelection
+                        ? "The cursor did not advance as expected during insertion. Only part of the transcript may have been typed; check the field before retrying."
+                        : "The cursor moved during insertion. Only part of the transcript may have been typed; check the field before retrying."
+                    return DirectDeliveryResult(
+                        outcome: .unconfirmed,
+                        insertionStatus: .unconfirmed,
+                        insertionMethod: .unicodeKeyboard,
+                        clipboardStatus: .notRequested,
+                        draftMayBePartial: true,
+                        recoverableDraftAvailable: true,
+                        manualPasteRequired: false,
+                        targetAppName: appName,
+                        headline: "Check the field",
+                        detail: detail
+                    )
+                }
+            }
+
+            let attempt: DirectWriteAttempt = env.isCancelled() ? .failedBeforeWrite(reason: "Dictation cancelled.") : env.writeUnicodeChunk(chunk, expectedSelection)
+            switch attempt {
+            case .succeeded:
+                sentAny = true
+                previousSelection = expectedSelection
+                cumulativeUTF16 += chunk.utf16.count
+            case .uncertainAfterAttempt(let reason, let mayBePartial):
+                return DirectDeliveryResult(
+                    outcome: .unconfirmed,
+                    insertionStatus: .unconfirmed,
+                    insertionMethod: .unicodeKeyboard,
+                    clipboardStatus: .notRequested,
+                    draftMayBePartial: sentAny || mayBePartial,
+                    recoverableDraftAvailable: true,
+                    manualPasteRequired: false,
+                    targetAppName: appName,
+                    headline: "Check the field",
+                    detail: "\(reason) Check the field before retrying; Afterquill did not retry or copy automatically."
+                )
+            case .failedBeforeWrite(let chunkReason):
+                if sentAny {
+                    return DirectDeliveryResult(
+                        outcome: .unconfirmed,
+                        insertionStatus: .unconfirmed,
+                        insertionMethod: .unicodeKeyboard,
+                        clipboardStatus: .notRequested,
+                        draftMayBePartial: true,
+                        recoverableDraftAvailable: true,
+                        manualPasteRequired: false,
+                        targetAppName: appName,
+                        headline: "Check the field",
+                        detail: "Insertion stopped partway through. Check the field before retrying; Afterquill did not retry or copy automatically."
+                    )
+                }
+                return fallbackBeforeWrite(
+                    text: request.text,
+                    appName: appName,
+                    policy: request.clipboardPolicy,
+                    expectedClipboardChangeCount: request.initialClipboardChangeCount,
+                    reason: chunkReason,
+                    env: env
+                )
+            case .unsupportedBeforeWrite(let chunkReason):
+                if sentAny {
+                    return DirectDeliveryResult(
+                        outcome: .unconfirmed,
+                        insertionStatus: .unconfirmed,
+                        insertionMethod: .unicodeKeyboard,
+                        clipboardStatus: .notRequested,
+                        draftMayBePartial: true,
+                        recoverableDraftAvailable: true,
+                        manualPasteRequired: false,
+                        targetAppName: appName,
+                        headline: "Check the field",
+                        detail: "Insertion stopped partway through. Check the field before retrying; Afterquill did not retry or copy automatically."
+                    )
+                }
+                fallbackReason = chunkReason
+            }
+            if fallbackReason != nil { break }
+        }
+
+        if sentAny {
+            return verifyAfterDirectWrite(
+                method: .unicodeKeyboard,
+                baseline: baseline,
+                expected: expected,
+                typedAt: startSelection,
+                request: request,
+                appName: appName,
+                env: env
+            )
+        }
+        if let fallbackReason { reason = fallbackReason }
+        return nil
     }
 
     // MARK: - Validation helpers
@@ -910,6 +985,9 @@ enum DirectDeliveryEngine {
         if let expectedBundle = target.bundleId, check.frontmostBundleId != expectedBundle {
             return "Active app changed before insertion."
         }
+        if check.windowMatch == .different {
+            return "Active window changed before insertion."
+        }
         if check.elementTokenMatch == .different {
             return "Cursor moved to a different field."
         }
@@ -927,7 +1005,9 @@ enum DirectDeliveryEngine {
             return hard
         }
         if !check.hasFocusedElement {
-            return "No editable field is focused."
+            return check.accessibilityTimedOut
+                ? "The app did not answer Accessibility in time."
+                : "No editable field is focused."
         }
         if check.isEnabled == false {
             return "The target field is disabled."
@@ -968,15 +1048,38 @@ enum DirectDeliveryEngine {
         return nil
     }
 
-    private static func canUseCommandVFallback(
+    /// Reason a paste must not be sent, or nil. A field that was never readable is allowed, because
+    /// Electron apps and some browsers expose nothing until their Accessibility tree is built.
+    private static func pasteBlockReason(
         _ check: LiveFieldCheck,
-        target: DirectTargetSnapshot
-    ) -> Bool {
-        if check.isEnabled == false || check.isEditable == false { return false }
-        // If we had an element or range at capture and lost it, refuse to guess with Command-V.
-        if target.hadElement && check.elementTokenMatch == .unreadable { return false }
-        if target.hadSelectedRange && check.rangeMatch == .unreadable { return false }
-        return true
+        target: DirectTargetSnapshot,
+        request: DirectDeliveryRequest
+    ) -> String? {
+        if check.isEnabled == false { return "The target field is disabled." }
+        if check.isEditable == false { return "The target field is not editable." }
+        if let role = check.role, nonTextRoles.contains(role), check.isEditable != true, !check.ignoresSelectedTextWrites {
+            return "The focused control does not take text."
+        }
+        // Electron's window/page or any non-editable non-web element says too little about whether
+        // a password field holds focus.
+        if !check.hasFocusedElement || !(isRoleEditable(check.role, isEditable: check.isEditable) || check.ignoresSelectedTextWrites) {
+            if request.secureInputActive {
+                return "Secure keyboard entry is on, so a password field may be focused."
+            }
+            if isPasswordManager(target.bundleId) {
+                return "Afterquill never pastes into a password manager without a readable field."
+            }
+        }
+        // If a field or caret was identified at capture and then lost, refuse to guess.
+        if target.hadElement && check.elementTokenMatch == .unreadable {
+            return check.accessibilityTimedOut
+                ? "The app did not answer Accessibility in time."
+                : "Afterquill could not verify the original field."
+        }
+        if target.hadSelectedRange && check.rangeMatch == .unreadable {
+            return "Afterquill could not verify the original selection."
+        }
+        return nil
     }
 
     // MARK: - Verification and result helpers
@@ -1102,7 +1205,7 @@ enum DirectDeliveryEngine {
         appName: String?,
         env: DirectDeliveryEnvironment
     ) -> DirectDeliveryResult {
-        guard request.copyToClipboard else {
+        guard request.clipboardPolicy == .keep else {
             return DirectDeliveryResult(
                 outcome: .inserted,
                 insertionStatus: .confirmed,
@@ -1182,7 +1285,7 @@ enum DirectDeliveryEngine {
     private enum ClipboardAutoWriteOutcome {
         case written(changeCount: Int)
         case preservedBeforeWrite
-        case overwrittenAfterWrite
+        case overwrittenAfterWrite(changeCount: Int)
         case failed
     }
 
@@ -1193,27 +1296,31 @@ enum DirectDeliveryEngine {
         expectedChangeCount: Int?,
         env: DirectDeliveryEnvironment
     ) -> ClipboardAutoWriteOutcome {
-        if let expectedChangeCount, env.currentClipboardChangeCount() != expectedChangeCount {
-            return .preservedBeforeWrite
+        if let expectedChangeCount {
+            // Restoring after an earlier dictation is Afterquill's own change, not a user copy.
+            let unchanged = env.clipboardLease?.isUnchangedByOthers(since: expectedChangeCount)
+                ?? (env.currentClipboardChangeCount() == expectedChangeCount)
+            guard unchanged else { return .preservedBeforeWrite }
         }
         guard !env.isCancelled() else { return .failed }
         let (ok, changeCount) = env.copyTextOnce(text)
         guard ok else { return .failed }
+        env.clipboardLease?.recordOwnWrite(changeCount)
         env.onEvent?(.clipboardWrite)
         return env.clipboardHasText(changeCount)
             ? .written(changeCount: changeCount)
-            : .overwrittenAfterWrite
+            : .overwrittenAfterWrite(changeCount: changeCount)
     }
 
     private static func fallbackBeforeWrite(
         text: String,
         appName: String?,
-        copyToClipboard: Bool,
+        policy: ClipboardPolicy,
         expectedClipboardChangeCount: Int?,
         reason: String,
         env: DirectDeliveryEnvironment
     ) -> DirectDeliveryResult {
-        guard copyToClipboard else {
+        guard policy == .keep else {
             return DirectDeliveryResult(
                 outcome: .manualOnly,
                 insertionStatus: .notAttempted,

@@ -4,6 +4,8 @@ import Foundation
 /// outcome/worker labels; never audio, transcript text, target contents, app names or file paths.
 enum DeliveryTimingMark: Hashable, Sendable {
     case clipboardWrite
+    case axWriteDispatch
+    case unicodeDispatch
     case pasteDispatch
     case completed
 }
@@ -52,6 +54,8 @@ struct CaptureLatencySummary: Equatable, Sendable {
     var engineCreatedAt: TimeInterval? = nil
     var startReturnedAt: TimeInterval? = nil
     var firstBufferAt: TimeInterval? = nil
+    /// First sample above digital silence. A Bluetooth link can deliver zeros before this.
+    var firstNonZeroAt: TimeInterval? = nil
     var stoppedAt: TimeInterval? = nil
     var frameCount: Int? = nil
     var retryCount: Int? = nil
@@ -63,7 +67,7 @@ struct CaptureLatencySummary: Equatable, Sendable {
     var captureOutcome: String? = nil
 
     static let allowedTransportLabels: Set<String> = [
-        "builtIn", "bluetooth", "usb", "wired", "systemDefault", "other", "unknown"
+        "builtIn", "bluetooth", "usb", "aggregate", "virtual", "wired", "systemDefault", "other", "unknown"
     ]
 
     static func sanitizeTransport(_ raw: String?) -> String? {
@@ -121,6 +125,11 @@ struct LatencyRecord: Codable, Equatable, Sendable {
     var captureOutcome: String? = nil
     var deliveryMethod: String? = nil
     var clipboardStatus: String? = nil
+    // Added after schema 1 shipped. All optional, so older lines still decode.
+    var startToFirstNonZeroMs: UInt64? = nil
+    var insertDispatchKind: String? = nil
+    var releaseToInsertDispatchMs: UInt64? = nil
+    var releaseToReadyMs: UInt64? = nil
 }
 
 struct LatencyTrace: Equatable, Sendable {
@@ -132,6 +141,11 @@ struct LatencyTrace: Equatable, Sendable {
     var renderDoneAt: TimeInterval?
     var dispatchAt: TimeInterval?
     var confirmationAt: TimeInterval?
+    /// When the text was sent to the target app, by whichever method was tried last.
+    var insertDispatchAt: TimeInterval?
+    var insertDispatchKind: String?
+    /// When the pipeline finished and the next press is accepted.
+    var readyForNextPressAt: TimeInterval?
     var pasteDispatched = false
     var timings: TranscriptionTimings?
     var captureSummary: CaptureLatencySummary?
@@ -165,9 +179,21 @@ struct LatencyTrace: Equatable, Sendable {
         if let completed = capture.time(for: .completed) {
             confirmationAt = completed
         }
+        // A method that a field rejects is followed by the next one, so the latest dispatch is the
+        // one that delivered the text.
+        let dispatches: [(kind: String, mark: DeliveryTimingMark)] = [
+            ("accessibility", .axWriteDispatch), ("unicode", .unicodeDispatch), ("paste", .pasteDispatch)
+        ]
+        for (kind, mark) in dispatches {
+            guard let at = capture.time(for: mark), at >= insertDispatchAt ?? at else { continue }
+            insertDispatchAt = at
+            insertDispatchKind = kind
+        }
         if let paste = capture.time(for: .pasteDispatch) {
             pasteDispatched = true
             dispatchAt = paste
+        } else if let insertDispatchAt {
+            dispatchAt = insertDispatchAt
         } else if let copy = capture.time(for: .clipboardWrite) {
             dispatchAt = copy
         }
@@ -232,7 +258,11 @@ struct LatencyTrace: Equatable, Sendable {
             captureErrorCode: cap?.errorCode,
             captureOutcome: cap?.captureOutcome,
             deliveryMethod: deliveryMethod,
-            clipboardStatus: clipboardStatus
+            clipboardStatus: clipboardStatus,
+            startToFirstNonZeroMs: milliseconds(from: cap?.startRequestedAt, to: cap?.firstNonZeroAt),
+            insertDispatchKind: insertDispatchKind,
+            releaseToInsertDispatchMs: milliseconds(from: releaseAt, to: insertDispatchAt),
+            releaseToReadyMs: milliseconds(from: releaseAt, to: readyForNextPressAt)
         )
     }
 }

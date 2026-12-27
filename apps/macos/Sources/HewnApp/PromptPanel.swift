@@ -126,7 +126,13 @@ final class PromptPanel {
     func offer(target: CapturedTarget, pasted: String) {
         dismiss()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return }
-        DraftField.prepareEditor(target)
+        let ticket = generation
+        Task { [weak self] in
+            // Building Electron's tree while it still has to paste could delay the paste too long.
+            await ClipboardLease.shared.waitUntilReturned()
+            guard let self, self.generation == ticket else { return }
+            DraftField.prepareEditor(target)
+        }
         let rect = TargetDisplay.fieldFrame(for: target)
         guard let screen = TargetDisplay.screen(near: rect) else { return }
         let area = screen.visibleFrame.insetBy(dx: 10, dy: 10)
@@ -162,6 +168,14 @@ final class PromptPanel {
         improve(target: target, draft: draft, model: model.url, clickClipboardCount: clickClipboardCount)
     }
 
+    /// The dictation's own paste may still be borrowing the clipboard when the user clicks. Wait for
+    /// it to be returned, and do not mistake that for a newer user copy.
+    private static func settledClipboardCount(since baseline: Int) async -> Int {
+        let lease = ClipboardLease.shared
+        await lease.waitUntilReturned()
+        return lease.currentBaseline(from: baseline)
+    }
+
     private func improve(target: CapturedTarget, draft: DraftField, model: URL, clickClipboardCount: Int) {
         let original = draft.text
         let ticket = generation
@@ -174,10 +188,12 @@ final class PromptPanel {
                     self.show("No rewrite suggested", symbol: "info.circle", seconds: 5)
                     return
                 }
+                let clipboardCount = await Self.settledClipboardCount(since: clickClipboardCount)
+                guard self.generation == ticket, !Task.isCancelled else { return }
                 let outcome = await draft.applyDetailed(
                     improved,
                     copyToClipboard: self.copyToClipboard(),
-                    expectedClipboardChangeCount: clickClipboardCount
+                    expectedClipboardChangeCount: clipboardCount
                 )
                 guard self.generation == ticket, !Task.isCancelled else { return }
                 switch outcome {
@@ -198,6 +214,7 @@ final class PromptPanel {
                         let undoClipboardCount = NSPasteboard.general.changeCount
                         self?.show("Undoing…", symbol: "arrow.uturn.backward", seconds: nil)
                         self?.work = Task { [weak self] in
+                            let clipboardCount = await Self.settledClipboardCount(since: undoClipboardCount)
                             guard let self, self.generation == ticket, !Task.isCancelled else { return }
                             guard let current = DraftField.capture(target: target, pasted: improved),
                                   current.text.utf16.elementsEqual(improved.utf16) else {
@@ -207,7 +224,7 @@ final class PromptPanel {
                             let undoOutcome = await current.applyDetailed(
                                 draft.text,
                                 copyToClipboard: self.copyToClipboard(),
-                                expectedClipboardChangeCount: undoClipboardCount
+                                expectedClipboardChangeCount: clipboardCount
                             )
                             guard self.generation == ticket, !Task.isCancelled else { return }
                             switch undoOutcome {
@@ -231,7 +248,7 @@ final class PromptPanel {
                     }
                 case .unsupportedWithoutCopy:
                     self.show("Can’t edit without copy", symbol: "lock", seconds: 6,
-                              help: "This field doesn’t support direct replacement while Copy dictation to clipboard is off.")
+                              help: "This field doesn’t support direct replacement while Keep dictation on clipboard is off.")
                 case .skippedClipboardChanged:
                     self.show("Kept your newer copy", symbol: "lock", seconds: 6,
                               help: "Your clipboard changed, so Afterquill didn’t overwrite it or paste.")
