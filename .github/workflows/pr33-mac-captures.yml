@@ -1,0 +1,68 @@
+name: PR 33 macOS UI captures (temporary)
+
+# Temporary review-only branch workflow. Push only to preview/pr33-mac-captures.
+on:
+  push:
+    branches:
+      - preview/pr33-mac-captures
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr33-mac-captures-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Render actual RootView screenshots on macOS
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build hewn-ffi static library (macOS 13.0+)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: cargo build -p hewn-ffi --release --locked
+
+      - name: Generate temporary SwiftUI capture harness in runner checkout
+        run: python3 scripts/pr33-capture-harness.py prepare
+
+      - name: Build SwiftUI app with temporary capture entrypoint
+        working-directory: apps/macos
+        run: swift build -c release --arch arm64 --product Afterquill
+
+      - name: Seed disposable synthetic data and capture directories
+        run: |
+          set -euo pipefail
+          DATA="$RUNNER_TEMP/pr33-capture-data"
+          HOME_DIR="$RUNNER_TEMP/pr33-capture-home"
+          OUT="$RUNNER_TEMP/pr33-captures"
+          rm -rf "$DATA" "$HOME_DIR" "$OUT"
+          mkdir -p "$HOME_DIR/Library/Preferences" "$OUT"
+          python3 scripts/pr33-capture-harness.py seed "$DATA"
+          {
+            echo "PR33_DATA_DIR=$DATA"
+            echo "PR33_CAPTURE_HOME=$HOME_DIR"
+            echo "PR33_CAPTURE_OUT=$OUT"
+          } >> "$GITHUB_ENV"
+
+      - name: Render actual RootView screens with layout settled in run loop
+        run: |
+          set -euo pipefail
+          BIN="$(cd apps/macos && swift build -c release --arch arm64 --show-bin-path)/Afterquill"
+          test -x "$BIN"
+          HOME="$PR33_CAPTURE_HOME" HEWN_DATA_DIR="$PR33_DATA_DIR" \
+            "$BIN" "$PR33_CAPTURE_OUT"
+          python3 scripts/pr33-capture-harness.py verify "$PR33_CAPTURE_OUT"
+
+      - name: Upload four rendered PNGs
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr33-mac-screenshots
+          path: ${{ runner.temp }}/pr33-captures/*.png
+          if-no-files-found: error
+          retention-days: 7
