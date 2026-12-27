@@ -2,8 +2,6 @@ import SwiftUI
 
 struct LocalModelsSections: View {
     @ObservedObject var state: AppState
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
 
     private var catalogModels: [ModelEntry] { state.catalog?.models ?? [] }
 
@@ -250,7 +248,6 @@ private struct ParakeetModelCard: View {
                 Button("Use Parakeet") {
                     state.selectParakeet(true)
                 }
-                .disabled(state.isBusyModelOp)
             } else if let entry {
                 HewnPrimaryButton("Download and use") {
                     state.downloadModel(entry.id, thenUseParakeet: true)
@@ -454,7 +451,6 @@ private struct WhisperModelCard: View {
                 Button("Use Whisper") {
                     state.selectParakeet(false)
                 }
-                .disabled(state.isBusyModelOp)
             }
             .frame(minHeight: 34, alignment: .leading)
         }
