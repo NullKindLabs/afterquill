@@ -218,7 +218,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     /// Fixed 1 s (64 KB) immutable chunks prevent full-buffer CoW copies on the audio tap thread
     /// and avoid doubling allocations as a recording grows up to 120 s.
-    private struct SampleBuffer {
+    struct SampleBuffer {
         static let chunkSamples = 16_000
         private var sealed: [[Float]] = []
         private var tail: [Float] = []
@@ -553,45 +553,46 @@ final class AudioRecorder: @unchecked Sendable {
         var tapError: NSError?
         let installed = HewnInstallTapSafely(input, 0, 1024, tapFormat, { [weak self] buffer, _ in
             guard let self else { return }
-            let monoSamples = tapConverter.convert(buffer)
-            guard !monoSamples.isEmpty else { return }
-
-            // Compute RMS amplitude.
-            var sumSq: Float = 0
-            for s in monoSamples {
-                sumSq += s * s
-            }
-            let rms = sqrt(sumSq / Float(monoSamples.count))
-            let normalized = min(1.0, max(0.0, rms * 6.5))
-
-            let now = ProcessInfo.processInfo.systemUptime
             var emitLevel: Float?
             var notifyMaxDuration = false
-            self.lock.lock()
-            if self.recording && self.captureGeneration == generation {
-                self.lastBufferUptime = now
-                self.hasReceivedBuffer = true
-                if let steadyStart = self.steadyAudioStart {
-                    if self.configRestarts > 0 && now - steadyStart >= self.configResetSeconds {
-                        self.configRestarts = 0
+            tapConverter.withConvertedSamples(from: buffer) { monoSamples in
+                guard !monoSamples.isEmpty else { return }
+
+                // Compute RMS amplitude.
+                var sumSq: Float = 0
+                for s in monoSamples {
+                    sumSq += s * s
+                }
+                let rms = sqrt(sumSq / Float(monoSamples.count))
+                let normalized = min(1.0, max(0.0, rms * 6.5))
+
+                let now = ProcessInfo.processInfo.systemUptime
+                self.lock.lock()
+                if self.recording && self.captureGeneration == generation {
+                    self.lastBufferUptime = now
+                    self.hasReceivedBuffer = true
+                    if let steadyStart = self.steadyAudioStart {
+                        if self.configRestarts > 0 && now - steadyStart >= self.configResetSeconds {
+                            self.configRestarts = 0
+                        }
+                    } else {
+                        self.steadyAudioStart = now
                     }
-                } else {
-                    self.steadyAudioStart = now
+                    if self.samples.count < maxSamples {
+                        self.samples.append(monoSamples, limit: maxSamples)
+                    }
+                    if self.samples.count >= maxSamples && !self.maxDurationNotified {
+                        self.maxDurationNotified = true
+                        notifyMaxDuration = true
+                    }
+                    self.currentLevel = normalized
+                    if now - self.lastLevelEmit >= 0.05 {
+                        self.lastLevelEmit = now
+                        emitLevel = normalized
+                    }
                 }
-                if self.samples.count < maxSamples {
-                    self.samples.append(monoSamples, limit: maxSamples)
-                }
-                if self.samples.count >= maxSamples && !self.maxDurationNotified {
-                    self.maxDurationNotified = true
-                    notifyMaxDuration = true
-                }
-                self.currentLevel = normalized
-                if now - self.lastLevelEmit >= 0.05 {
-                    self.lastLevelEmit = now
-                    emitLevel = normalized
-                }
+                self.lock.unlock()
             }
-            self.lock.unlock()
 
             if let emitLevel {
                 self.onLevel?(emitLevel)
@@ -972,7 +973,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     /// Per-tap converter so a late callback from a removed tap can never share mutable state
     /// with a newly installed tap.
-    private final class TapConverter: @unchecked Sendable {
+    final class TapConverter: @unchecked Sendable {
         private let targetFormat: AVAudioFormat
         private var converter: AVAudioConverter?
         private var inputFormat: AVAudioFormat?
@@ -982,20 +983,25 @@ final class AudioRecorder: @unchecked Sendable {
             self.targetFormat = targetFormat
         }
 
-        /// Returns a pointer valid until the next `convert` call on this tap converter (or the
-        /// lifetime of `buffer` on the passthrough path). Avoids per-callback heap allocations on
-        /// the audio tap thread.
-        func convert(_ buffer: AVAudioPCMBuffer) -> UnsafeBufferPointer<Float> {
-            let empty = UnsafeBufferPointer<Float>(start: nil, count: 0)
+        /// Scopes the borrowed sample pointer to `body` while explicitly extending the owning
+        /// `AVAudioPCMBuffer`'s lifetime (either `buffer` on passthrough or the reused `outBuffer`
+        /// on conversion), avoiding per-callback `[Float]` allocations on the audio tap thread.
+        func withConvertedSamples(
+            from buffer: AVAudioPCMBuffer,
+            _ body: (UnsafeBufferPointer<Float>) -> Void
+        ) {
             let format = buffer.format
             guard buffer.frameLength > 0, format.sampleRate > 0, format.channelCount > 0 else {
-                return empty
+                return
             }
             if format.commonFormat == .pcmFormatFloat32,
                format.channelCount == 1,
                format.sampleRate == targetFormat.sampleRate,
                let ch = buffer.floatChannelData?[0] {
-                return UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength))
+                withExtendedLifetime(buffer) {
+                    body(UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength)))
+                }
+                return
             }
 
             let activeConverter: AVAudioConverter?
@@ -1010,17 +1016,17 @@ final class AudioRecorder: @unchecked Sendable {
                 activeConverter = created
             }
 
-            guard let activeConverter else { return empty }
+            guard let activeConverter else { return }
             let ratio = targetFormat.sampleRate / format.sampleRate
-            guard ratio.isFinite, ratio > 0 else { return empty }
+            guard ratio.isFinite, ratio > 0 else { return }
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
-            guard capacity > 0 else { return empty }
+            guard capacity > 0 else { return }
             let out: AVAudioPCMBuffer
             if let existing = outBuffer, existing.frameCapacity >= capacity {
                 out = existing
             } else {
                 guard let created = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(capacity, 1024)) else {
-                    return empty
+                    return
                 }
                 outBuffer = created
                 out = created
@@ -1038,10 +1044,12 @@ final class AudioRecorder: @unchecked Sendable {
                 return buffer
             }
             if error != nil || out.frameLength == 0 {
-                return empty
+                return
             }
-            guard let ch = out.floatChannelData?[0] else { return empty }
-            return UnsafeBufferPointer(start: ch, count: Int(out.frameLength))
+            guard let ch = out.floatChannelData?[0] else { return }
+            withExtendedLifetime(out) {
+                body(UnsafeBufferPointer(start: ch, count: Int(out.frameLength)))
+            }
         }
     }
 
