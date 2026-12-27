@@ -9,8 +9,15 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
 }
 
 @MainActor
-private func pumpRunLoop(_ seconds: TimeInterval = 0.05) {
-    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+private func pumpRunLoop() {
+    // Wait for the observer's deferred main-queue refresh, even on a busy CI runner.
+    var drained = false
+    DispatchQueue.main.async { drained = true }
+    let deadline = Date().addingTimeInterval(3)
+    while !drained && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    check(drained, "main queue did not drain")
 }
 
 @MainActor
