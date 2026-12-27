@@ -53,6 +53,7 @@ test("Swift and Rust agree on the special models and what the large one fixes", 
   const rust = read("crates/hewn-runtime/src/models.rs");
   assert.equal(extract(swift, /let largeSpeechModelId = "([^"]+)"/), extract(rust, /const LARGE_SPEECH_MODEL_ID: &str = "([^"]+)"/));
   assert.equal(extract(swift, /let defaultSpeechModelId = "([^"]+)"/), extract(rust, /const ENGLISH_TRANSLATION_MODEL_ID: &str = "([^"]+)"/));
+  assert.equal(extract(swift, /let parakeetRuntime = "([^"]+)"/), extract(read("crates/hewn-core/src/packs.rs"), /const PARAKEET_RUNTIME: &str = "([^"]+)"/));
   const catalog = JSON.parse(read("catalog/catalog.json")).payload.models.map((m) => m.id);
   for (const name of ["LARGE_SPEECH_MODEL_ID", "TRANSLATION_MODEL_ID", "ENGLISH_TRANSLATION_MODEL_ID"]) {
     assert.ok(catalog.includes(extract(rust, new RegExp(`const ${name}: &str = "([^"]+)"`))), name);

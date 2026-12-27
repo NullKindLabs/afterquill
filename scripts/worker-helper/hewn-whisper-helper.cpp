@@ -1,22 +1,34 @@
 // Optional warm local speech helper for Afterquill. Built from the same pinned whisper.cpp source,
 // linked statically, and launched through the OS network-denial wrapper. One active
 // line-delimited JSON request at a time over private stdin/stdout pipes; no listening port.
-// Reuses only the loaded model/backend and creates a fresh whisper_state per request.
+// Reuses only the loaded model/backend and creates a fresh whisper_state per request. Parakeet keeps
+// its state, but not what it heard.
+// A {"type":"cancel","id":N} line is the one exception to the order: a reader thread sees it at once
+// and stops request N, if that was sent with "stoppable", which then answers with the error code
+// "cancelled".
+// The model is a Whisper or a Parakeet one. Parakeet gets English only: it writes other languages
+// badly or not at all, cannot translate and does not say which language it heard.
 
 #include "whisper.h"
+#include "parakeet.h"
 #include "ggml-backend.h"
 #include "json.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::json;
@@ -197,6 +209,124 @@ bool ends_in_loop(whisper_context * ctx, std::vector<whisper_token> tokens) {
     return false;
 }
 
+// Reads stdin on its own thread, so that a cancel line arrives while a request is running.
+class RequestReader {
+public:
+    RequestReader() : thread_([this] { read(); }) {}
+    // The thread ends at the end of stdin or after a shutdown request, and main ends only then.
+    ~RequestReader() { thread_.join(); }
+
+    bool next(json & request) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return !requests_.empty() || ended_; });
+        if (requests_.empty()) {
+            return false;
+        }
+        request = std::move(requests_.front());
+        requests_.pop_front();
+        return true;
+    }
+
+    bool is_cancelled(uint64_t id) const { return id != 0 && cancelled_id_.load() == id; }
+
+private:
+    void read() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) {
+                continue;
+            }
+            // Without exceptions, a line that is not JSON becomes a value that is not an object.
+            json request = json::parse(line, nullptr, false);
+            std::string type;
+            if (request.is_object() && request.contains("type") && request["type"].is_string()) {
+                type = request["type"];
+            }
+            if (type == "cancel") {
+                if (request.contains("id") && request["id"].is_number_unsigned()) {
+                    cancelled_id_ = request["id"].get<uint64_t>();
+                }
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                requests_.push_back(std::move(request));
+            }
+            ready_.notify_one();
+            if (type == "shutdown") {
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ended_ = true;
+        }
+        ready_.notify_one();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<json> requests_;
+    bool ended_ = false;
+    std::atomic<uint64_t> cancelled_id_{0};
+    std::thread thread_;
+};
+
+struct RunningRequest {
+    const RequestReader & reader;
+    uint64_t id;
+
+    static bool is_cancelled(void * data) {
+        const auto * running = static_cast<const RunningRequest *>(data);
+        return running->reader.is_cancelled(running->id);
+    }
+};
+
+// Both kinds of model file start with the same magic number, then with the size of the vocabulary.
+// Whisper has 51864 tokens or more, Parakeet has 8192 or fewer.
+// Keep in step with is_parakeet_bin in crates/hewn-runtime/src/gguf.rs.
+bool is_parakeet_file(const std::string & path) {
+    std::ifstream file(path, std::ios::binary);
+    unsigned char header[8];
+    if (!file.read(reinterpret_cast<char *>(header), sizeof(header))) {
+        return false;
+    }
+    const uint32_t vocabulary = read_u32_le(header + 4);
+    return std::memcmp(header, "lmgg", 4) == 0 && vocabulary > 0 && vocabulary < 51864;
+}
+
+// Returns the code of the error, or null when `text` is the transcript.
+const char * run_parakeet(
+    parakeet_context * ctx,
+    std::vector<float> pcm,
+    int threads,
+    bool stoppable,
+    RunningRequest & running,
+    std::string & text) {
+    // In a second or less of silence or noise, Parakeet hears "Yeah." or "Mm-hmm.". With silence
+    // after it, it hears nothing, and short words stay right.
+    pcm.resize(std::max(pcm.size(), size_t{2 * PARAKEET_SAMPLE_RATE}));
+    // A new state would take as long as the transcription itself. Without context, the model clears
+    // what the last request left.
+    parakeet_full_params params = parakeet_full_default_params(PARAKEET_SAMPLING_GREEDY);
+    params.no_context = true;
+    params.n_threads = threads;
+    if (stoppable) {
+        params.abort_callback = RunningRequest::is_cancelled;
+        params.abort_callback_user_data = &running;
+    }
+    if (parakeet_full(ctx, params, pcm.data(), static_cast<int>(pcm.size())) != 0) {
+        return RunningRequest::is_cancelled(&running) ? "cancelled" : "inference_failed";
+    }
+    for (int i = 0; i < parakeet_full_n_segments(ctx); ++i) {
+        const char * segment = parakeet_full_get_segment_text(ctx, i);
+        if (segment != nullptr) {
+            text += segment;
+        }
+    }
+    return nullptr;
+}
+
 struct StateGuard {
     whisper_state * state = nullptr;
     ~StateGuard() {
@@ -212,22 +342,16 @@ int main() {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     whisper_log_set(quiet_log_callback, nullptr);
+    parakeet_log_set(quiet_log_callback, nullptr);
     ggml_backend_load_all();
 
+    // At most one of them is loaded.
     whisper_context * ctx = nullptr;
+    parakeet_context * parakeet = nullptr;
     uint64_t next_id = 1;
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        json request;
-        try {
-            request = json::parse(line);
-        } catch (...) {
-            respond(error_reply(0, "invalid_json", "invalid request"));
-            continue;
-        }
+    RequestReader reader;
+    json request;
+    while (reader.next(request)) {
         if (!request.is_object()) {
             respond(error_reply(0, "invalid_json", "invalid request"));
             continue;
@@ -255,6 +379,20 @@ int main() {
                     whisper_free(ctx);
                     ctx = nullptr;
                 }
+                if (parakeet != nullptr) {
+                    parakeet_free(parakeet);
+                    parakeet = nullptr;
+                }
+                if (is_parakeet_file(model_path)) {
+                    auto started = std::chrono::steady_clock::now();
+                    parakeet = parakeet_init_from_file_with_params(
+                        model_path.c_str(), parakeet_context_default_params());
+                    respond(parakeet == nullptr
+                        ? error_reply(id, "model_load_failed", "failed to initialize local speech model")
+                        : json{{"type", "ready"}, {"id", id}, {"ok", true}, {"modelLoadMs", elapsed_ms(started)}});
+                    continue;
+                }
+
                 whisper_context_params cparams = whisper_context_default_params();
                 cparams.use_gpu = true;
                 cparams.flash_attn = true;
@@ -277,7 +415,7 @@ int main() {
             }
 
             if (type == "transcribe") {
-                if (ctx == nullptr) {
+                if (ctx == nullptr && parakeet == nullptr) {
                     respond(error_reply(id, "model_not_loaded", "speech model is not loaded"));
                     continue;
                 }
@@ -298,12 +436,37 @@ int main() {
                     respond(error_reply(id, "task_invalid", "invalid speech task"));
                     continue;
                 }
+                if (parakeet != nullptr && (language != "en" || task != "transcribe")) {
+                    respond(error_reply(id, "english_only", "this speech model only transcribes English"));
+                    continue;
+                }
                 threads = std::max(1, std::min(threads, 64));
 
                 std::vector<float> pcm;
                 const char * wav_code = "audio_invalid_wav";
                 if (!read_hewn_wav(wav_path, pcm, wav_code)) {
                     respond(error_reply(id, wav_code, "audio could not be read"));
+                    continue;
+                }
+
+                RunningRequest running{reader, id};
+                const bool stoppable = request.value("stoppable", false);
+                if (parakeet != nullptr) {
+                    std::string text;
+                    auto started = std::chrono::steady_clock::now();
+                    const char * failure = run_parakeet(parakeet, pcm, threads, stoppable, running, text);
+                    if (failure != nullptr) {
+                        respond(error_reply(id, failure, "speech request did not finish"));
+                        continue;
+                    }
+                    respond(json{
+                        {"type", "result"},
+                        {"id", id},
+                        {"ok", true},
+                        {"text", text},
+                        {"detectedLanguage", nullptr},
+                        {"timings", {{"inferenceMs", elapsed_ms(started)}}},
+                    });
                     continue;
                 }
 
@@ -351,6 +514,13 @@ int main() {
                     wparams.max_tokens = whisper_n_text_ctx(ctx) / 2 - 6;
                 }
 
+                // Whisper asks before each decoder step, and between encoder layers (see CMakeLists.txt).
+                // The latter costs 2 %, so only requests that may well be cancelled have it.
+                if (stoppable) {
+                    wparams.abort_callback = RunningRequest::is_cancelled;
+                    wparams.abort_callback_user_data = &running;
+                }
+
                 auto started = std::chrono::steady_clock::now();
                 int rc = whisper_full_with_state(
                     ctx,
@@ -359,6 +529,10 @@ int main() {
                     pcm.data(),
                     static_cast<int>(pcm.size()));
                 uint64_t inference_ms = elapsed_ms(started);
+                if (rc != 0 && reader.is_cancelled(id)) {
+                    respond(error_reply(id, "cancelled", "request was cancelled"));
+                    continue;
+                }
                 if (rc != 0) {
                     respond(error_reply(id, "inference_failed", "local inference failed"));
                     continue;
@@ -406,6 +580,10 @@ int main() {
     if (ctx != nullptr) {
         whisper_free(ctx);
         ctx = nullptr;
+    }
+    if (parakeet != nullptr) {
+        parakeet_free(parakeet);
+        parakeet = nullptr;
     }
     return 0;
 }

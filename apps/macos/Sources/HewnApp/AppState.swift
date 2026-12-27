@@ -98,12 +98,25 @@ final class AppState: ObservableObject {
     }
 
     var speechModelInstalled: InstalledModel? {
-        // Same order as the backend: the default model, then an import. The large model is an
-        // addition for some languages, so it comes last.
-        let speech = installedModels.filter { $0.kind == "speech" }
-        return speech.first { $0.id == defaultSpeechModelId }
-            ?? speech.first { $0.id != largeSpeechModelId }
-            ?? speech.first
+        parakeetInUse(models: installedModels, settings: appSettings) ?? whisperModel(in: installedModels)
+    }
+
+    /// Whether the speech model writes only English. The saved languages stay as they are, for the
+    /// return to Whisper.
+    var isEnglishOnly: Bool { speechModelInstalled?.isParakeet == true }
+
+    /// The language and output that dictation really uses.
+    var activePreferences: GlobalPreferences {
+        isEnglishOnly ? preferences.selectingLanguage(.en) : preferences
+    }
+
+    func selectParakeet(_ selected: Bool) {
+        guard appSettings.useParakeet != selected else { return }
+        var next = appSettings
+        next.useParakeet = selected
+        saveAppSettings(next)
+        // The other model is not needed any more.
+        bridge?.releaseSpeechHelper()
     }
 
     var hasLargeSpeechModel: Bool {
@@ -470,6 +483,7 @@ final class AppState: ObservableObject {
     // MARK: - Persistence
 
     func selectSpokenLanguage(_ language: SpokenLanguage) {
+        guard !isEnglishOnly else { return }
         let next = preferences.selectingLanguage(language)
         guard next != preferences else { return }
         savePreferences(next)
@@ -835,14 +849,14 @@ final class AppState: ObservableObject {
         capturedTarget = target
         let resolved = (try? bridge.resolvePreferences(appId: target?.bundleId)) ?? ResolvedPreferences(
             schemaVersion: 1,
-            spokenLanguage: preferences.spokenLanguage,
-            hiScript: preferences.hiScript,
-            knScript: preferences.knScript,
+            spokenLanguage: activePreferences.spokenLanguage,
+            hiScript: activePreferences.hiScript,
+            knScript: activePreferences.knScript,
             resolvedFromApp: nil,
             spokenLanguageOverridden: false,
             hiScriptOverridden: false,
             knScriptOverridden: false,
-            outputMode: preferences.outputMode,
+            outputMode: activePreferences.outputMode,
             outputModeOverridden: false
         )
         // Capture one immutable preference snapshot and derived speech task for the whole
@@ -912,12 +926,17 @@ final class AppState: ObservableObject {
                 bridge.setSpeechHelperIdlePaused(true)
             }
             prepareSpeechHelperIfEnabled(language: resolved.spokenLanguage, task: task)
-            // Keep automatic detection, translation and scripts without word spaces
-            // on the full-context path. Start with the measured English path.
-            if resolved.spokenLanguage == .en, task == .transcribe, appSettings.warmSpeechHelper {
-                liveTranscription = LiveTranscription(recorder: recorder, bridge: bridge,
+            if appSettings.warmSpeechHelper {
+                let language = resolved.spokenLanguage
+                liveTranscription = LiveTranscription(
+                    recorder: recorder,
                     directory: URL(fileURLWithPath: tmpDir.isEmpty ? NSTemporaryDirectory() : tmpDir),
-                    language: resolved.spokenLanguage)
+                    // Automatic detection, translation and scripts without word spaces need the full
+                    // context. Start with the measured English path.
+                    joinsParts: language == .en && task == .transcribe,
+                    transcribe: { try bridge.transcribeWav(path: $0.path, language: language, task: task, ahead: true) },
+                    stopRequest: { bridge.cancelAhead() }
+                )
             }
         } catch {
             activeSession = errorSession(error.localizedDescription)
@@ -976,9 +995,14 @@ final class AppState: ObservableObject {
                 var metrics = TranscriptionMetrics()
                 do {
                     let captured = recorder.stopCapture()
-                    let prefix = try await live?.finish() ?? TranscriptPrefix()
+                    let ready = try await live?.finish(captured) ?? LiveTranscription.Ready()
                     func transcribe(from offset: Int) throws -> TranscriptionResponse {
                         try live?.checkCancellation()
+                        if let tail = ready.tail, tail.start == offset {
+                            metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
+                            metrics.workerStartAt = metrics.wavDoneAt
+                            return tail.response
+                        }
                         let url = try recorder.writeRecording(captured, in: tmpDirURL, droppingFirst: offset)
                         defer { try? FileManager.default.removeItem(at: url) }
                         metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
@@ -986,7 +1010,7 @@ final class AppState: ObservableObject {
                         try live?.checkCancellation()
                         return try bridge.transcribeWav(path: url.path, language: language, task: task)
                     }
-                    let transcription = try prefix.finalize(transcribe: transcribe)
+                    let transcription = try ready.prefix.finalize(transcribe: transcribe)
                     metrics.workerDoneAt = ProcessInfo.processInfo.systemUptime
                     metrics.timings = transcription.timings
                     // A failed translation is a plain transcript, and must be rendered as one.

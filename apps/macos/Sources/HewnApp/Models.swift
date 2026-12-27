@@ -80,6 +80,8 @@ enum SpokenLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
 /// Curated models with a special role. Mirrors hewn-runtime `models.rs`.
 let defaultSpeechModelId = "whisper-small-q5_1"
 let largeSpeechModelId = "whisper-large-v3-q5_0"
+/// Runtime of speech models that write only English.
+let parakeetRuntime = "parakeet"
 
 /// What to expect from one language with the installed models, and the model that would help.
 struct LanguageGuidance: Equatable, Sendable {
@@ -277,6 +279,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     /// Idle seconds before unloading the warm speech helper (`nil` and `0` both disable idle expiry).
     var warmHelperIdleSecs: Int? = nil
     var latencyDiagnostics: Bool = false
+    /// Dictate with an installed Parakeet model instead of Whisper. It writes only English.
+    var useParakeet: Bool = false
 
     static let `default` = AppSettings(
         schemaVersion: 1,
@@ -314,7 +318,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         historyRetention: HistoryRetention? = nil,
         warmSpeechHelper: Bool = true,
         warmHelperIdleSecs: Int? = nil,
-        latencyDiagnostics: Bool = false
+        latencyDiagnostics: Bool = false,
+        useParakeet: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.theme = theme
@@ -327,11 +332,12 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.warmSpeechHelper = warmSpeechHelper
         self.warmHelperIdleSecs = warmHelperIdleSecs
         self.latencyDiagnostics = latencyDiagnostics
+        self.useParakeet = useParakeet
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, theme, onboardingComplete, rewriteEnabled, saveHistory, shortcut, accent, historyRetention
-        case warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics
+        case warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
     }
 
     init(from decoder: Decoder) throws {
@@ -347,6 +353,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmSpeechHelper = try container.decodeIfPresent(Bool.self, forKey: .warmSpeechHelper) ?? true
         warmHelperIdleSecs = try container.decodeIfPresent(Int.self, forKey: .warmHelperIdleSecs)
         latencyDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .latencyDiagnostics) ?? false
+        useParakeet = try container.decodeIfPresent(Bool.self, forKey: .useParakeet) ?? false
     }
 }
 
@@ -406,6 +413,7 @@ struct ModelEntry: Codable, Equatable, Identifiable, Sendable {
     var kind: String
     var displayName: String
     var modelVersion: String
+    var runtime: String
     var license: LicenseInfo
     var downloadSizeBytes: UInt64
     var description: String?
@@ -454,6 +462,24 @@ struct InstalledModel: Codable, Equatable, Identifiable, Sendable {
     var contextTokens: Int?
     var downloadSizeBytes: UInt64
     var sourceUrl: String?
+
+    var isParakeet: Bool { kind == "speech" && runtime == parakeetRuntime }
+}
+
+/// The Whisper model for most languages. Same order as the backend: the default model, then an
+/// import. The large model is an addition for some languages, so it comes last.
+func whisperModel(in models: [InstalledModel]) -> InstalledModel? {
+    let speech = models.filter { $0.kind == "speech" && !$0.isParakeet }
+    return speech.first { $0.id == defaultSpeechModelId }
+        ?? speech.first { $0.id != largeSpeechModelId }
+        ?? speech.first
+}
+
+/// The Parakeet model to dictate with: when the user chose it, or when there is no Whisper model.
+/// All dictation is in English then. Keep in step with parakeet_in_use in models.rs.
+func parakeetInUse(models: [InstalledModel], settings: AppSettings) -> InstalledModel? {
+    guard settings.useParakeet || whisperModel(in: models) == nil else { return nil }
+    return models.first { $0.isParakeet }
 }
 
 struct BootstrapPayload: Codable, Sendable {

@@ -386,31 +386,32 @@ struct SetupView: View {
 
     // MARK: - Language and output
 
-    private var outputMode: OutputMode { effectiveOutputMode(for: state.preferences) }
+    private var outputMode: OutputMode { effectiveOutputMode(for: state.activePreferences) }
 
     private var languageSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             sectionHeading("Your language")
 
             LanguagePicker(label: "I speak", selection: Binding(
-                get: { state.preferences.spokenLanguage },
+                get: { state.activePreferences.spokenLanguage },
                 set: { state.selectSpokenLanguage($0) }
             ), choices: SpokenLanguage.allCases) { language in
                 language == .auto ? "Auto (detect language)"
                     : language.pickerLabel(withLargeModel: state.hasLargeSpeechModel)
             }
             .frame(maxWidth: 320)
+            .disabled(state.isEnglishOnly)
 
             Picker("Afterquill writes", selection: Binding(
                 get: { outputMode },
                 set: { selectOutputMode($0) }
             )) {
-                ForEach(state.preferences.spokenLanguage.availableOutputModes, id: \.self) { mode in
+                ForEach(state.activePreferences.spokenLanguage.availableOutputModes, id: \.self) { mode in
                     Text(outputLabel(mode)).tag(mode)
                 }
             }
             .pickerStyle(.radioGroup)
-            .id(state.preferences.spokenLanguage)
+            .id(state.activePreferences.spokenLanguage)
 
             Text(outputExplanation)
                 .font(.system(size: 12.5))
@@ -429,7 +430,8 @@ struct SetupView: View {
     }
 
     private var outputExplanation: String {
-        let language = state.preferences.spokenLanguage
+        if state.isEnglishOnly { return parakeetLanguageNote }
+        let language = state.activePreferences.spokenLanguage
         if outputMode != .hinglish, let guidance = languageGuidance(
             spoken: language,
             mode: outputMode,

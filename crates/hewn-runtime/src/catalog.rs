@@ -19,3 +19,19 @@ pub fn trusted_catalog_keys() -> Vec<(String, String)> {
 pub fn embedded_catalog() -> Result<VerifiedCatalog, CatalogError> {
     verify_catalog_envelope(EMBEDDED_CATALOG_JSON, &trusted_catalog_keys())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hewn_core::packs::validate_catalog;
+
+    #[test]
+    fn entries_that_wait_for_a_signature_are_valid() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/unsigned");
+        let mut catalog = embedded_catalog().unwrap().catalog;
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            catalog.models.push(serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap());
+        }
+        validate_catalog(&catalog).unwrap();
+    }
+}

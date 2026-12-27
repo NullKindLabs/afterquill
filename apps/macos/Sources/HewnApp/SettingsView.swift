@@ -312,8 +312,8 @@ struct SettingsView: View {
     }
 
     private var languagesTab: some View {
-        let spoken = state.preferences.spokenLanguage
-        let mode = effectiveOutputMode(for: state.preferences)
+        let spoken = state.activePreferences.spokenLanguage
+        let mode = effectiveOutputMode(for: state.activePreferences)
         let ink = accent.palette(isDark: colorScheme == .dark).primaryFill
 
         return VStack(alignment: .leading, spacing: 20) {
@@ -346,7 +346,7 @@ struct SettingsView: View {
             spokenLanguageSection(spoken: spoken, mode: mode, ink: ink)
             outputSection(spoken: spoken, mode: mode)
             reviewSection
-            appOverridesSection
+            if !state.isEnglishOnly { appOverridesSection }
         }
     }
 
@@ -371,7 +371,7 @@ struct SettingsView: View {
                     alignment: .leading,
                     spacing: 4
                 ) {
-                    ForEach(SpokenLanguage.allCases) { language in
+                    ForEach(state.isEnglishOnly ? [.en] : SpokenLanguage.allCases) { language in
                         LanguageCell(
                             language: language,
                             isExperimental: language.isExperimental(withLargeModel: state.hasLargeSpeechModel),
@@ -382,8 +382,13 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .disabled(state.isEnglishOnly)
 
-                if spoken == .auto {
+                if state.isEnglishOnly {
+                    languageNote(parakeetLanguageNote)
+                    Button("Open local models") { state.settingsTab = .models }
+                        .controlSize(.small)
+                } else if spoken == .auto {
                     languageNote(
                         "If Auto guesses wrong, choose your language above."
                     )
@@ -602,6 +607,7 @@ struct SettingsView: View {
 
             PromptModelPicker(models: state.promptModels)
                 .onAppear { state.promptModels.refresh(state.installedModels) }
+            SpeechModelPicker(state: state)
             if let models = state.catalog?.models {
                 ForEach(models) { entry in
                     ModelCardView(
@@ -881,6 +887,66 @@ private struct LanguageCell: View {
         .accessibilityLabel(language == .auto ? "Auto, detect the language for me"
             : isExperimental ? "\(language.displayName) (experimental)" : language.displayName)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+let parakeetLanguageNote = "Parakeet writes only English, in every app. To speak another language, choose Whisper in Local models."
+
+/// Choose the model for dictation. The language settings follow it: Parakeet knows only English.
+struct SpeechModelPicker: View {
+    @ObservedObject var state: AppState
+
+    private var whisper: InstalledModel? { whisperModel(in: state.installedModels) }
+    private var parakeet: InstalledModel? { state.installedModels.first { $0.isParakeet } }
+    /// Models from the catalog have their own card with Download and Remove.
+    private var isInCatalog: Bool {
+        state.catalog?.models.contains { $0.runtime == parakeetRuntime } == true
+    }
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Speech model for dictation")
+                    .font(.system(size: 14.5, weight: .semibold))
+                Picker("Speech model for dictation", selection: Binding(
+                    get: { state.isEnglishOnly },
+                    set: { state.selectParakeet($0) }
+                )) {
+                    Text("Whisper: all languages").tag(false)
+                    Text("Parakeet: fastest, only English").tag(true)
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+                .disabled(parakeet == nil || whisper == nil)
+
+                Text(note)
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let parakeet, parakeet.id.hasPrefix("imported-") {
+                    Button("Remove \(parakeet.displayName)", role: .destructive) { state.removeModel(parakeet.id) }
+                        .controlSize(.small)
+                        .disabled(state.isBusyModelOp)
+                } else if parakeet == nil {
+                    Button("Import a Parakeet file…") { state.importModelPrompt(kind: "speech") }
+                        .controlSize(.small)
+                        .disabled(state.isBusyModelOp)
+                }
+            }
+        }
+    }
+
+    private var note: String {
+        if parakeet == nil {
+            return isInCatalog
+                ? "To use Parakeet, download it below."
+                : "To use Parakeet, import its ggml model file."
+        }
+        if state.isEnglishOnly {
+            return whisper == nil ? "To speak another language, download Whisper below." : parakeetLanguageNote
+        }
+        return "Parakeet is faster than Whisper, but writes only English."
     }
 }
 

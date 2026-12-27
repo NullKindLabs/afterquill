@@ -172,6 +172,13 @@ impl ResolvedPreferences {
         resolved
     }
 
+    /// For a speech model that writes only English. The stored records keep their languages.
+    pub fn english_only(mut self) -> Self {
+        self.spoken_language = SpokenLanguage::En;
+        self.output_mode = Some(OutputMode::Plain);
+        self.with_scripts(ScriptPreference::Native, ScriptPreference::Native)
+    }
+
     /// Used for per-session script switching in Review: changes only the copied session
     /// preferences, never the stored global or per-app records.
     pub fn with_scripts(mut self, hi_script: ScriptPreference, kn_script: ScriptPreference) -> Self {
@@ -283,6 +290,8 @@ pub struct AppSettings {
     pub warm_helper_idle_secs: Option<u64>,
     /// Opt-in local numeric latency diagnostics (no audio, transcript, app names or paths).
     pub latency_diagnostics: bool,
+    /// Dictate with an installed Parakeet model instead of Whisper. It writes only English.
+    pub use_parakeet: bool,
 }
 
 pub const CURRENT_APP_SETTINGS_SCHEMA: u32 = 1;
@@ -302,6 +311,7 @@ impl Default for AppSettings {
             warm_speech_helper: true,
             warm_helper_idle_secs: None,
             latency_diagnostics: false,
+            use_parakeet: false,
         }
     }
 }
@@ -406,6 +416,20 @@ mod tests {
     }
 
     #[test]
+    fn english_only_replaces_every_language_and_output_choice() {
+        let global = GlobalPreferences {
+            spoken_language: SpokenLanguage::Hi,
+            hi_script: ScriptPreference::Romanized,
+            output_mode: Some(OutputMode::TranslateToEnglish),
+            ..GlobalPreferences::default()
+        };
+        let english = ResolvedPreferences::global(&global).english_only();
+        assert_eq!(english.spoken_language, SpokenLanguage::En);
+        assert_eq!(english.output_mode, Some(OutputMode::Plain));
+        assert_eq!((english.hi_script, english.kn_script), (ScriptPreference::Native, ScriptPreference::Native));
+    }
+
+    #[test]
     fn helper_defaults_on_and_preserves_opt_out() {
         let defaults = AppSettings::default();
         assert!(defaults.warm_speech_helper);
@@ -423,14 +447,17 @@ mod tests {
             assert_eq!(DEFAULT_WARM_HELPER_IDLE_SECS, 90);
         }
         assert!(!legacy.latency_diagnostics);
+        assert!(!legacy.use_parakeet);
         let mut explicit_settings = defaults.clone();
         explicit_settings.warm_speech_helper = false;
         explicit_settings.warm_helper_idle_secs = Some(0);
         explicit_settings.latency_diagnostics = true;
+        explicit_settings.use_parakeet = true;
         let wire = serde_json::to_string(&explicit_settings).unwrap();
         assert!(wire.contains("\"warmSpeechHelper\":false"), "{wire}");
         assert!(wire.contains("\"warmHelperIdleSecs\":0"), "{wire}");
         assert!(wire.contains("\"latencyDiagnostics\":true"), "{wire}");
+        assert!(wire.contains("\"useParakeet\":true"), "{wire}");
         let decoded: AppSettings = serde_json::from_str(&wire).unwrap();
         assert_eq!(decoded, explicit_settings);
         assert_eq!(decoded.effective_warm_helper_idle_secs(), 0);

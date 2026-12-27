@@ -698,6 +698,7 @@ fn cmd_transcribe(p: &Parsed) -> i32 {
         SpeechTask::Transcribe,
         Duration::from_millis(timeout_ms),
         &cancel,
+        false,
     );
     if let Some(manager) = manager {
         manager.shutdown();
@@ -843,6 +844,7 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
                     SpeechTask::Transcribe,
                     Duration::from_millis(timeout_ms),
                     &cancel,
+                    false,
                 );
                 match result {
                     Ok(output) => {
@@ -872,6 +874,7 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
                     SpeechTask::Transcribe,
                     Duration::from_millis(timeout_ms),
                     &cancel,
+                    false,
                 );
                 match result {
                     Ok(output) => {

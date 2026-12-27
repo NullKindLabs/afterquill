@@ -109,6 +109,9 @@ pub struct ModelFile {
     pub install_name: String,
 }
 
+/// Runtime of speech models that only the speech helper can run, and only for English.
+pub const PARAKEET_RUNTIME: &str = "parakeet";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelEntry {
@@ -119,7 +122,7 @@ pub struct ModelEntry {
     pub model_version: String,
     pub license: LicenseInfo,
     pub provenance: ProvenanceInfo,
-    /// Worker binary name: `whisper-cli` or `llama-cli`.
+    /// Worker binary name, `whisper-cli` or `llama-cli`, or [`PARAKEET_RUNTIME`].
     pub runtime: String,
     /// Rewrite only: `chatml`, `llama3`, or `auto` (sniff GGUF chat template).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,9 +432,9 @@ pub fn validate_catalog(catalog: &Catalog) -> Result<(), CatalogError> {
         }
         match m.kind {
             ModelKind::Speech => {
-                if m.runtime != "whisper-cli" {
+                if !matches!(m.runtime.as_str(), "whisper-cli" | PARAKEET_RUNTIME) {
                     return Err(CatalogError::Invalid(format!(
-                        "speech model {} must use runtime whisper-cli",
+                        "speech model {} must use runtime whisper-cli or {PARAKEET_RUNTIME}",
                         m.id
                     )));
                 }

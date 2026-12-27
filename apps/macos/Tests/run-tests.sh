@@ -32,11 +32,24 @@ if [[ "$(uname -s)" == Darwin ]]; then
   swiftc -O -swift-version 6 \
     -import-objc-header "$APP_DIR/Sources/HewnAudioShim/include/HewnAudioShim.h" \
     "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
+    "$APP_DIR/Sources/HewnApp/PauseTracker.swift" \
     "$APP_DIR/Sources/HewnApp/AudioRecorder.swift" \
     "$APP_DIR/Tests/RecordingSegmentsTests/main.swift" \
     "$OUT_DIR/HewnAudioShim.o" \
     -o "$OUT_DIR/RecordingSegmentsTests"
   "$OUT_DIR/RecordingSegmentsTests"
+  swiftc -O -swift-version 6 \
+    -import-objc-header "$APP_DIR/Sources/HewnAudioShim/include/HewnAudioShim.h" \
+    "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
+    "$APP_DIR/Sources/HewnApp/PauseTracker.swift" \
+    "$APP_DIR/Sources/HewnApp/AudioRecorder.swift" \
+    "$APP_DIR/Sources/HewnApp/Models.swift" \
+    "$APP_DIR/Sources/HewnApp/TranscriptPrefix.swift" \
+    "$APP_DIR/Sources/HewnApp/LiveTranscription.swift" \
+    "$APP_DIR/Tests/LiveTranscriptionTests/main.swift" \
+    "$OUT_DIR/HewnAudioShim.o" \
+    -o "$OUT_DIR/LiveTranscriptionTests"
+  "$OUT_DIR/LiveTranscriptionTests"
 fi
 
 if [[ "$(uname -s)" == Darwin ]]; then
