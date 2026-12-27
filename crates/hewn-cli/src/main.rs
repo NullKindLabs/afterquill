@@ -2,7 +2,7 @@
 //! local model management and real local-worker transcription/rewrite runs. No telemetry.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -13,18 +13,20 @@ use hewn_core::prefs::{GlobalPreferences, ResolvedPreferences};
 use hewn_core::render::{acceptance_fixtures, render_fixture, render_transcript, RenderInput, RenderStatus};
 use hewn_core::rewrite::{build_rewrite_prompt, REWRITE_DEADLINE_MS};
 use hewn_runtime::catalog::{embedded_catalog, CATALOG_KEY_ID};
+use hewn_runtime::dictation::{transcribe_dictation, DictationWorkers};
 use hewn_runtime::download::{fetch_catalog_model, DownloadService};
 use hewn_runtime::models::{
-    import_model, list_installed, load_installed, remove_model, rollback_model, verify_model,
+    active_model_for, import_model, is_parakeet, list_installed, load_installed, remove_model,
+    rollback_model, verify_model, InstalledModel,
 };
 use hewn_runtime::paths::HewnPaths;
 use hewn_runtime::speech_helper::{
-    transcribe_speech, WarmSpeechManager, HELPER_IDLE_TIMEOUT, HELPER_PREPARE_TIMEOUT,
+    transcribe_speech, WarmSpeechManager, HELPER_BIN, HELPER_IDLE_TIMEOUT, HELPER_PREPARE_TIMEOUT,
 };
 use hewn_runtime::store::{atomic_write, now_unix};
 use hewn_runtime::workers::{
     discover_llama, discover_worker, rewrite_with_llama, worker_status, SpeechTask,
-    TranscriptionOutput, WHISPER_BIN,
+    TranscriptionOutput, WorkerError, WHISPER_BIN,
 };
 
 struct Parsed {
@@ -99,7 +101,7 @@ Commands:\n\
 
 /// Development/benchmark helper discovery. The packaged app only resolves the helper inside its
 /// own bundled worker directory. This explicit CLI override is never used by the app.
-fn discover_helper(p: &Parsed, whisper_cli: &std::path::Path) -> Option<PathBuf> {
+fn discover_helper(p: &Parsed, whisper_cli: Option<&Path>) -> Option<PathBuf> {
     if let Some(value) = p.flag("helper-bin") {
         let path = PathBuf::from(value);
         return if path.is_file() { Some(path) } else { None };
@@ -111,9 +113,87 @@ fn discover_helper(p: &Parsed, whisper_cli: &std::path::Path) -> Option<PathBuf>
         }
     }
     whisper_cli
-        .parent()
-        .map(|dir| dir.join(hewn_runtime::speech_helper::HELPER_BIN))
+        .and_then(Path::parent)
+        .map(|dir| dir.join(helper_file_name()))
         .filter(|path| path.is_file())
+        .or_else(|| discover_worker(HELPER_BIN))
+}
+
+fn helper_file_name() -> String {
+    format!("{HELPER_BIN}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// whisper-cli and the helper for one speech model. Parakeet runs only in the helper, so it gets no
+/// whisper-cli: a test of Parakeet must not answer with another model.
+fn speech_workers(
+    p: &Parsed,
+    model: &InstalledModel,
+    use_helper: bool,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+    let whisper = discover_worker(WHISPER_BIN);
+    let helper = if use_helper { discover_helper(p, whisper.as_deref()) } else { None };
+    if use_helper && helper.is_none() {
+        return Err("speech helper was not found; pass --helper-bin FILE or set HEWN_WHISPER_HELPER".into());
+    }
+    if is_parakeet(model) {
+        return Ok((None, helper));
+    }
+    if whisper.is_none() {
+        return Err("whisper-cli worker was not found; install whisper.cpp or bundle the worker".into());
+    }
+    Ok((whisper, helper))
+}
+
+/// What stays the same between the transcriptions of one command.
+struct SpeechRun<'a> {
+    paths: &'a HewnPaths,
+    model: &'a InstalledModel,
+    model_path: &'a Path,
+    whisper: Option<&'a Path>,
+    lang: SpokenLanguage,
+    timeout: Duration,
+    cancel: &'a AtomicBool,
+}
+
+impl SpeechRun<'_> {
+    fn transcribe(
+        &self,
+        wav: &Path,
+        helper: Option<(&Path, &WarmSpeechManager)>,
+    ) -> Result<TranscriptionOutput, WorkerError> {
+        if let (false, Some(whisper)) = (is_parakeet(self.model), self.whisper) {
+            return transcribe_speech(
+                whisper,
+                helper.map(|(bin, _)| bin),
+                helper.map(|(_, manager)| manager),
+                &self.model.id,
+                self.model_path,
+                wav,
+                self.lang,
+                SpeechTask::Transcribe,
+                self.timeout,
+                self.cancel,
+                false,
+            );
+        }
+        let workers = DictationWorkers {
+            paths: self.paths,
+            whisper_cli: None,
+            helper: helper.map(|(bin, manager)| (bin.to_path_buf(), manager)),
+            llama_cli: None,
+            timeout: self.timeout,
+            cancel: self.cancel,
+            ahead: false,
+        };
+        transcribe_dictation(&workers, self.model.clone(), wav, self.lang, SpeechTask::Transcribe).map(|out| {
+            TranscriptionOutput {
+                text: out.text,
+                detected_language: out.detected_language,
+                elapsed_ms: out.elapsed_ms,
+                timings: out.timings,
+            }
+        })
+    }
 }
 
 fn parse_script(value: Option<&str>, default: ScriptPreference) -> ScriptPreference {
@@ -615,14 +695,29 @@ fn cmd_models(p: &Parsed) -> i32 {
     }
 }
 
-fn pick_installed(paths: &HewnPaths, id: Option<&str>, kind: ModelKind) -> Result<hewn_runtime::models::InstalledModel, String> {
+/// The model with this id, or the one that the app uses. That is never Parakeet: ask for it by id.
+fn pick_installed(paths: &HewnPaths, id: Option<&str>, kind: ModelKind) -> Result<InstalledModel, String> {
     if let Some(id) = id {
         return load_installed(paths, id).map_err(|e| e.to_string());
     }
-    list_installed(paths)
-        .into_iter()
-        .find(|m| m.kind == kind)
-        .ok_or_else(|| format!("no {kind:?} model is installed; download one from the catalog first"))
+    active_model_for(paths, kind).ok_or_else(|| match list_installed(paths).iter().find(|m| m.kind == kind) {
+        Some(parakeet) => format!("no Whisper model is installed; to use Parakeet, pass --model {} --helper --lang en", parakeet.id),
+        None => format!("no {kind:?} model is installed; download one from the catalog first"),
+    })
+}
+
+/// whisper-cli cannot read a Parakeet model, and Parakeet writes only English.
+fn check_speech_model(model: &InstalledModel, lang: SpokenLanguage, only_helper: bool) -> Result<(), String> {
+    if !is_parakeet(model) {
+        return Ok(());
+    }
+    if !only_helper {
+        return Err(format!("{} runs only in the speech helper; pass --helper (or --mode helper for benchmark)", model.id));
+    }
+    if lang != SpokenLanguage::En {
+        return Err(format!("{} writes only English; pass --lang en", model.id));
+    }
+    Ok(())
 }
 
 fn cmd_transcribe(p: &Parsed) -> i32 {
@@ -632,7 +727,9 @@ fn cmd_transcribe(p: &Parsed) -> i32 {
         return 2;
     };
     let lang = p.flag("lang").and_then(SpokenLanguage::from_code).unwrap_or(SpokenLanguage::Auto);
-    let model = match pick_installed(&paths, p.flag("model"), ModelKind::Speech) {
+    let picked = pick_installed(&paths, p.flag("model"), ModelKind::Speech)
+        .and_then(|m| check_speech_model(&m, lang, p.has("helper")).map(|()| m));
+    let model = match picked {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
@@ -646,24 +743,16 @@ fn cmd_transcribe(p: &Parsed) -> i32 {
             return 1;
         }
     };
-    let Some(whisper) = discover_worker(WHISPER_BIN) else {
-        eprintln!("whisper-cli worker was not found; install whisper.cpp or bundle the worker");
-        return 1;
+    let helper_enabled = p.has("helper");
+    let (whisper, helper_bin) = match speech_workers(p, &model, helper_enabled) {
+        Ok(workers) => workers,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
     };
     let timeout_ms = p.flag("timeout-ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(120_000);
     let cancel = AtomicBool::new(false);
-    let helper_enabled = p.has("helper");
-    let helper_bin = if helper_enabled {
-        match discover_helper(p, &whisper) {
-            Some(path) => Some(path),
-            None => {
-                eprintln!("speech helper was not found; pass --helper-bin FILE or set HEWN_WHISPER_HELPER");
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
     let manager = if helper_enabled {
         Some(WarmSpeechManager::new(HELPER_IDLE_TIMEOUT))
     } else {
@@ -687,37 +776,36 @@ fn cmd_transcribe(p: &Parsed) -> i32 {
         }
     }
     let started = Instant::now();
-    let result = transcribe_speech(
-        &whisper,
-        helper_bin.as_deref(),
-        manager.as_ref(),
-        &model.id,
-        &model_path,
-        std::path::Path::new(wav),
+    let run = SpeechRun {
+        paths: &paths,
+        model: &model,
+        model_path: &model_path,
+        whisper: whisper.as_deref(),
         lang,
-        SpeechTask::Transcribe,
-        Duration::from_millis(timeout_ms),
-        &cancel,
-        false,
-    );
+        timeout: Duration::from_millis(timeout_ms),
+        cancel: &cancel,
+    };
+    let result = run.transcribe(std::path::Path::new(wav), helper_bin.as_deref().zip(manager.as_ref()));
     if let Some(manager) = manager {
         manager.shutdown();
     }
     match result {
-        Ok(out) => {
+        Ok(output) => {
             if p.has("json") {
+                // The helper is the only worker of Parakeet.
+                let worker = whisper.as_ref().or(helper_bin.as_ref());
                 json_pretty(&serde_json::json!({
                     "model": model.id,
                     "language": lang.code(),
-                    "worker": whisper.display().to_string(),
-                    "text": out.text,
-                    "detectedLanguage": out.detected_language,
-                    "workerElapsedMs": out.elapsed_ms,
+                    "worker": worker.map(|path| path.display().to_string()),
+                    "text": output.text,
+                    "detectedLanguage": output.detected_language,
+                    "workerElapsedMs": output.elapsed_ms,
                     "totalElapsedMs": started.elapsed().as_millis() as u64,
-                    "timings": out.timings,
+                    "timings": output.timings,
                 }));
             } else {
-                println!("{}", out.text);
+                println!("{}", output.text);
             }
             0
         }
@@ -785,7 +873,9 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
         return 2;
     }
     let lang = p.flag("lang").and_then(SpokenLanguage::from_code).unwrap_or(SpokenLanguage::Auto);
-    let model = match pick_installed(&paths, p.flag("model"), ModelKind::Speech) {
+    let picked = pick_installed(&paths, p.flag("model"), ModelKind::Speech)
+        .and_then(|m| check_speech_model(&m, lang, mode == "helper").map(|()| m));
+    let model = match picked {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
@@ -799,20 +889,12 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
             return 1;
         }
     };
-    let Some(whisper) = discover_worker(WHISPER_BIN) else {
-        eprintln!("whisper-cli worker was not found; install whisper.cpp or bundle the worker");
-        return 1;
-    };
-    let helper_bin = if mode != "cli" {
-        match discover_helper(p, &whisper) {
-            Some(path) => Some(path),
-            None => {
-                eprintln!("speech helper was not found; pass --helper-bin FILE or set HEWN_WHISPER_HELPER");
-                return 1;
-            }
+    let (whisper, helper_bin) = match speech_workers(p, &model, mode != "cli") {
+        Ok(workers) => workers,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
         }
-    } else {
-        None
     };
     let manager = if mode != "cli" {
         Some(WarmSpeechManager::new(HELPER_IDLE_TIMEOUT))
@@ -821,6 +903,15 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
     };
     let timeout_ms = p.flag("timeout-ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(120_000);
     let cancel = AtomicBool::new(false);
+    let speech = SpeechRun {
+        paths: &paths,
+        model: &model,
+        model_path: &model_path,
+        whisper: whisper.as_deref(),
+        lang,
+        timeout: Duration::from_millis(timeout_ms),
+        cancel: &cancel,
+    };
     for (clip_index, wav) in wavs.iter().enumerate() {
         let wav_path = std::path::Path::new(wav);
         if !wav_path.is_file() {
@@ -833,19 +924,7 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
         for run in 0..runs {
             if run_cli {
                 let started = Instant::now();
-                let result = transcribe_speech(
-                    &whisper,
-                    None,
-                    None,
-                    &model.id,
-                    &model_path,
-                    wav_path,
-                    lang,
-                    SpeechTask::Transcribe,
-                    Duration::from_millis(timeout_ms),
-                    &cancel,
-                    false,
-                );
+                let result = speech.transcribe(wav_path, None);
                 match result {
                     Ok(output) => {
                         let total = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -863,19 +942,7 @@ fn cmd_benchmark(p: &Parsed) -> i32 {
                     return 1;
                 };
                 let started = Instant::now();
-                let result = transcribe_speech(
-                    &whisper,
-                    Some(helper_bin),
-                    Some(manager),
-                    &model.id,
-                    &model_path,
-                    wav_path,
-                    lang,
-                    SpeechTask::Transcribe,
-                    Duration::from_millis(timeout_ms),
-                    &cancel,
-                    false,
-                );
+                let result = speech.transcribe(wav_path, Some((helper_bin, manager)));
                 match result {
                     Ok(output) => {
                         let total = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -1027,4 +1094,57 @@ fn main() {
     };
     let _ = now_unix;
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parakeet_is_never_the_default_and_needs_the_helper_and_english() {
+        let paths = HewnPaths::new(std::env::temp_dir().join(format!("hewn-cli-parakeet-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&paths.root);
+        paths.ensure().unwrap();
+        // The names put Parakeet first in the list of installed models.
+        let import = |name: &str, vocabulary: u32| {
+            let mut bytes = b"lmgg".to_vec();
+            bytes.extend_from_slice(&vocabulary.to_le_bytes());
+            bytes.resize(1024 * 1024 + 16, 0);
+            let file = paths.root.join("model.bin");
+            std::fs::write(&file, bytes).unwrap();
+            import_model(&paths, &file, ModelKind::Speech, Some(name)).unwrap()
+        };
+        let pick = |id: Option<&str>| pick_installed(&paths, id, ModelKind::Speech);
+        assert!(pick(None).unwrap_err().contains("download one"));
+        let parakeet = import("A Parakeet", 8_192);
+        assert!(pick(None).unwrap_err().contains(&parakeet.id));
+        let whisper = import("Whisper", 51_865);
+        assert_eq!(pick(None).unwrap().id, whisper.id);
+        assert_eq!(pick(Some(&parakeet.id)).unwrap().id, parakeet.id);
+
+        assert!(check_speech_model(&parakeet, SpokenLanguage::En, true).is_ok());
+        assert!(check_speech_model(&parakeet, SpokenLanguage::En, false).unwrap_err().contains("--helper"));
+        assert!(check_speech_model(&parakeet, SpokenLanguage::Auto, true).unwrap_err().contains("--lang en"));
+        assert!(check_speech_model(&whisper, SpokenLanguage::Auto, false).is_ok());
+
+        // Parakeet needs only the helper, and reports a missing one without a try of whisper-cli.
+        let helper = paths.root.join(helper_file_name());
+        std::fs::write(&helper, b"").unwrap();
+        let args = ["transcribe", "--helper", "--helper-bin", helper.to_str().unwrap()].map(String::from);
+        let parsed = Parsed::parse(&args);
+        assert_eq!(speech_workers(&parsed, &parakeet, true), Ok((None, Some(helper.clone()))));
+        assert_eq!(discover_helper(&Parsed::parse(&[]), Some(&paths.root.join("whisper-cli"))), Some(helper));
+        let cancel = AtomicBool::new(false);
+        let run = SpeechRun {
+            paths: &paths,
+            model: &parakeet,
+            model_path: &parakeet.primary_path(&paths).unwrap(),
+            whisper: Some(Path::new("whisper-cli")),
+            lang: SpokenLanguage::En,
+            timeout: Duration::from_secs(1),
+            cancel: &cancel,
+        };
+        assert_eq!(run.transcribe(&paths.root.join("a.wav"), None).unwrap_err(), WorkerError::NotAvailable(HELPER_BIN.into()));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
 }

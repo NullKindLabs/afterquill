@@ -25,6 +25,7 @@ use crate::store::load_glossary;
 use crate::temp::TempGuard;
 use crate::workers::{
     translate_with_llama, worker_threads, SpeechTask, TranscriptionOutput, TranscriptionTimings, WorkerError, LLAMA_BIN,
+    WHISPER_BIN,
 };
 
 /// Limit for all speech passes of one dictation together, plus the length of the recording. The
@@ -44,8 +45,9 @@ const FELL_BACK: &str = "The large speech model did not finish, so a less accura
 /// Workers and limits shared by the steps of one dictation.
 pub struct DictationWorkers<'a> {
     pub paths: &'a HewnPaths,
-    pub whisper_cli: PathBuf,
-    /// Set only when the warm helper is enabled and available.
+    /// Not needed for Parakeet, which runs only in the helper.
+    pub whisper_cli: Option<PathBuf>,
+    /// Set when the helper is available, and the user keeps it warm or the model is Parakeet.
     pub helper: Option<(PathBuf, &'a WarmSpeechManager)>,
     pub llama_cli: Option<PathBuf>,
     /// Limit for one pass of the standard speech model.
@@ -133,8 +135,12 @@ pub fn transcribe_dictation(
         }
         // Whisper is as good in English, only slower.
         Err(error) if is_parakeet(&model) && worth_retrying(&error) => {
-            let Some(whisper) = speech_model_for(workers.paths, language, task) else { return Err(error) };
-            speech.transcribe(&whisper, language, language, task)?
+            let whisper = workers.whisper_cli.as_ref().and_then(|_| speech_model_for(workers.paths, language, task));
+            let Some(whisper) = whisper else { return Err(error) };
+            let mut heard = speech.transcribe(&whisper, language, language, task)?;
+            // Shows in the local latency diagnostics that Parakeet did not do this one.
+            heard.output.timings.fallback_from_helper = true;
+            heard
         }
         result => result?,
     };
@@ -389,8 +395,10 @@ impl<'a> Speech<'a> {
                 helper, &model.id, &model_path, wav, language, task, threads, timeout, workers.cancel, workers.ahead,
             );
         }
+        let whisper_cli =
+            workers.whisper_cli.as_deref().ok_or_else(|| WorkerError::NotAvailable(WHISPER_BIN.into()))?;
         transcribe_speech(
-            &workers.whisper_cli,
+            whisper_cli,
             workers.helper.as_ref().map(|(bin, _)| bin.as_path()),
             workers.helper.as_ref().map(|(_, manager)| *manager),
             &model.id,
@@ -539,7 +547,7 @@ mod tests {
         fn workers(&self) -> DictationWorkers<'_> {
             DictationWorkers {
                 paths: &self.paths,
-                whisper_cli: self.paths.root.join("whisper-cli"),
+                whisper_cli: Some(self.paths.root.join("whisper-cli")),
                 helper: None,
                 llama_cli: None,
                 timeout: Duration::from_secs(20),
@@ -625,6 +633,7 @@ mod tests {
         // Without the helper nothing can run Parakeet, and whisper-cli must not get its file.
         let output = dictate(&parakeet).unwrap();
         assert_eq!((output.text.as_str(), output.model_id.as_str()), ("words", ENGLISH_TRANSLATION_MODEL_ID));
+        assert!(output.timings.fallback_from_helper);
         assert_eq!(fake.runs(), ["whisper-small-q5_1 en capture.wav "]);
 
         std::fs::remove_file(fake.paths.installed_record_path(ENGLISH_TRANSLATION_MODEL_ID).unwrap()).unwrap();
@@ -741,5 +750,67 @@ mod tests {
             speech.transcribe(&installed(ENGLISH_TRANSLATION_MODEL_ID), SpokenLanguage::Hi, SpokenLanguage::Hi, SpeechTask::Transcribe),
             Err(WorkerError::TimedOut)
         ));
+    }
+}
+
+/// These run on every system, because no worker starts.
+#[cfg(test)]
+mod missing_worker_tests {
+    use super::*;
+    use crate::models::{InstalledFile, ModelSource, ENGLISH_TRANSLATION_MODEL_ID};
+    use hewn_core::packs::PARAKEET_RUNTIME;
+
+    #[test]
+    fn each_speech_model_names_the_worker_that_it_misses() {
+        let paths = HewnPaths::new(std::env::temp_dir().join(format!("hewn-missing-worker-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&paths.root);
+        paths.ensure().unwrap();
+        let install = |id: &str, runtime: &str| {
+            let model = InstalledModel {
+                id: id.into(),
+                kind: ModelKind::Speech,
+                display_name: id.into(),
+                model_version: "1".into(),
+                source: ModelSource::Curated,
+                runtime: runtime.into(),
+                prompt_template: None,
+                installed_at_unix: 1,
+                verified_at_unix: None,
+                manifest_sequence: None,
+                files: vec![InstalledFile {
+                    install_name: id.into(),
+                    blob_sha256: id.into(),
+                    size_bytes: 5,
+                    source_name: id.into(),
+                }],
+                license_name: "MIT".into(),
+                context_tokens: None,
+                download_size_bytes: 5,
+                source_url: None,
+            };
+            std::fs::write(paths.blob_path(id), b"model").unwrap();
+            std::fs::write(paths.installed_record_path(id).unwrap(), serde_json::to_vec(&model).unwrap()).unwrap();
+            model
+        };
+        let whisper = install(ENGLISH_TRANSLATION_MODEL_ID, "whisper-cli");
+        let parakeet = install("parakeet", PARAKEET_RUNTIME);
+        let cancel = AtomicBool::new(false);
+        let workers = DictationWorkers {
+            paths: &paths,
+            whisper_cli: None,
+            helper: None,
+            llama_cli: None,
+            timeout: Duration::from_secs(5),
+            cancel: &cancel,
+            ahead: false,
+        };
+        let run = |model| {
+            transcribe_dictation(&workers, model, Path::new("none.wav"), SpokenLanguage::En, SpeechTask::Transcribe)
+                .unwrap_err()
+        };
+        // Whisper is installed, but cannot replace Parakeet without whisper-cli.
+        assert_eq!(run(parakeet), WorkerError::NotAvailable(HELPER_BIN.into()));
+        assert_eq!(run(whisper), WorkerError::NotAvailable(WHISPER_BIN.into()));
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 }

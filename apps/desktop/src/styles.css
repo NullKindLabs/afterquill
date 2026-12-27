@@ -1894,6 +1894,14 @@ kbd {
   transform: none;
 }
 
+.option-grid.is-off .option-radio:disabled {
+  cursor: not-allowed;
+}
+
+.option-grid.is-off .option-radio:not(.is-active) {
+  opacity: 0.45;
+}
+
 .radio-dot {
   width: 15px;
   height: 15px;
@@ -2163,6 +2171,18 @@ kbd {
   gap: 8px;
   align-items: end;
   margin-top: 9px;
+}
+
+fieldset.override-form {
+  min-width: 0;
+  margin-inline: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* The buttons and lists in it have their own disabled look. */
+fieldset.override-form:disabled :is(label, .input) {
+  opacity: 0.55;
 }
 
 .field {

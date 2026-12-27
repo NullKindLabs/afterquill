@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { errorMessage, invoke, isTauriRuntime } from "../lib/bridge";
-import { mainSpeechModel, DEFAULT_SPEECH_MODEL_ID, formatBytes, formatPercent, languageLabel, SPOKEN_LANGUAGE_COUNT, SPOKEN_OPTIONS } from "../lib/format";
+import { activePreferences, activeSpeechModel, DEFAULT_SPEECH_MODEL_ID, formatBytes, formatPercent, languageLabel, parakeetInUse, speechWorkerName, speechWorkerReady, SPOKEN_LANGUAGE_COUNT, SPOKEN_OPTIONS, whisperModel } from "../lib/format";
 import { deviceLabel, isMacOS, isWayland, pasteShortcut, settingsAppName } from "../lib/platform";
 import type { Bootstrap, ModelKind } from "../lib/types";
 import type { ToastMessage } from "../App";
@@ -45,8 +45,11 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
   const catalogModels = models.catalog?.catalog.models ?? [];
   const speechEntry = catalogModels.find((m) => m.kind === "speech" && m.isDefault);
   const rewriteEntry = catalogModels.find((m) => m.kind === "rewrite");
-  const speechInstalled = installed.some((m) => m.kind === "speech");
-  const speechModel = mainSpeechModel(installed);
+  const activeModel = activeSpeechModel(installed, boot.settings, boot.preferences, models.workers);
+  const speechInstalled = Boolean(activeModel);
+  const speechReady = Boolean(activeModel && speechWorkerReady(activeModel, models.workers));
+  const englishOnly = Boolean(parakeetInUse(installed, boot.settings));
+  const whisper = whisperModel(installed);
   const rewriteInstalled = installed.some((m) => m.kind === "rewrite");
   const whisperReady = models.workers.whisperAvailable;
   const download = boot.download && !["installed", "failed", "cancelled"].includes(boot.download.phase) ? boot.download : null;
@@ -59,7 +62,7 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
   const dev = deviceLabel(boot.app);
   const sysSettings = settingsAppName(boot.app);
   const keyLabel = boot.shortcut.display || (mac ? "⌥ Option" : "Ctrl+Shift+Space");
-  const ready = speechInstalled && whisperReady && micReady;
+  const ready = speechReady && micReady;
 
   const refreshPermissions = async () => {
     try {
@@ -159,11 +162,16 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
       });
       if (!picked || Array.isArray(picked)) return;
       setWorking("import");
-      const nextModels = await invoke<Bootstrap["models"]>("import_model_cmd", { path: picked, kind, name: null });
-      onBootChange({ models: nextModels });
+      try {
+        const nextModels = await invoke<Bootstrap["models"]>("import_model_cmd", { path: picked, kind, name: null });
+        onBootChange({ models: nextModels });
+      } finally {
+        // The import can install the model and change which one is in use, and then fail a check.
+        await onRefresh().catch(() => undefined);
+      }
       onToast({ headline: "Model imported and verified", detail: "User-supplied models stay separate from curated catalog models.", tone: "success" });
     } catch (err) {
-      onToast({ headline: "Import rejected", detail: errorMessage(err), tone: "error" });
+      onToast({ headline: "Import did not finish", detail: errorMessage(err), tone: "error" });
     } finally {
       setWorking(null);
     }
@@ -364,19 +372,22 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
           <p className="eyebrow">Step 3 · Local models</p>
           <h1 id="model-heading" className="step-heading">Speech and rewrites run on this device.</h1>
           <p className="lede narrow">
-            One speech model covers all {SPOKEN_LANGUAGE_COUNT} languages and both script switches. The rewrite model is optional and off until
+            {englishOnly
+              ? "Parakeet is in use. It runs in the local speech helper and writes only English. Whisper adds the other languages. "
+              : `One speech model covers all ${SPOKEN_LANGUAGE_COUNT} languages and both script switches. `}
+            The rewrite model is optional and off until
             you enable it. A larger speech model for Kannada and Hindi, and a translation model, are in Settings → Local models. Afterquill downloads only the static files you explicitly request, from allowlisted hosts.
           </p>
 
           <div className="model-choice-list">
-            <div className={`model-choice ${speechInstalled ? "is-installed" : ""}`}>
+            <div className={`model-choice ${whisper ? "is-installed" : ""}`}>
               <div className="model-choice-head">
                 <div>
                   <h2>{speechEntry?.displayName ?? "Whisper Small (multilingual, q5_1)"}</h2>
-                  <p className="model-sub">Required for dictation · {SPOKEN_LANGUAGE_COUNT} spoken languages</p>
+                  <p className="model-sub">{englishOnly ? "Optional while Parakeet is in use" : "Required for dictation"} · {SPOKEN_LANGUAGE_COUNT} spoken languages</p>
                 </div>
-                <span className={`status-tag ${speechInstalled && whisperReady ? "ok" : "needs"}`}>
-                  {speechInstalled ? (whisperReady ? "Installed" : "Worker missing") : "Not installed"}
+                <span className={`status-tag ${whisper ? (whisperReady ? "ok" : "needs") : englishOnly ? "neutral" : "needs"}`}>
+                  {whisper ? (whisperReady ? "Installed" : "Worker missing") : "Not installed"}
                 </span>
               </div>
               <p>
@@ -391,9 +402,9 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
                 <div><dt>Languages</dt><dd>{SPOKEN_OPTIONS.filter((o) => o.value !== "auto").map((o) => o.label).join(", ")}</dd></div>
                 <div><dt>Mixed-script status</dt><dd>Hinglish and Kanglish labelled experimental until the speech pilot</dd></div>
               </dl>
-              {speechInstalled ? (
+              {whisper ? (
                 <p className="installed-note">
-                  Installed and verified locally{speechModel ? ` · ${formatBytes(speechModel.downloadSizeBytes)}` : ""}.
+                  Installed and verified locally · {formatBytes(whisper.downloadSizeBytes)}.
                   {!whisperReady && " The bundled whisper-cli worker was not found; reinstall Afterquill."}
                 </p>
               ) : (
@@ -519,9 +530,9 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
               <span className="check-mark" aria-hidden="true">{axReady ? "✓" : "i"}</span>
               Delivery: {axReady ? `verified target check before ${paste}` : `copies to clipboard for manual ${paste}`}
             </li>
-            <li className={speechInstalled && whisperReady ? "ok" : "needs"}>
-              <span className="check-mark" aria-hidden="true">{speechInstalled && whisperReady ? "✓" : "!"}</span>
-              Speech model: {speechInstalled ? (whisperReady ? "installed and worker ready" : "installed, but whisper-cli worker missing") : "not installed yet — download it from Local models"}
+            <li className={speechReady ? "ok" : "needs"}>
+              <span className="check-mark" aria-hidden="true">{speechReady ? "✓" : "!"}</span>
+              Speech model: {activeModel ? (speechReady ? `${activeModel.displayName}${englishOnly ? ", in English only," : ""} installed and worker ready` : `installed, but ${speechWorkerName(activeModel)} missing`) : "not installed yet — download it from Local models"}
             </li>
             <li className={boot.settings.rewriteEnabled ? "ok" : "neutral"}>
               <span className="check-mark" aria-hidden="true">{boot.settings.rewriteEnabled ? "✓" : "–"}</span>
@@ -545,7 +556,7 @@ export default function Setup({ boot, onBootChange, onRefresh, onFinish, onHome,
           {!ready && (
             <p className="field-hint center">
               You can still finish setup now. Home will show each missing item with its next action.{" "}
-              {languageLabel(boot.preferences.spokenLanguage)} is the current spoken language.
+              {languageLabel(activePreferences(boot.preferences, englishOnly).spokenLanguage)} is the current spoken language.
             </p>
           )}
         </section>

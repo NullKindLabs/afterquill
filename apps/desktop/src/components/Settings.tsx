@@ -1,8 +1,25 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { ToastMessage } from "../App";
 import { errorMessage, invoke, isTauriRuntime } from "../lib/bridge";
-import { isBetaLanguage, mainSpeechModel, DEFAULT_SPEECH_MODEL_ID, LARGE_SPEECH_MODEL_ID, formatBytes, formatPercent, languageLabel, outputModeLabel, SPOKEN_LANGUAGE_COUNT, SPOKEN_OPTIONS } from "../lib/format";
+import {
+  activePreferences,
+  activeSpeechModel,
+  DEFAULT_SPEECH_MODEL_ID,
+  engineChangeNote,
+  formatBytes,
+  formatPercent,
+  isBetaLanguage,
+  isParakeet,
+  languageLabel,
+  LARGE_SPEECH_MODEL_ID,
+  outputModeLabel,
+  parakeetInUse,
+  speechWorkerReady,
+  SPOKEN_LANGUAGE_COUNT,
+  SPOKEN_OPTIONS,
+  whisperModel,
+} from "../lib/format";
 import {
   applyingOutputModeToggle,
   deviceLabel,
@@ -33,6 +50,7 @@ import type {
   Bootstrap,
   GlobalPreferences,
   HistoryRetention,
+  InstalledModel,
   ModelKind,
   OutputMode,
   PreferenceOverride,
@@ -98,7 +116,9 @@ function DictationSection({ boot, onBootChange, onToast }: Pick<SettingsProps, "
   const [saving, setSaving] = useState(false);
   const [enablingShortcut, setEnablingShortcut] = useState(false);
   const installed = boot.models.installed;
-  const speechModel = mainSpeechModel(installed);
+  const speechModel = activeSpeechModel(installed, boot.settings, boot.preferences, boot.models.workers);
+  const englishOnly = Boolean(parakeetInUse(installed, boot.settings));
+  const canUseWhisper = Boolean(whisperModel(installed)) && boot.models.workers.whisperAvailable;
   const rewriteModel = installed.find((m) => m.kind === "rewrite");
   const rewriteWorker = boot.models.workers.llamaAvailable;
   const canRewrite = Boolean(rewriteModel) && rewriteWorker;
@@ -153,7 +173,11 @@ function DictationSection({ boot, onBootChange, onToast }: Pick<SettingsProps, "
       onBootChange({ settings: saved });
       onToast({
         headline: next ? "Warm speech helper on" : "Warm speech helper off",
-        detail: next
+        detail: englishOnly
+          ? next
+            ? "Parakeet stays loaded in the isolated local helper between dictations."
+            : "Parakeet still runs in the helper. It loads for each dictation and is released right after it."
+          : next
           ? "Speech capture warms an isolated local helper and falls back once to whisper-cli if needed."
           : "Each dictation runs a short-lived whisper-cli process inside the OS network-denied sandbox.",
         tone: "info",
@@ -236,6 +260,20 @@ function DictationSection({ boot, onBootChange, onToast }: Pick<SettingsProps, "
             label={settings.warmSpeechHelper ? "On — reuse loaded model" : "Off — fresh worker per run"}
           />
         </div>
+        {englishOnly && (
+          <div className={`inline-note ${boot.models.workers.speechHelperAvailable ? "" : "warn"}`}>
+            <strong>Parakeet always runs in this helper.</strong>{" "}
+            {boot.models.workers.speechHelperAvailable
+              ? `When this is off, the model loads for each dictation and is released right after it. ${
+                  canUseWhisper
+                    ? "If a Parakeet run fails, Whisper does that dictation, except after a cancel, a sandbox refusal or a recording without speech."
+                    : "If a Parakeet run fails, the dictation stops, because Whisper is not available."
+                }`
+              : canUseWhisper
+                ? "The helper is not available in this app, so Whisper does each dictation instead, still in English. Reinstall Afterquill to use Parakeet."
+                : "The helper is not available in this app, so Parakeet cannot run. Reinstall Afterquill."}
+          </div>
+        )}
         {!speechModel && (
           <p className="field-hint">Install a local speech model in Local models to use the warm helper.</p>
         )}
@@ -347,6 +385,12 @@ function LanguagesSection({
   onToast,
 }: Pick<SettingsProps, "boot" | "onBootChange" | "onToast">) {
   const prefs = boot.preferences;
+  // Parakeet writes only English. The saved choices below stay as they are, for the return to Whisper.
+  const englishOnly = Boolean(parakeetInUse(boot.models.installed, boot.settings));
+  const spokenLanguage = activePreferences(prefs, englishOnly).spokenLanguage;
+  const parakeetNote = `Parakeet writes only English, in every app. To speak another language, ${
+    whisperModel(boot.models.installed) ? "choose" : "download"
+  } Whisper in Local models.`;
   const dev = deviceLabel(boot.app);
   const idExample = overrideIdExample(boot.app);
   const activeMode = effectiveOutputMode(prefs);
@@ -531,20 +575,28 @@ function LanguagesSection({
     <div className="settings-section">
       <header className="section-head">
         <p className="eyebrow">Languages</p>
-        <h1>{SPOKEN_LANGUAGE_COUNT} spoken languages. Output modes that stay clear.</h1>
+        <h1>{englishOnly ? "English only, while Parakeet is in use." : `${SPOKEN_LANGUAGE_COUNT} spoken languages. Output modes that stay clear.`}</h1>
         <p className="lede narrow">
-          Pick one language or leave detection on Auto. Translate to English and Hinglish are mutually exclusive output modes that use
-          the local speech model. Results from Beta languages, local translations and garbled speech open in Review and are never
-          pasted automatically. Kannada needs two optional models: see <strong>Local models</strong>.
+          {englishOnly ? (
+            parakeetNote
+          ) : (
+            <>
+              Pick one language or leave detection on Auto. Translate to English and Hinglish are mutually exclusive output modes that use
+              the local speech model. Results from Beta languages, local translations and garbled speech open in Review and are never
+              pasted automatically. Kannada needs two optional models: see <strong>Local models</strong>.
+            </>
+          )}
         </p>
       </header>
 
       <section className="setting-block" aria-labelledby="spoken-heading">
         <h2 id="spoken-heading">Spoken language</h2>
-        <p>Guides recognition. Auto lets the local recognizer decide; an explicit choice still allows English words inside the other languages.</p>
-        <div className="option-grid" role="radiogroup" aria-labelledby="spoken-heading">
+        {!englishOnly && (
+          <p>Guides recognition. Auto lets the local recognizer decide; an explicit choice still allows English words inside the other languages.</p>
+        )}
+        <div className={`option-grid ${englishOnly ? "is-off" : ""}`} role="radiogroup" aria-labelledby="spoken-heading">
           {SPOKEN_OPTIONS.map((opt) => {
-            const active = prefs.spokenLanguage === opt.value;
+            const active = spokenLanguage === opt.value;
             return (
               <button
                 key={opt.value}
@@ -552,7 +604,7 @@ function LanguagesSection({
                 aria-checked={active}
                 className={`option-radio ${active ? "is-active" : ""}`}
                 onClick={() => !active && !busy && void savePrefs({ spokenLanguage: opt.value }, "spoken")}
-                disabled={busy}
+                disabled={busy || englishOnly}
               >
                 <span className="radio-dot" aria-hidden="true" />
                 <span className="option-radio-text">
@@ -568,14 +620,21 @@ function LanguagesSection({
             );
           })}
         </div>
-        <p className="field-hint">{spokenHelp(prefs.spokenLanguage, dev, isBetaLanguage(prefs.spokenLanguage, boot.models.installed))}</p>
+        <p className="field-hint">{englishOnly ? "Your saved language is kept and returns with Whisper." : spokenHelp(spokenLanguage, dev, isBetaLanguage(spokenLanguage, boot.models.installed))}</p>
       </section>
 
       <section className="setting-block" aria-labelledby="writing-heading">
         <h2 id="writing-heading">Output mode &amp; writing preferences</h2>
-        <p>Translate to English and Hinglish cannot both be on at once. Turning one on turns the other off immediately.</p>
+        {englishOnly ? (
+          <div className="inline-note">
+            <strong>Plain English.</strong> Translate to English, Hinglish and Kanglish need Whisper, so they are off while Parakeet is
+            in use. Your saved choices are kept.
+          </div>
+        ) : (
+          <p>Translate to English and Hinglish cannot both be on at once. Turning one on turns the other off immediately.</p>
+        )}
 
-        <div className="writing-list">
+        {!englishOnly && <div className="writing-list">
           <div className="writing-row">
             <div className="writing-head">
               <div>
@@ -654,7 +713,7 @@ function LanguagesSection({
                 : "Live offline example. English words such as “meeting” and “please join” are preserved as written."}
             </p>
           </div>
-        </div>
+        </div>}
       </section>
 
       <section className="setting-block" aria-labelledby="overrides-heading">
@@ -663,6 +722,11 @@ function LanguagesSection({
           Optional overrides keyed by a stable app identifier. Each field left on “Inherit global” follows the global setting.
           Afterquill resolves this once when dictation starts using the destination app — never the preview window.
         </p>
+        {englishOnly && (
+          <div className="inline-note">
+            <strong>Overrides are paused.</strong> Parakeet writes English in every app. The overrides below are kept and apply again with Whisper.
+          </div>
+        )}
 
         {boot.overrides.length > 0 ? (
           <ul className="override-list">
@@ -674,8 +738,8 @@ function LanguagesSection({
                   <span className="override-values">{overrideSummary(o)}</span>
                 </div>
                 <div className="button-row">
-                  <button className="button small" onClick={() => editOverride(o)}>Edit</button>
-                  <button className="button small quiet" onClick={() => void resetOverride(o.appId)}>Reset to global</button>
+                  <button className="button small" onClick={() => editOverride(o)} disabled={englishOnly}>Edit</button>
+                  <button className="button small quiet" onClick={() => void resetOverride(o.appId)} disabled={englishOnly}>Reset to global</button>
                 </div>
               </li>
             ))}
@@ -684,7 +748,7 @@ function LanguagesSection({
           <p className="field-hint">No per-app overrides yet. Everything uses the global preferences above.</p>
         )}
 
-        <div className="override-form">
+        <fieldset className="override-form" disabled={englishOnly} aria-label="Add or edit an app override">
           <div className="field">
             <label htmlFor="ov-app-id">App identifier</label>
             <input id="ov-app-id" className="input" value={ovAppId} onChange={(e) => setOvAppId(e.target.value)} placeholder={idExample} spellCheck={false} />
@@ -728,7 +792,7 @@ function LanguagesSection({
           <div className="field field-action">
             <button className="button" onClick={() => void saveOverride()}>Save override</button>
           </div>
-        </div>
+        </fieldset>
         <p className="field-hint">Changes apply to the next dictation, not one already in progress or awaiting review.</p>
       </section>
 
@@ -814,7 +878,13 @@ function LanguagesSection({
 // Local models
 // ---------------------------------------------------------------------------------------------
 
-function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<SettingsProps, "boot" | "onBootChange" | "onRefreshModels" | "onToast">) {
+function ModelsSection({
+  boot,
+  onBootChange,
+  onRefreshModels,
+  onRefreshBootstrap,
+  onToast,
+}: Pick<SettingsProps, "boot" | "onBootChange" | "onRefreshModels" | "onRefreshBootstrap" | "onToast">) {
   const tauri = isTauriRuntime();
   const models = boot.models;
   const catalog = models.catalog?.catalog ?? null;
@@ -823,6 +893,62 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
   const activeDownload = download && !["installed", "failed", "cancelled"].includes(download.phase) ? download : null;
   const [working, setWorking] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const parakeet = parakeetInUse(installed, boot.settings);
+  const whisper = whisperModel(installed);
+  const activeSpeech = activeSpeechModel(installed, boot.settings, boot.preferences, models.workers);
+  const large = installed.find((m) => m.id === LARGE_SPEECH_MODEL_ID && m.source === "curated");
+  const engineStatusRef = useRef<HTMLSpanElement>(null);
+  const inUseRef = useRef<HTMLSpanElement>(null);
+  const moveFocus = useRef(false);
+
+  // The button that chose the model is gone after the change, so its keyboard focus goes to the text in its place.
+  useEffect(() => {
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    (parakeet ? inUseRef : engineStatusRef).current?.focus();
+  }, [parakeet]);
+
+  const selectParakeet = async (useParakeet: boolean) => {
+    setLocalError(null);
+    setWorking("engine");
+    try {
+      const saved = await invoke<AppSettings>("update_app_settings", { patch: { useParakeet } });
+      moveFocus.current = true;
+      onBootChange({ settings: saved });
+      onToast({
+        headline: useParakeet ? "Dictating with Parakeet" : "Dictating with Whisper",
+        detail: useParakeet
+          ? "It writes only English, in every app. Your saved language settings return with Whisper."
+          : "Your saved languages, output mode and app overrides apply again.",
+        tone: "info",
+      });
+    } catch (err) {
+      onToast({ headline: "Could not change the speech model", detail: errorMessage(err), tone: "error" });
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  /** Shows the speech model in use, or the button that chooses Parakeet. */
+  const engineAction = (model: InstalledModel) => {
+    if (model.id === activeSpeech?.id) {
+      return (
+        <span className="status-tag ok" ref={isParakeet(model) ? inUseRef : undefined} tabIndex={-1}>
+          {parakeet ? "In use · English only" : "In use"}
+        </span>
+      );
+    }
+    if (!isParakeet(model) || parakeet) return null;
+    return (
+      <button
+        className="button small primary"
+        onClick={() => void selectParakeet(true)}
+        disabled={working !== null || Boolean(activeDownload) || !models.workers.speechHelperAvailable}
+      >
+        Use Parakeet
+      </button>
+    );
+  };
 
   const startDownload = async (modelId: string) => {
     setLocalError(null);
@@ -849,16 +975,19 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
     try {
       const command = action === "remove" ? "remove_model_cmd" : action === "verify" ? "verify_model_cmd" : "rollback_model_cmd";
       const next = await invoke<Bootstrap["models"]>(command, { modelId });
+      const engineNote = action === "remove" ? engineChangeNote(installed, next.installed, boot.settings) : null;
       onBootChange({ models: next });
+      // Removing a model can also change settings that depend on it.
+      if (action !== "verify") await onRefreshBootstrap().catch(() => undefined);
       onToast({
         headline: action === "remove" ? "Model removed" : action === "verify" ? "Model verified" : "Previous version restored",
         detail:
           action === "remove"
-            ? "Unreferenced weight blobs were removed. A new download happens only if you explicitly ask for one."
+            ? engineNote ?? "Unreferenced weight blobs were removed. A new download happens only if you explicitly ask for one."
             : action === "verify"
               ? "Every local weight file matched its recorded size and SHA-256."
               : "Afterquill restored the previous working version of this model.",
-        tone: "success",
+        tone: engineNote ? "warn" : "success",
       });
     } catch (err) {
       onToast({ headline: `${label} failed`, detail: errorMessage(err), tone: "error" });
@@ -882,11 +1011,16 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
       });
       if (!picked || Array.isArray(picked)) return;
       setWorking(`import:${kind}`);
-      const next = await invoke<Bootstrap["models"]>("import_model_cmd", { path: picked, kind, name: null });
-      onBootChange({ models: next });
+      try {
+        const next = await invoke<Bootstrap["models"]>("import_model_cmd", { path: picked, kind, name: null });
+        onBootChange({ models: next });
+      } finally {
+        // The import can install the model and change which one is in use, and then fail a check.
+        await onRefreshBootstrap().catch(() => undefined);
+      }
       onToast({ headline: "Model imported and verified", detail: "User-supplied models are validated for format and chat template, copied into local storage, and kept separate from curated models.", tone: "success" });
     } catch (err) {
-      onToast({ headline: "Import rejected", detail: errorMessage(err), tone: "error" });
+      onToast({ headline: "Import did not finish", detail: errorMessage(err), tone: "error" });
     } finally {
       setWorking(null);
     }
@@ -944,6 +1078,15 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
             </dd>
           </div>
           <div>
+            <dt>Speech helper (warm Whisper, Parakeet)</dt>
+            <dd>
+              <span className={`status-tag ${models.workers.speechHelperAvailable ? "ok" : "needs"}`}>
+                {models.workers.speechHelperAvailable ? "Available" : "Missing"}
+              </span>
+              <span className="subtle">Required for Parakeet</span>
+            </dd>
+          </div>
+          <div>
             <dt>llama-completion (rewrite)</dt>
             <dd>
               <span className={`status-tag ${models.workers.llamaAvailable ? "ok" : "needs"}`}>
@@ -993,11 +1136,35 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
       <section className="setting-block" aria-labelledby="catalog-heading">
         <h2 id="catalog-heading">Curated catalog</h2>
         <p>Only the curated models below are offered by the signed catalog. Weights stay out of app installers.</p>
+        <div className="inline-note row-between">
+          <span role="status" ref={engineStatusRef} tabIndex={-1}>
+            {parakeet && activeSpeech ? (
+              isParakeet(activeSpeech) ? (
+                <>Dictating with <strong>Parakeet</strong>, in English only.</>
+              ) : (
+                <>Dictating with <strong>{activeSpeech.displayName}</strong>, in English only, because the speech helper for Parakeet is missing.</>
+              )
+            ) : activeSpeech ? (
+              <>
+                Dictating with <strong>{activeSpeech.displayName}</strong>.
+                {whisper && large && whisper.id !== large.id && ` Afterquill picks ${whisper.displayName} or ${large.displayName} to suit the language and output.`}
+              </>
+            ) : (
+              "Download a speech model to start dictating."
+            )}
+          </span>
+          {parakeet && whisper && (
+            <button className="button small" onClick={() => void selectParakeet(false)} disabled={working !== null || Boolean(activeDownload)}>
+              Use Whisper
+            </button>
+          )}
+        </div>
         <div className="model-list">
           {(catalog?.models ?? []).map((entry) => {
             const inst = installed.find((m) => m.id === entry.id && m.source === "curated");
             const hasPrev = models.previousModelIds.includes(entry.id);
-            const workerOk = entry.kind === "speech" ? models.workers.whisperAvailable : models.workers.llamaAvailable;
+            const workerOk = entry.kind === "speech" ? speechWorkerReady(entry, models.workers) : models.workers.llamaAvailable;
+            const required = entry.kind === "speech" && entry.isDefault && !installed.some(isParakeet);
             const dl = activeDownload && activeDownload.modelId === entry.id ? activeDownload : null;
             const pct = dl ? formatPercent(dl.overallDone, dl.overallTotal) : 0;
             const busy = working !== null;
@@ -1005,11 +1172,11 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
               <article key={entry.id} className={`model-entry ${inst ? "is-installed" : ""}`} aria-labelledby={`model-${entry.id}`}>
                 <div className="model-entry-head">
                   <div>
-                    <p className="model-kind">{MODEL_KIND_LABEL[entry.kind]} · {entry.isDefault && entry.kind === "speech" ? "required" : "optional"}</p>
+                    <p className="model-kind">{MODEL_KIND_LABEL[entry.kind]} · {required ? "required" : "optional"}</p>
                     <h3 id={`model-${entry.id}`}>{entry.displayName}</h3>
                   </div>
                   <div className="tag-row">
-                    {entry.kind === "speech" && entry.isDefault && <span className="status-chip required">Required</span>}
+                    {required && <span className="status-chip required">Required</span>}
                     {entry.experimental && <span className="status-chip experimental">Experimental</span>}
                     {entry.isDefault && <span className="status-chip">Curated default</span>}
                     <span className={`status-tag ${inst ? "ok" : "neutral"}`}>{inst ? "Installed" : "Not installed"}</span>
@@ -1017,12 +1184,20 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
                 </div>
                 <p className="model-desc">{entry.description}</p>
                 {entry.statusNote && <p className="model-note">{entry.statusNote}</p>}
+                {isParakeet(entry) && (
+                  <p className={`inline-note ${workerOk ? "" : "warn"}`}>
+                    <strong>English only.</strong> While Parakeet is in use, language settings and app overrides are paused.{" "}
+                    {workerOk
+                      ? "It runs only in the local speech helper."
+                      : "It runs only in the local speech helper, which is missing from this app. Reinstall Afterquill to use it."}
+                  </p>
+                )}
                 <dl className="meta-grid">
                   <div><dt>Download size</dt><dd>{formatBytes(entry.downloadSizeBytes)}</dd></div>
                   <div><dt>Required storage</dt><dd>{formatBytes(entry.requiredStorageBytes)}</dd></div>
                   <div><dt>License</dt><dd>{entry.license.name} · <span className="subtle">{entry.license.notice}</span></dd></div>
                   <div><dt>Source</dt><dd className="break">{entry.provenance.publisher} · <span className="mono subtle">{entry.provenance.sourceUrl}</span></dd></div>
-                  <div><dt>Runtime</dt><dd><span className="mono">{entry.runtime}</span> <span className={`status-tag small ${workerOk ? "ok" : "needs"}`}>{workerOk ? "worker available" : "worker missing"}</span></dd></div>
+                  <div><dt>Runtime</dt><dd><span className="mono">{entry.runtime}</span> <span className={`status-tag small ${workerOk ? "ok" : "needs"}`}>{isParakeet(entry) ? "speech helper" : "worker"} {workerOk ? "available" : "missing"}</span></dd></div>
                   <div><dt>Languages</dt><dd>{entry.languages.map(languageLabel).join(", ")}{entry.contextTokens ? ` · ${entry.contextTokens.toLocaleString()}-token context cap` : ""}</dd></div>
                   <div><dt>Platform support</dt><dd>{entry.platforms.join(", ")} · {entry.architectures.join(", ")}</dd></div>
                   <div><dt>SHA-256</dt><dd className="mono break subtle">{entry.files.map((f) => f.sha256).join(" ")}</dd></div>
@@ -1069,6 +1244,7 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
                         {formatBytes(inst.downloadSizeBytes)} · {inst.source === "curated" ? "Curated catalog" : "User-supplied"} · {inst.licenseName}
                       </span>
                       <div className="button-row">
+                        {engineAction(inst)}
                         <button className="button small" onClick={() => void runModelAction("verify", entry.id, "Verification")} disabled={busy || Boolean(activeDownload)}>
                           {working === `verify:${entry.id}` ? "Verifying…" : "Verify files"}
                         </button>
@@ -1093,7 +1269,7 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
       <section className="setting-block" aria-labelledby="import-heading">
         <h2 id="import-heading">User-supplied imports</h2>
         <p>
-          Bring a compatible local file instead of using the catalog. Speech imports must be whisper.cpp <code>ggml</code>{" "}
+          Bring a compatible local file instead of using the catalog. Speech imports must be Whisper or Parakeet models as whisper.cpp <code>ggml</code>{" "}
           <code>.bin</code> files; rewrite imports must be GGUF chat models with ChatML or Llama 3 templates. Afterquill validates
           the header and template before copying the file into local storage, and labels it user-supplied. Afterquill does not verify
           your rights to use imported weights.
@@ -1116,11 +1292,14 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
                     <span className="status-chip experimental">User-supplied</span>
                     <span className="status-tag ok">Verified local copy</span>
                   </span>
-                  <span className="meta-line">{m.kind === "speech" ? "Speech" : `Rewrite · template ${m.promptTemplate ?? "unknown"}`} · {formatBytes(m.downloadSizeBytes)} · {m.licenseName}</span>
+                  <span className="meta-line">{m.kind === "speech" ? (isParakeet(m) ? "Speech · Parakeet, English only" : "Speech · Whisper") : `Rewrite · template ${m.promptTemplate ?? "unknown"}`} · {formatBytes(m.downloadSizeBytes)} · {m.licenseName}</span>
                 </div>
-                <button className="button small quiet" onClick={() => void runModelAction("remove", m.id, "Remove")} disabled={working !== null || Boolean(activeDownload)}>
-                  Remove
-                </button>
+                <div className="button-row">
+                  {engineAction(m)}
+                  <button className="button small quiet" onClick={() => void runModelAction("remove", m.id, "Remove")} disabled={working !== null || Boolean(activeDownload)}>
+                    Remove
+                  </button>
+                </div>
               </li>
             ))}
           </ul>
@@ -1133,7 +1312,7 @@ function ModelsSection({ boot, onBootChange, onRefreshModels, onToast }: Pick<Se
         <section className="setting-block" aria-labelledby="packs-heading">
           <h2 id="packs-heading">Language packs in this build</h2>
           <p>
-            Capabilities are gated per pack exactly by the rows below, using the shared speech model. Mixed-script modes
+            Capabilities are gated per pack exactly by the rows below, with Whisper. Mixed-script modes
             stay labelled experimental until speech evaluations pass — deterministic rendering tests alone do not promote them.
           </p>
           <ul className="pack-list">
@@ -1621,7 +1800,7 @@ function PrivacySection({
           </div>
           <div>
             <dt>Speech models</dt>
-            <dd>One multilingual speech model serves all {SPOKEN_LANGUAGE_COUNT} spoken languages and both script switches. If you add Whisper Large, Afterquill uses it only for Kannada, Hindi, Tamil and the Beta languages. Switching scripts never downloads a model.</dd>
+            <dd>One multilingual Whisper model serves all {SPOKEN_LANGUAGE_COUNT} spoken languages and both script switches. If you add Whisper Large, Afterquill uses it only for Kannada, Hindi, Tamil and the Beta languages. The optional Parakeet model writes only English. Switching scripts never downloads a model.</dd>
           </div>
         </dl>
         <div className="button-row">

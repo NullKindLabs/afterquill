@@ -433,7 +433,12 @@ export default function Review({ boot, session, onSession, onClose, onOpenModels
           </section>
         )}
 
-        {prefs && session.originalAsr && !committed && !cancelled && !isEnglishTranslation && (
+        {session.englishOnly && session.originalAsr && !committed && !cancelled && (
+          <p className="inline-note">
+            <strong>English only.</strong> Parakeet was in use for this dictation, so there is no language or script to change. Whisper brings those choices back.
+          </p>
+        )}
+        {prefs && session.originalAsr && !committed && !cancelled && !isEnglishTranslation && !session.englishOnly && (
           <section className="script-bar" aria-label="Session script switches">
             <div className="script-group">
               <span className="script-label">Hindi output</span>
@@ -545,7 +550,9 @@ export default function Review({ boot, session, onSession, onClose, onOpenModels
                             : "Translated on this device by Whisper"
                           : needsReview
                             ? "Flagged for review"
-                            : `Hindi: ${prefs?.hiScript === "romanized" ? "Hinglish" : "native"} · Kannada: ${prefs?.knScript === "romanized" ? "Kanglish" : "native"}`}
+                            : session.englishOnly
+                              ? "English only"
+                              : `Hindi: ${prefs?.hiScript === "romanized" ? "Hinglish" : "native"} · Kannada: ${prefs?.knScript === "romanized" ? "Kanglish" : "native"}`}
                     </span>
                   </div>
                   <p className="draft-text" lang="und" dir="auto">

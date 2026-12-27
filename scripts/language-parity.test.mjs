@@ -48,7 +48,7 @@ test("Swift, TypeScript and Rust agree on which languages must open in Review", 
   assert.deepEqual([...desktop.matchAll(/"(\w+)"/g)].map(([, code]) => code), rustCodes);
 });
 
-test("Swift and Rust agree on which languages prefer the large speech model", () => {
+test("Swift, TypeScript and Rust agree on which languages prefer the large speech model", () => {
   const rust = read("crates/hewn-core/src/lang.rs");
   const unreliable = extract(rust, /fn speech_is_reliable[\s\S]*?match self \{\s*([^=]+)=> false/);
   const unreliableCodes = [...unreliable.matchAll(/\w+/g)].map(([code]) => code.toLowerCase());
@@ -62,6 +62,11 @@ test("Swift and Rust agree on which languages prefer the large speech model", ()
     /var prefersLargeSpeechModel: Bool\s*\{[\s\S]*?case ([^:]+): return true/);
   const swiftCodes = [...new Set([...swift.matchAll(/\.(\w+)/g)].map(([, code]) => code))].sort();
   assert.deepEqual(swiftCodes, rustCodes);
+
+  const desktop = read("apps/desktop/src/lib/format.ts");
+  const desktopCodes = ["LARGE_MODEL_LANGUAGES", "BETA_LANGUAGES"].flatMap((name) =>
+    [...extract(desktop, new RegExp(`const ${name}[^=]+= \\[([^\\]]+)\\]`)).matchAll(/"(\w+)"/g)].map(([, code]) => code));
+  assert.deepEqual(desktopCodes.sort(), rustCodes);
 });
 
 test("Swift and Rust agree on the special models and what the large one fixes", () => {
@@ -70,6 +75,10 @@ test("Swift and Rust agree on the special models and what the large one fixes", 
   assert.equal(extract(swift, /let largeSpeechModelId = "([^"]+)"/), extract(rust, /const LARGE_SPEECH_MODEL_ID: &str = "([^"]+)"/));
   assert.equal(extract(swift, /let defaultSpeechModelId = "([^"]+)"/), extract(rust, /const ENGLISH_TRANSLATION_MODEL_ID: &str = "([^"]+)"/));
   assert.equal(extract(swift, /let parakeetRuntime = "([^"]+)"/), extract(read("crates/hewn-core/src/packs.rs"), /const PARAKEET_RUNTIME: &str = "([^"]+)"/));
+  const desktop = read("apps/desktop/src/lib/format.ts");
+  assert.equal(extract(desktop, /const PARAKEET_RUNTIME = "([^"]+)"/), extract(swift, /let parakeetRuntime = "([^"]+)"/));
+  assert.equal(extract(desktop, /const DEFAULT_SPEECH_MODEL_ID = "([^"]+)"/), extract(swift, /let defaultSpeechModelId = "([^"]+)"/));
+  assert.equal(extract(desktop, /const LARGE_SPEECH_MODEL_ID = "([^"]+)"/), extract(swift, /let largeSpeechModelId = "([^"]+)"/));
   const catalog = JSON.parse(read("catalog/catalog.json")).payload.models.map((m) => m.id);
   for (const name of ["LARGE_SPEECH_MODEL_ID", "TRANSLATION_MODEL_ID", "ENGLISH_TRANSLATION_MODEL_ID"]) {
     assert.ok(catalog.includes(extract(rust, new RegExp(`const ${name}: &str = "([^"]+)"`))), name);

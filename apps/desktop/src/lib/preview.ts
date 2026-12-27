@@ -4,6 +4,7 @@
 // talks to Rust through Tauri `invoke` instead of this module.
 
 import fixturesJson from "../preview/fixtures.json";
+import { isParakeet } from "./format";
 import type {
   AppOverride,
   AppSettings,
@@ -66,6 +67,7 @@ function defaultState(): PreviewState {
       shortcut: "Option",
       warmSpeechHelper: true,
       latencyDiagnostics: false,
+      useParakeet: false,
     },
     overrides: [],
     glossary: {
@@ -353,6 +355,9 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
       break;
     case "update_app_settings": {
       const patch = a.patch ?? {};
+      if (patch.useParakeet && !fixtures.installed.some(isParakeet)) {
+        throw new Error("Download or import a Parakeet model in Local models before choosing it.");
+      }
       state.settings = { ...state.settings, ...patch, schemaVersion: 1 };
       if (patch.saveHistory === false) state.history = [];
       persist();

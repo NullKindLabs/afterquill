@@ -44,6 +44,8 @@ export interface AppSettings {
   shortcut: string;
   warmSpeechHelper: boolean;
   latencyDiagnostics: boolean;
+  /** Dictate with an installed Parakeet model instead of Whisper. It writes only English. */
+  useParakeet: boolean;
 }
 
 export interface ResolvedPreferences {
@@ -214,6 +216,8 @@ export interface SessionView {
   task?: SpeechTask | null;
   /** What was said, when originalAsr is a translation made from that text. */
   sourceText?: string | null;
+  /** Parakeet was in use for this dictation, so there is no language or script to choose. */
+  englishOnly?: boolean;
 }
 
 export interface PermissionStatus {
@@ -341,6 +345,8 @@ export interface WorkerStatus {
   llamaCliPath?: string | null;
   whisperAvailable: boolean;
   llamaAvailable: boolean;
+  /** Parakeet runs only in the speech helper. */
+  speechHelperAvailable: boolean;
 }
 
 export interface ModelsView {

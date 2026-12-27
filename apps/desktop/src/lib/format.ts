@@ -1,4 +1,14 @@
-import type { HistoryEntry, InstalledModel, OutputMode, ProtectedChange, ScriptViolation, SpokenLanguage } from "./types";
+import type {
+  AppSettings,
+  GlobalPreferences,
+  HistoryEntry,
+  InstalledModel,
+  OutputMode,
+  ProtectedChange,
+  ScriptViolation,
+  SpokenLanguage,
+  WorkerStatus,
+} from "./types";
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
@@ -41,10 +51,114 @@ const SPOKEN_LANGUAGES: Record<SpokenLanguage, { label: string; native?: string 
 export const DEFAULT_SPEECH_MODEL_ID = "whisper-small-q5_1";
 export const LARGE_SPEECH_MODEL_ID = "whisper-large-v3-q5_0";
 
-/** The model used for most languages. Falls back to whatever speech model is installed. */
-export function mainSpeechModel(installed: InstalledModel[]): InstalledModel | undefined {
-  return installed.find((m) => m.id === DEFAULT_SPEECH_MODEL_ID) ?? installed.find((m) => m.kind === "speech");
+export const PARAKEET_RUNTIME = "parakeet";
+
+export function isParakeet(model: Pick<InstalledModel, "kind" | "runtime">): boolean {
+  return model.kind === "speech" && model.runtime === PARAKEET_RUNTIME;
 }
+
+const isCurated = (model: InstalledModel, id: string) => model.id === id && model.source === "curated";
+
+/**
+ * The Whisper model for most languages. Mirrors `select_active_model` in models.rs: the curated
+ * default, then the newest other curated model, then the import that was installed first. The large
+ * model is an addition for some languages, so it is used here only when it is alone.
+ */
+export function whisperModel(installed: InstalledModel[]): InstalledModel | undefined {
+  const whisper = installed.filter((m) => m.kind === "speech" && !isParakeet(m));
+  const others = whisper.filter((m) => !isCurated(m, LARGE_SPEECH_MODEL_ID));
+  const byId = (a: InstalledModel, b: InstalledModel) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const [curated] = (others.length > 0 ? others : whisper)
+    .filter((m) => m.source === "curated")
+    .sort((a, b) =>
+      Number(b.id === DEFAULT_SPEECH_MODEL_ID) - Number(a.id === DEFAULT_SPEECH_MODEL_ID) ||
+      (b.manifestSequence ?? -1) - (a.manifestSequence ?? -1) ||
+      byId(a, b));
+  const [imported] = others
+    .filter((m) => m.source === "imported")
+    .sort((a, b) => a.installedAtUnix - b.installedAtUnix || byId(a, b));
+  return curated ?? imported;
+}
+
+type SpeechPreferences = Pick<GlobalPreferences, "spokenLanguage" | "outputMode">;
+
+/**
+ * The Whisper model for these preferences. Mirrors `select_speech_model` in models.rs: the large
+ * model does the languages that need it, and English translation when the usual model cannot.
+ */
+export function whisperModelFor(installed: InstalledModel[], prefs: SpeechPreferences): InstalledModel | undefined {
+  const usual = whisperModel(installed);
+  const cannotTranslate =
+    prefs.outputMode === "translateToEnglish" &&
+    !(usual && [DEFAULT_SPEECH_MODEL_ID, LARGE_SPEECH_MODEL_ID].some((id) => isCurated(usual, id)));
+  const needsLarge = [...LARGE_MODEL_LANGUAGES, ...BETA_LANGUAGES].includes(prefs.spokenLanguage);
+  const large = installed.find((m) => isCurated(m, LARGE_SPEECH_MODEL_ID));
+  return (needsLarge || cannotTranslate ? large : undefined) ?? usual;
+}
+
+/**
+ * The Parakeet model to dictate with: when the user chose it, or when there is no Whisper model.
+ * All dictation is in English then. Keep in step with parakeet_in_use in models.rs. The backend
+ * lists damaged models last.
+ */
+export function parakeetInUse(
+  installed: InstalledModel[],
+  settings: Pick<AppSettings, "useParakeet">,
+): InstalledModel | undefined {
+  if (!settings.useParakeet && whisperModel(installed)) return undefined;
+  return installed.find(isParakeet);
+}
+
+/**
+ * The model that answers a dictation with the global preferences. Whisper also writes the English
+ * when Parakeet is in use but its helper is missing, as in `speech_ready` in the desktop backend.
+ */
+export function activeSpeechModel(
+  installed: InstalledModel[],
+  settings: Pick<AppSettings, "useParakeet">,
+  prefs: SpeechPreferences,
+  workers: Pick<WorkerStatus, "speechHelperAvailable" | "whisperAvailable">,
+): InstalledModel | undefined {
+  const parakeet = parakeetInUse(installed, settings);
+  if (!parakeet) return whisperModelFor(installed, prefs);
+  const whisperStandsIn = !workers.speechHelperAvailable && workers.whisperAvailable;
+  return (whisperStandsIn ? whisperModel(installed) : undefined) ?? parakeet;
+}
+
+/** What to tell the user when the removal of a model changed the engine for dictation. */
+export function engineChangeNote(
+  before: InstalledModel[],
+  after: InstalledModel[],
+  settings: Pick<AppSettings, "useParakeet">,
+): string | null {
+  const wasParakeet = Boolean(parakeetInUse(before, settings));
+  if (!wasParakeet && whisperModel(before) && parakeetInUse(after, settings)) {
+    return "No Whisper model is left, so Parakeet is in use and dictation is now English only. Your saved languages return with Whisper.";
+  }
+  if (wasParakeet && !parakeetInUse(after, settings) && whisperModel(after)) {
+    return "Whisper is in use again. Your saved languages, output mode and app overrides apply again.";
+  }
+  return null;
+}
+
+/** Parakeet runs only in the speech helper. Whisper needs whisper-cli. */
+export function speechWorkerReady(model: Pick<InstalledModel, "kind" | "runtime">, workers: WorkerStatus): boolean {
+  return isParakeet(model) ? workers.speechHelperAvailable : workers.whisperAvailable;
+}
+
+export function speechWorkerName(model: Pick<InstalledModel, "kind" | "runtime">): string {
+  return isParakeet(model) ? "speech helper (hewn-whisper-helper)" : "whisper-cli worker";
+}
+
+/** The language and output that dictation really uses. The saved ones stay, for the return to Whisper. */
+export function activePreferences(prefs: GlobalPreferences, englishOnly: boolean): GlobalPreferences {
+  return englishOnly
+    ? { ...prefs, spokenLanguage: "en", outputMode: "plain", hiScript: "native", knScript: "native" }
+    : prefs;
+}
+
+/** With BETA_LANGUAGES, mirrors `prefers_large_speech_model` in hewn-core. */
+const LARGE_MODEL_LANGUAGES: SpokenLanguage[] = ["hi", "ta"];
 
 /** Mirrors `speech_is_reliable` and `large_speech_is_reliable` in hewn-core. */
 const BETA_LANGUAGES: SpokenLanguage[] = ["kn", "bn", "te", "ml", "mr", "gu", "pa", "ur", "ne"];

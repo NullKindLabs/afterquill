@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hewn_core::packs::{file_sha256_hex, ModelEntry, ModelFile, ModelKind, PARAKEET_RUNTIME};
-use hewn_core::prefs::AppSettings;
+use hewn_core::prefs::{AppSettings, ResolvedPreferences};
 use hewn_core::rewrite::PromptTemplate;
 use hewn_core::SpokenLanguage;
 use serde::{Deserialize, Serialize};
@@ -248,11 +248,62 @@ pub fn is_parakeet(model: &InstalledModel) -> bool {
 /// The Parakeet model to dictate with: when the user chose it, or when there is no Whisper model.
 /// All dictation is in English then. Keep in step with parakeetInUse in Models.swift.
 pub fn parakeet_in_use(paths: &HewnPaths, settings: &AppSettings) -> Option<InstalledModel> {
-    let models = list_installed(paths);
-    if !settings.use_parakeet && select_active_model(&models, ModelKind::Speech).is_some() {
+    let mut models = list_installed(paths);
+    // A damaged model must not hide a healthy one.
+    models.sort_by_key(|m| !model_files_present(paths, m));
+    select_parakeet(&models, settings.use_parakeet)
+}
+
+fn select_parakeet(models: &[InstalledModel], use_parakeet: bool) -> Option<InstalledModel> {
+    if !use_parakeet && select_active_model(models, ModelKind::Speech).is_some() {
         return None;
     }
-    models.into_iter().find(is_parakeet)
+    models.iter().find(|m| is_parakeet(m)).cloned()
+}
+
+/// Parakeet writes only English. Every other request gets a Whisper model.
+pub fn dictation_model(
+    paths: &HewnPaths,
+    settings: &AppSettings,
+    language: SpokenLanguage,
+    task: SpeechTask,
+) -> Option<InstalledModel> {
+    let english = language == SpokenLanguage::En && task == SpeechTask::Transcribe;
+    english
+        .then(|| parakeet_in_use(paths, settings))
+        .flatten()
+        .or_else(|| speech_model_for(paths, language, task))
+}
+
+/// The language and output that dictation really uses: English and Plain while Parakeet is in use.
+/// The stored records keep their languages, for the return to Whisper.
+pub fn dictation_preferences(
+    paths: &HewnPaths,
+    settings: &AppSettings,
+    resolved: ResolvedPreferences,
+) -> ResolvedPreferences {
+    if parakeet_in_use(paths, settings).is_some() {
+        resolved.english_only()
+    } else {
+        resolved
+    }
+}
+
+/// Keeps dictation on the engine it was using before a download or import. Returns the new
+/// `use_parakeet` value to save, or `None` when it can stay as it is.
+/// Keep in step with useParakeetAfterInstall in Models.swift.
+pub fn use_parakeet_after_install(
+    before: &[InstalledModel],
+    after: &[InstalledModel],
+    settings: &AppSettings,
+) -> Option<bool> {
+    let parakeet_before = select_parakeet(before, settings.use_parakeet).is_some();
+    let parakeet_after = select_parakeet(after, settings.use_parakeet).is_some();
+    if parakeet_before && !parakeet_after {
+        return Some(true);
+    }
+    let whisper_before = !parakeet_before && select_active_model(before, ModelKind::Speech).is_some();
+    (whisper_before && parakeet_after).then_some(false)
 }
 
 /// Whisper model for one dictation: the large one, when installed, for languages that need it and
@@ -681,11 +732,7 @@ fn import_model_locked(
         }
         ModelKind::Speech => {
             validate_whisper_bin(source_path).map_err(ModelError::InvalidFile)?;
-            let parakeet = is_parakeet_bin(source_path);
-            if parakeet && !cfg!(target_os = "macos") {
-                return Err(ModelError::Incompatible("Parakeet models work only in the macOS app".into()));
-            }
-            (None, if parakeet { PARAKEET_RUNTIME } else { "whisper-cli" }, "user-import".to_string())
+            (None, if is_parakeet_bin(source_path) { PARAKEET_RUNTIME } else { "whisper-cli" }, "user-import".to_string())
         }
         ModelKind::Rewrite => {
             let info = inspect_gguf(source_path).map_err(ModelError::InvalidFile)?;
@@ -959,7 +1006,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn parakeet_is_used_only_when_chosen_or_alone() {
         let paths = temp_paths("parakeet");
@@ -988,7 +1034,81 @@ mod tests {
             let model = speech_model_for(&paths, language, SpeechTask::Transcribe).unwrap();
             assert_eq!(model.id, whisper.id, "{language:?}");
         }
+
+        // Only English transcription goes to Parakeet. The rest needs Whisper.
+        let model = |settings, language, task| dictation_model(&paths, settings, language, task).unwrap().id;
+        assert_eq!(model(&chosen, SpokenLanguage::En, SpeechTask::Transcribe), parakeet.id);
+        assert_eq!(model(&chosen, SpokenLanguage::En, SpeechTask::TranslateToEnglish), whisper.id);
+        assert_eq!(model(&chosen, SpokenLanguage::Hi, SpeechTask::Transcribe), whisper.id);
+        assert_eq!(model(&default, SpokenLanguage::En, SpeechTask::Transcribe), whisper.id);
+
+        let hindi = ResolvedPreferences { spoken_language: SpokenLanguage::Hi, ..ResolvedPreferences::default() };
+        assert_eq!(dictation_preferences(&paths, &chosen, hindi.clone()), hindi.clone().english_only());
+        assert_eq!(dictation_preferences(&paths, &default, hindi.clone()), hindi);
+
+        // Without Whisper, another language has no model at all.
+        remove_model(&paths, &whisper.id).unwrap();
+        assert_eq!(dictation_model(&paths, &default, SpokenLanguage::En, SpeechTask::Transcribe).unwrap().id, parakeet.id);
+        assert_eq!(dictation_model(&paths, &default, SpokenLanguage::Hi, SpeechTask::Transcribe), None);
         let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn a_damaged_parakeet_does_not_hide_a_healthy_one() {
+        let paths = temp_paths("parakeet-damaged");
+        let import = |name: &str, fill: u8| {
+            let mut bytes = b"lmgg".to_vec();
+            bytes.extend_from_slice(&8192u32.to_le_bytes());
+            bytes.resize(1024 * 1024 + 16, fill);
+            let path = paths.tmp_dir().join("parakeet.bin");
+            std::fs::write(&path, bytes).unwrap();
+            import_speech_model(&paths, &path, Some(name)).unwrap()
+        };
+        let (first, second) = (import("A Parakeet", 0), import("B Parakeet", 1));
+        let settings = AppSettings::default();
+        let used = || dictation_model(&paths, &settings, SpokenLanguage::En, SpeechTask::Transcribe).unwrap().id;
+        assert_eq!(used(), first.id);
+        std::fs::write(first.primary_path(&paths).unwrap(), b"cut").unwrap();
+        assert_eq!(used(), second.id);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    /// The same cases as the macOS app checks in DeliveryPolicyTests.
+    #[test]
+    fn an_install_keeps_the_engine_that_was_in_use() {
+        let model = |id: &str, runtime: &str| InstalledModel {
+            id: id.into(),
+            kind: ModelKind::Speech,
+            display_name: id.into(),
+            model_version: "1".into(),
+            source: ModelSource::Curated,
+            runtime: runtime.into(),
+            prompt_template: None,
+            installed_at_unix: 1,
+            verified_at_unix: None,
+            manifest_sequence: None,
+            files: Vec::new(),
+            license_name: "MIT".into(),
+            context_tokens: None,
+            download_size_bytes: 0,
+            source_url: None,
+        };
+        let parakeet = model("parakeet", PARAKEET_RUNTIME);
+        let small = model(ENGLISH_TRANSLATION_MODEL_ID, "whisper-cli");
+        let large = model(LARGE_SPEECH_MODEL_ID, "whisper-cli");
+        let default = AppSettings::default();
+        let chosen = AppSettings { use_parakeet: true, ..AppSettings::default() };
+        let both = [small.clone(), parakeet.clone()];
+        let (only_parakeet, only_small) = ([parakeet], [small.clone()]);
+
+        assert_eq!(use_parakeet_after_install(&only_parakeet, &both, &default), Some(true));
+        assert_eq!(use_parakeet_after_install(&only_parakeet, &both, &chosen), None);
+        assert_eq!(use_parakeet_after_install(&only_small, &both, &chosen), Some(false), "a stale choice");
+        assert_eq!(use_parakeet_after_install(&only_small, &both, &default), None);
+        assert_eq!(use_parakeet_after_install(&[], &only_parakeet, &default), None);
+        assert_eq!(use_parakeet_after_install(&[], &only_small, &default), None);
+        assert_eq!(use_parakeet_after_install(&only_small, &[small, large], &default), None);
+        assert_eq!(use_parakeet_after_install(&only_parakeet, &only_parakeet, &default), None);
     }
 
     #[test]

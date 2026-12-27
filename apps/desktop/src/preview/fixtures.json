@@ -1149,7 +1149,7 @@
           "recommendedRamBytes": 1500000000,
           "requiredStorageBytes": 260000000,
           "runtime": "whisper-cli",
-          "statusNote": "Required for dictation. Checked with synthetic voices only, not with real speakers."
+          "statusNote": "Default speech model for dictation in 22 languages. Checked with synthetic voices only, not with real speakers."
         },
         {
           "allowedHosts": [
@@ -1352,15 +1352,88 @@
           "requiredStorageBytes": 330000000,
           "runtime": "llama-cli",
           "statusNote": "Optional rewrite model. Rewrite prompts are capped at 2,048 tokens including output; Hinglish/Kanglish rewrite quality is pending evaluation."
+        },
+        {
+          "allowedHosts": [
+            "huggingface.co",
+            "*.hf.co",
+            "*.huggingface.co"
+          ],
+          "architectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "description": "Optional English-only speech model. While you use it, Afterquill writes only English.",
+          "displayName": "Parakeet TDT 0.6B v3 (English, q8_0)",
+          "downloadSizeBytes": 668757119,
+          "experimental": false,
+          "files": [
+            {
+              "installName": "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+              "name": "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+              "sha256": "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e",
+              "sizeBytes": 668757119,
+              "url": "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/35156454d1a39de06863303dd209fd2bed6ee079/ggml-parakeet-tdt-0.6b-v3-q8_0.bin"
+            }
+          ],
+          "id": "parakeet-tdt-0.6b-v3-q8_0",
+          "isDefault": false,
+          "kind": "speech",
+          "languages": [
+            "en"
+          ],
+          "license": {
+            "name": "CC-BY-4.0",
+            "notice": "Parakeet TDT 0.6B v3 by NVIDIA, CC BY 4.0. Converted to ggml and quantized to q8_0 by ggml-org.",
+            "url": "https://creativecommons.org/licenses/by/4.0/"
+          },
+          "minAppVersion": "0.1.0",
+          "modelVersion": "parakeet-tdt-0.6b-v3-q8_0",
+          "platforms": [
+            "macos",
+            "windows",
+            "linux"
+          ],
+          "provenance": {
+            "publisher": "ggml-org/parakeet-GGUF",
+            "sourceUrl": "https://huggingface.co/ggml-org/parakeet-GGUF",
+            "upstream": "nvidia/parakeet-tdt-0.6b-v3 converted to ggml"
+          },
+          "recommendedRamBytes": 2000000000,
+          "requiredStorageBytes": 750000000,
+          "runtime": "parakeet",
+          "statusNote": "Optional. Only for English, checked with synthetic voices. Choose it in Local models."
         }
       ],
       "schemaVersion": 1,
-      "sequence": 2
+      "sequence": 5
     },
     "keyId": "afterquill-2026",
-    "payloadSha256": "c2efd91344ba7afeebe708b652da4efe4071046b1bc68aa56cdd49821fd63f14"
+    "payloadSha256": "b01abd63745229735b8220e91495a4266a9cd9c85a358dc3e40a42fa31b53872"
   },
   "installed": [
+    {
+      "displayName": "Parakeet TDT 0.6B v3 (English, q8_0)",
+      "downloadSizeBytes": 668757119,
+      "files": [
+        {
+          "blobSha256": "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e",
+          "installName": "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+          "sizeBytes": 668757119,
+          "sourceName": "ggml-parakeet-tdt-0.6b-v3-q8_0.bin"
+        }
+      ],
+      "id": "parakeet-tdt-0.6b-v3-q8_0",
+      "installedAtUnix": 1798046700,
+      "kind": "speech",
+      "licenseName": "CC-BY-4.0",
+      "manifestSequence": 5,
+      "modelVersion": "parakeet-tdt-0.6b-v3-q8_0",
+      "runtime": "parakeet",
+      "source": "curated",
+      "sourceUrl": "https://huggingface.co/ggml-org/parakeet-GGUF",
+      "verifiedAtUnix": 1798046722
+    },
     {
       "contextTokens": 2048,
       "displayName": "SmolLM2 360M Instruct (Q4_K_M)",
@@ -1411,6 +1484,7 @@
   "workers": {
     "llamaAvailable": true,
     "llamaCliPath": "/opt/homebrew/bin/llama-completion",
+    "speechHelperAvailable": true,
     "whisperAvailable": true,
     "whisperCliPath": "/opt/homebrew/bin/whisper-cli"
   },
