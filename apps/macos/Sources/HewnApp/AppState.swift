@@ -891,12 +891,17 @@ final class AppState: ObservableObject {
             )
             refreshIndicatorVisibility()
             prepareSpeechHelperIfEnabled(language: resolved.spokenLanguage, task: task)
-            // Keep automatic detection, translation and scripts without word spaces
-            // on the full-context path. Start with the measured English path.
-            if resolved.spokenLanguage == .en, task == .transcribe, appSettings.warmSpeechHelper {
-                liveTranscription = LiveTranscription(recorder: recorder, bridge: bridge,
+            if appSettings.warmSpeechHelper {
+                let language = resolved.spokenLanguage
+                liveTranscription = LiveTranscription(
+                    recorder: recorder,
                     directory: URL(fileURLWithPath: tmpDir.isEmpty ? NSTemporaryDirectory() : tmpDir),
-                    language: resolved.spokenLanguage)
+                    // Automatic detection, translation and scripts without word spaces need the full
+                    // context. Start with the measured English path.
+                    joinsParts: language == .en && task == .transcribe,
+                    transcribe: { try bridge.transcribeWav(path: $0.path, language: language, task: task, ahead: true) },
+                    stopRequest: { bridge.cancelAhead() }
+                )
             }
         } catch {
             activeSession = errorSession(error.localizedDescription)
@@ -951,9 +956,14 @@ final class AppState: ObservableObject {
                 var metrics = TranscriptionMetrics()
                 do {
                     let captured = recorder.stopCapture()
-                    let prefix = try await live?.finish() ?? TranscriptPrefix()
+                    let ready = try await live?.finish(captured) ?? LiveTranscription.Ready()
                     func transcribe(from offset: Int) throws -> TranscriptionResponse {
                         try live?.checkCancellation()
+                        if let tail = ready.tail, tail.start == offset {
+                            metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
+                            metrics.workerStartAt = metrics.wavDoneAt
+                            return tail.response
+                        }
                         let url = try recorder.writeRecording(captured, in: tmpDirURL, droppingFirst: offset)
                         defer { try? FileManager.default.removeItem(at: url) }
                         metrics.wavDoneAt = ProcessInfo.processInfo.systemUptime
@@ -961,7 +971,7 @@ final class AppState: ObservableObject {
                         try live?.checkCancellation()
                         return try bridge.transcribeWav(path: url.path, language: language, task: task)
                     }
-                    let transcription = try prefix.finalize(transcribe: transcribe)
+                    let transcription = try ready.prefix.finalize(transcribe: transcribe)
                     metrics.workerDoneAt = ProcessInfo.processInfo.systemUptime
                     metrics.timings = transcription.timings
                     // A failed translation is a plain transcript, and must be rendered as one.

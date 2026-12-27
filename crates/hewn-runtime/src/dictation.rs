@@ -51,6 +51,8 @@ pub struct DictationWorkers<'a> {
     /// Limit for one pass of the standard speech model.
     pub timeout: Duration,
     pub cancel: &'a AtomicBool,
+    /// See [`transcribe_speech`].
+    pub ahead: bool,
 }
 
 /// `task` is what `text` really is: a failed translation comes back as a transcription, so the
@@ -109,6 +111,10 @@ pub fn transcribe_dictation(
             && spoken.translates_better_from_text();
         if translate_after { SpeechTask::Transcribe } else { task }
     };
+    // The translation model is too heavy to load for a guess at a pause.
+    if workers.ahead && task_for(language, &model) != task {
+        return Err(WorkerError::NotAvailable("translation during the recording".into()));
+    }
     let mut large_failed = false;
     let mut translation_error = None;
     let mut heard = match speech.transcribe(&model, language, language, task_for(language, &model)) {
@@ -183,6 +189,9 @@ pub fn transcribe_dictation(
         needs_review: heard.review.map(str::to_string),
     };
     if heard.task != result.task && spoken != SpokenLanguage::En {
+        if workers.ahead {
+            return Err(WorkerError::NotAvailable("translation during the recording".into()));
+        }
         match translate_text(workers, &result.text, spoken, SpokenLanguage::En) {
             Ok(english) => result.source_text = Some(std::mem::replace(&mut result.text, english)),
             Err(WorkerError::Cancelled) => return Err(WorkerError::Cancelled),
@@ -375,6 +384,7 @@ impl<'a> Speech<'a> {
             task,
             timeout,
             workers.cancel,
+            workers.ahead,
         )
     }
 }
@@ -518,6 +528,7 @@ mod tests {
                 llama_cli: None,
                 timeout: Duration::from_secs(20),
                 cancel: &self.cancel,
+                ahead: false,
             }
         }
 
@@ -584,6 +595,23 @@ mod tests {
         let words: Vec<_> = (2..=runs.len()).map(|n| format!("w{n}")).collect();
         assert_eq!(output.text, words.join(" "));
         assert_eq!((output.detected_language.as_deref(), output.needs_review), (Some("kn"), None));
+    }
+
+    #[test]
+    fn work_ahead_never_loads_the_translation_model() {
+        let fake = Fake::new("ahead", &[LARGE_SPEECH_MODEL_ID], 2, "echo words");
+        let mut translator = installed("translator");
+        translator.kind = ModelKind::Translate;
+        std::fs::write(fake.paths.blob_path("translator"), b"model").unwrap();
+        std::fs::write(fake.paths.installed_record_path("translator").unwrap(), serde_json::to_vec(&translator).unwrap()).unwrap();
+        let mut workers = fake.workers();
+        workers.llama_cli = Some("/nonexistent/llama".into());
+        workers.ahead = true;
+        let ask = |language, task| transcribe_dictation(&workers, installed(LARGE_SPEECH_MODEL_ID), &fake.wav(), language, task);
+        assert!(matches!(ask(SpokenLanguage::Kn, SpeechTask::TranslateToEnglish), Err(WorkerError::NotAvailable(_))));
+        assert!(!fake.paths.root.join("log").exists(), "nothing runs for a text that would be thrown away");
+        assert_eq!(ask(SpokenLanguage::Hi, SpeechTask::TranslateToEnglish).unwrap().text, "words");
+        assert_eq!(ask(SpokenLanguage::Kn, SpeechTask::Transcribe).unwrap().text, "words");
     }
 
     #[test]

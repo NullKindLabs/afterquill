@@ -38,6 +38,9 @@ void hewn_cancel_download(HewnHandle *handle);
 /// Signal cooperative cancellation for the active inference worker.
 void hewn_cancel_worker(HewnHandle *handle);
 
+/// Signal cooperative cancellation only for a transcription that runs during the recording.
+void hewn_cancel_ahead(HewnHandle *handle);
+
 /// Free a UTF-8 string returned by any hewn_* function.
 void hewn_free_string(char *ptr);
 

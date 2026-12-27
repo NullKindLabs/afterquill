@@ -2,21 +2,29 @@
 // linked statically, and launched through the OS network-denial wrapper. One active
 // line-delimited JSON request at a time over private stdin/stdout pipes; no listening port.
 // Reuses only the loaded model/backend and creates a fresh whisper_state per request.
+// A {"type":"cancel","id":N} line is the one exception to the order: a reader thread sees it at once
+// and stops request N, if that was sent with "stoppable", which then answers with the error code
+// "cancelled".
 
 #include "whisper.h"
 #include "ggml-backend.h"
 #include "json.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::json;
@@ -197,6 +205,74 @@ bool ends_in_loop(whisper_context * ctx, std::vector<whisper_token> tokens) {
     return false;
 }
 
+// Reads stdin on its own thread, so that a cancel line arrives while a request is running.
+class RequestReader {
+public:
+    RequestReader() : thread_([this] { read(); }) {}
+    // The thread ends at the end of stdin or after a shutdown request, and main ends only then.
+    ~RequestReader() { thread_.join(); }
+
+    bool next(json & request) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return !requests_.empty() || ended_; });
+        if (requests_.empty()) {
+            return false;
+        }
+        request = std::move(requests_.front());
+        requests_.pop_front();
+        return true;
+    }
+
+    bool is_cancelled(uint64_t id) const { return id != 0 && cancelled_id_.load() == id; }
+
+private:
+    void read() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) {
+                continue;
+            }
+            // Without exceptions, a line that is not JSON becomes a value that is not an object.
+            json request = json::parse(line, nullptr, false);
+            std::string type;
+            if (request.is_object() && request.contains("type") && request["type"].is_string()) {
+                type = request["type"];
+            }
+            if (type == "cancel") {
+                if (request.contains("id") && request["id"].is_number_unsigned()) {
+                    cancelled_id_ = request["id"].get<uint64_t>();
+                }
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                requests_.push_back(std::move(request));
+            }
+            ready_.notify_one();
+            if (type == "shutdown") {
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ended_ = true;
+        }
+        ready_.notify_one();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<json> requests_;
+    bool ended_ = false;
+    std::atomic<uint64_t> cancelled_id_{0};
+    std::thread thread_;
+};
+
+struct RunningRequest {
+    const RequestReader & reader;
+    uint64_t id;
+};
+
 struct StateGuard {
     whisper_state * state = nullptr;
     ~StateGuard() {
@@ -216,18 +292,9 @@ int main() {
 
     whisper_context * ctx = nullptr;
     uint64_t next_id = 1;
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        json request;
-        try {
-            request = json::parse(line);
-        } catch (...) {
-            respond(error_reply(0, "invalid_json", "invalid request"));
-            continue;
-        }
+    RequestReader reader;
+    json request;
+    while (reader.next(request)) {
         if (!request.is_object()) {
             respond(error_reply(0, "invalid_json", "invalid request"));
             continue;
@@ -349,6 +416,17 @@ int main() {
                     wparams.max_tokens = whisper_n_text_ctx(ctx) / 2 - 6;
                 }
 
+                // Whisper asks before each decoder step, and between encoder layers (see CMakeLists.txt).
+                // The latter costs 2 %, so only requests that may well be cancelled have it.
+                RunningRequest running{reader, id};
+                if (request.value("stoppable", false)) {
+                    wparams.abort_callback = [](void * data) {
+                        const auto * running = static_cast<const RunningRequest *>(data);
+                        return running->reader.is_cancelled(running->id);
+                    };
+                    wparams.abort_callback_user_data = &running;
+                }
+
                 auto started = std::chrono::steady_clock::now();
                 int rc = whisper_full_with_state(
                     ctx,
@@ -357,6 +435,10 @@ int main() {
                     pcm.data(),
                     static_cast<int>(pcm.size()));
                 uint64_t inference_ms = elapsed_ms(started);
+                if (rc != 0 && reader.is_cancelled(id)) {
+                    respond(error_reply(id, "cancelled", "request was cancelled"));
+                    continue;
+                }
                 if (rc != 0) {
                     respond(error_reply(id, "inference_failed", "local inference failed"));
                     continue;

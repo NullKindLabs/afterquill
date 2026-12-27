@@ -36,6 +36,8 @@ use crate::workers::{build_linux_bwrap_args, find_linux_bwrap};
 pub const HELPER_BIN: &str = "hewn-whisper-helper";
 pub const HELPER_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const HELPER_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Time for the helper to stop a cancelled request: about 0.1 s on an M4 Pro, longer on slower computers.
+const HELPER_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModelIdentity {
@@ -439,6 +441,24 @@ impl HelperProcess {
         })
     }
 
+    /// Stop a running request, but keep the helper and its model for the next dictation. `false`
+    /// when the helper did not confirm in time and must be terminated.
+    fn stop_request(&mut self, id: u64, shutdown: &AtomicBool) -> bool {
+        if self.send_json(&json!({ "type": "cancel", "id": id })).is_err() {
+            return false;
+        }
+        let stopped = match wait_reply(&self.rx, id, Instant::now() + HELPER_CANCEL_TIMEOUT, shutdown) {
+            // It had already finished.
+            Ok(_) => true,
+            Err(WorkerError::Failed { status, .. }) => status == "helper:cancelled",
+            Err(_) => false,
+        };
+        if stopped {
+            self.last_used = Instant::now();
+        }
+        stopped
+    }
+
     fn ensure_loaded(
         &mut self,
         deadline: Instant,
@@ -765,6 +785,7 @@ impl WarmSpeechManager {
         threads: u32,
         timeout: Duration,
         cancel: &AtomicBool,
+        ahead: bool,
     ) -> Result<TranscriptionOutput, WorkerError> {
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(WorkerError::NotAvailable("warm speech helper is stopped".into()));
@@ -832,6 +853,7 @@ impl WarmSpeechManager {
                 "language": language_code,
                 "task": task_code,
                 "threads": threads,
+                "stoppable": ahead,
             })) {
                 Ok(()) => {
                     let inference_started = Instant::now();
@@ -879,6 +901,9 @@ impl WarmSpeechManager {
                                     },
                                 });
                             }
+                        }
+                        Err(WorkerError::Cancelled) if ahead && proc.stop_request(id, &self.inner.shutdown) => {
+                            return Err(WorkerError::Cancelled);
                         }
                         Err(error) => error,
                     }
@@ -942,6 +967,9 @@ fn spawn_idle_monitor(weak: Weak<Inner>) {
 /// original `whisper-cli`. Helper failures before delivery discard stale state and fall back
 /// once to CLI within the original timeout budget. Cancellation and sandbox isolation refusals
 /// never trigger a fallback.
+///
+/// `ahead` is for a request during the recording: when it is cancelled, the helper stops it and stays
+/// loaded for the next one.
 #[allow(clippy::too_many_arguments)]
 pub fn transcribe_speech(
     whisper_cli: &Path,
@@ -954,6 +982,7 @@ pub fn transcribe_speech(
     task: SpeechTask,
     timeout: Duration,
     cancel: &AtomicBool,
+    ahead: bool,
 ) -> Result<TranscriptionOutput, WorkerError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(WorkerError::Cancelled);
@@ -991,6 +1020,7 @@ pub fn transcribe_speech(
         threads,
         remaining,
         cancel,
+        ahead,
     ) {
         Ok(output) => Ok(output),
         Err(WorkerError::Cancelled) => Err(WorkerError::Cancelled),
@@ -1152,6 +1182,7 @@ mod tests {
                         2,
                         Duration::from_secs(5),
                         &cancel,
+                        false,
                     )
                     .expect("bwrap helper transcribe");
                 assert_eq!(out.text, "hello from bwrap");
@@ -1175,6 +1206,7 @@ mod tests {
             SpeechTask::Transcribe,
             Duration::from_millis(100),
             &cancel,
+            false,
         )
         .unwrap_err();
         assert!(matches!(
@@ -1221,10 +1253,77 @@ done
                 SpeechTask::Transcribe,
                 Duration::from_secs(10),
                 &AtomicBool::new(false),
+                false,
             );
             assert_eq!(result.unwrap_err(), WorkerError::NoSpeech);
             assert!(manager.has_process(), "silence must not stop the helper");
         }
+        manager.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cancelled_request_keeps_a_helper_that_confirms_and_ends_one_that_does_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hewn-helper-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.bin");
+        std::fs::write(&model, b"model").unwrap();
+        // Request "slow" ends only when its cancel line arrives. "deaf" never answers.
+        let script = dir.join("mock-helper");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"type":"load"'*) echo "{\"type\":\"ready\",\"id\":$id,\"ok\":true,\"modelLoadMs\":1}" ;;
+    *slow.wav*) read -r stop; case "$stop" in *'"type":"cancel"'*) echo "{\"type\":\"error\",\"id\":$id,\"ok\":false,\"code\":\"cancelled\"}" ;; esac ;;
+    *deaf.wav*) exec sleep 30 ;;
+    *) echo "{\"type\":\"result\",\"id\":$id,\"ok\":true,\"text\":\"pid $$\"}" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = WarmSpeechManager::new(Duration::from_secs(10));
+        let run = |wav: &str, cancel_after: Option<u64>, ahead: bool| {
+            let cancel = AtomicBool::new(false);
+            thread::scope(|scope| {
+                if let Some(ms) = cancel_after {
+                    let cancel = &cancel;
+                    scope.spawn(move || {
+                        thread::sleep(Duration::from_millis(ms));
+                        cancel.store(true, Ordering::SeqCst);
+                    });
+                }
+                transcribe_speech(
+                    Path::new("/nonexistent/whisper-cli"),
+                    Some(&script),
+                    Some(&manager),
+                    "m",
+                    &model,
+                    &dir.join(wav),
+                    SpokenLanguage::Auto,
+                    SpeechTask::Transcribe,
+                    Duration::from_secs(10),
+                    &cancel,
+                    ahead,
+                )
+            })
+        };
+        let first = run("a.wav", None, true).unwrap().text;
+        assert_eq!(run("slow.wav", Some(100), true).unwrap_err(), WorkerError::Cancelled);
+        assert_eq!(run("a.wav", None, true).unwrap().text, first, "the same process must answer again");
+        assert_eq!(run("deaf.wav", Some(100), true).unwrap_err(), WorkerError::Cancelled);
+        assert!(!manager.has_process(), "a helper that does not stop must be ended");
+        let second = run("a.wav", None, false).unwrap().text;
+        assert_ne!(second, first);
+        // A cancelled dictation does not wait for the helper.
+        assert_eq!(run("slow.wav", Some(100), false).unwrap_err(), WorkerError::Cancelled);
+        assert!(!manager.has_process());
         manager.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

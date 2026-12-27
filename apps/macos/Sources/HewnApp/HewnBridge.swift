@@ -66,6 +66,11 @@ final class HewnBridge: @unchecked Sendable {
         hewn_cancel_worker(handle)
     }
 
+    /// Stops only a transcription that `transcribeWav` started with `ahead`.
+    func cancelAhead() {
+        hewn_cancel_ahead(handle)
+    }
+
     private func invoke<T: Decodable>(_ method: String, argsData: Data? = nil) throws -> T {
         let argsString = argsData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         let rawPtr: UnsafeMutablePointer<CChar>? = method.withCString { mPtr in
@@ -200,16 +205,18 @@ final class HewnBridge: @unchecked Sendable {
     func transcribeWav(
         path: String,
         language: SpokenLanguage,
-        task: SpeechTask? = nil
+        task: SpeechTask? = nil,
+        ahead: Bool = false
     ) throws -> TranscriptionResponse {
         struct Args: Encodable {
             let wavPath: String
             let language: SpokenLanguage
             let task: SpeechTask?
+            let ahead: Bool
         }
         return try invoke(
             "transcribe_wav",
-            argsData: encodeJSON(Args(wavPath: path, language: language, task: task))
+            argsData: encodeJSON(Args(wavPath: path, language: language, task: task, ahead: ahead))
         )
     }
 

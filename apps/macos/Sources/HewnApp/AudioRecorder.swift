@@ -657,6 +657,13 @@ final class AudioRecorder: @unchecked Sendable {
         return Array(snapshot[offset..<end])
     }
 
+    /// A copy of the live recording from `offset` on.
+    func audio(from offset: Int) -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(samples.dropFirst(offset))
+    }
+
     /// Writes a segment of 16 kHz mono Float32 samples as a private 0600 temporary WAV file.
     func writeSegment(_ samples: [Float], in directory: URL) throws -> URL {
         guard !samples.isEmpty else {

@@ -319,6 +319,71 @@ do {
     expect(stopDropThrew, "writeRecording(in:droppingFirst:) throws code 2 when idle")
 }
 
+// 16. PauseTracker: only the room after the last word counts as quiet.
+private func room(seconds: Double, level: Float = 0.0012, seed: UInt64 = 1) -> [Float] {
+    var state = seed
+    return (0..<samples(seconds: seconds)).map { _ in
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return (Float(state >> 40) / Float(1 << 24) * 2 - 1) * level * 1.732
+    }
+}
+
+private func tracked(_ audio: [Float], chunk: Int = 320) -> PauseTracker {
+    var tracker = PauseTracker()
+    for start in stride(from: 0, to: audio.count, by: chunk) {
+        tracker.append(audio[start..<min(start + chunk, audio.count)])
+    }
+    return tracker
+}
+
+/// 1.5 s of a loud vowel in a room, a pause, and `tail` from second 2.7 on.
+private func recording(tail: (Int) -> Float = { _ in 0 }, noise: Float = 0.0012) -> [Float] {
+    var audio = room(seconds: 4, level: noise)
+    for i in 0..<samples(seconds: 1.5) {
+        let t = Double(i) / Double(sampleRate)
+        audio[samples(seconds: 0.5) + i] += Float(0.1 * sin(2 * .pi * 220 * t) + 0.05 * sin(2 * .pi * 1_100 * t))
+    }
+    for i in samples(seconds: 2.7)..<samples(seconds: 3) { audio[i] += tail(i) }
+    return audio
+}
+
+do {
+    let afterSpeech = samples(seconds: 2.1)
+    let quiet = tracked(recording())
+    expect(quiet.count == samples(seconds: 4), "Every sample is counted")
+    expect(quiet.isQuiet(from: afterSpeech), "Room noise after the last word is quiet")
+    expect(!quiet.isQuiet(from: samples(seconds: 1.9)), "The end of the last word is not quiet")
+    expect(quiet.hasSpeech(from: 0), "The vowel is speech")
+    expect(!quiet.hasSpeech(from: afterSpeech), "Room noise is not speech")
+    expect(!quiet.isQuiet(from: samples(seconds: 4) - 100), "Too little audio to judge is not quiet")
+    expect(tracked(recording(noise: 0)).isQuiet(from: afterSpeech), "Digital silence is quiet")
+    expect(
+        tracked(recording(), chunk: 1_601).isQuiet(from: afterSpeech),
+        "The size of the audio buffers does not matter"
+    )
+
+    // 40 dB below the vowel, and not louder than the room.
+    let vowel = tracked(recording(tail: { 0.0015 * Float(sin(2 * .pi * 300 * Double($0) / 16_000)) }))
+    expect(!vowel.isQuiet(from: afterSpeech), "A very soft last word is not quiet")
+    var hiss = room(seconds: 1, level: 0.002, seed: 9)
+    for i in stride(from: hiss.count - 1, to: 0, by: -1) { hiss[i] -= hiss[i - 1] }
+    let breath = tracked(recording(tail: { hiss[$0 % hiss.count] }))
+    expect(!breath.isQuiet(from: afterSpeech), "A breathy last sound is not quiet")
+    let click = tracked(recording(tail: { $0 < samples(seconds: 2.705) ? 0.02 : 0 }))
+    expect(!click.isQuiet(from: afterSpeech), "Even a short click is not quiet")
+
+    // Speech that is still going on when the recording ends.
+    let cut = Array(recording(tail: { 0.002 * Float(sin(2 * .pi * 900 * Double($0) / 16_000)) }).prefix(samples(seconds: 2.73)))
+    expect(!tracked(cut).isQuiet(from: afterSpeech), "The onset of a word in the last frame is not quiet")
+    expect(!tracked(room(seconds: 0.4)).isQuiet(from: 0), "No judgement before the room is known")
+}
+
+// 17. AudioRecorder.audio(from:) never reads outside the recording.
+do {
+    expect(AudioRecorder().audio(from: 0).isEmpty, "Idle recorder has no audio")
+    expect(AudioRecorder().audio(from: 1_000).isEmpty, "An offset past the end gives no audio")
+}
+
 print("RecordingSegmentsTests: \(Tally.passed) passed, \(Tally.failed) failed")
 if Tally.failed > 0 {
     exit(1)

@@ -15,3 +15,32 @@ target_link_libraries(${TARGET} PRIVATE whisper Threads::Threads)
 set_target_properties(${TARGET} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+# Whisper asks its abort callback only after the whole encoder, which is most of the time of a short
+# dictation. Ask it after every fourth layer as well. Without an abort callback, as in whisper-cli,
+# nothing changes.
+set(WHISPER_CPP "${CMAKE_CURRENT_SOURCE_DIR}/../../src/whisper.cpp")
+set(ENCODER_GRAPH "        ggml_cgraph * gf = whisper_build_graph_encoder(wctx, wstate);\n")
+set(ENCODER_STOP [==[
+
+        // Afterquill: stop between the layers.
+        struct encoder_stop { ggml_abort_callback requested; void * data; int layers; };
+        encoder_stop stop = { abort_callback, abort_callback_data, 0 };
+        ggml_backend_sched_eval_callback stop_between_layers = [](struct ggml_tensor * t, bool ask, void * data) {
+            auto * stop = static_cast<encoder_stop *>(data);
+            if (ask) {
+                return t->op == GGML_OP_FLASH_ATTN_EXT && ++stop->layers % 4 == 0;
+            }
+            return !stop->requested(stop->data);
+        };
+        ggml_backend_sched_set_eval_callback(sched, abort_callback ? stop_between_layers : nullptr, &stop);
+]==])
+file(READ "${WHISPER_CPP}" WHISPER_SOURCE)
+string(FIND "${WHISPER_SOURCE}" "Afterquill: stop between the layers." PATCHED)
+if (PATCHED EQUAL -1)
+    string(REPLACE "${ENCODER_GRAPH}" "${ENCODER_GRAPH}${ENCODER_STOP}" PATCHED_SOURCE "${WHISPER_SOURCE}")
+    if (PATCHED_SOURCE STREQUAL WHISPER_SOURCE)
+        message(FATAL_ERROR "The encoder of whisper.cpp has changed. Update the stop between its layers.")
+    endif()
+    file(WRITE "${WHISPER_CPP}" "${PATCHED_SOURCE}")
+endif()

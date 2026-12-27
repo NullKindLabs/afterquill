@@ -2776,6 +2776,7 @@ fn stop_recording_and_transcribe_at(app: AppHandle, state: Arc<AppState>, releas
                 llama_cli: discover_desktop_llama(),
                 timeout: Duration::from_secs(60),
                 cancel: &cancel_worker,
+                ahead: false,
             };
             let outcome = transcribe_dictation(&workers, model, &wav_path, language, task);
             let worker_call_ms = worker_start.elapsed().as_millis().min(u64::MAX as u128) as u64;

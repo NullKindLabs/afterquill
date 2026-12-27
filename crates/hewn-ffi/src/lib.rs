@@ -89,6 +89,9 @@ struct TranscribeArgs {
     language: SpokenLanguage,
     #[serde(default)]
     task: Option<SpeechTask>,
+    /// Transcribed during the recording. Only `hewn_cancel_ahead` and a cancelled dictation stop it.
+    #[serde(default)]
+    ahead: bool,
 }
 
 /// Validate that an explicitly requested speech task matches the resolved output mode.
@@ -216,6 +219,7 @@ pub struct HewnHandle {
     download_service: DownloadService,
     download_cancel: Arc<AtomicBool>,
     worker_cancel: Arc<AtomicBool>,
+    ahead_cancel: Arc<AtomicBool>,
     prepare_cancel: Arc<AtomicBool>,
     speech_helper: WarmSpeechManager,
     /// Serializes every history read-modify-write and history-affecting settings change.
@@ -706,7 +710,8 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
         "transcribe_wav" => {
             let req: TranscribeArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let task = req.task.unwrap_or_default();
-            handle.worker_cancel.store(false, Ordering::SeqCst);
+            let cancel = if req.ahead { &handle.ahead_cancel } else { &handle.worker_cancel };
+            cancel.store(false, Ordering::SeqCst);
             let model = speech_model_for(&handle.paths, req.language, task)
                 .ok_or("No local speech model is installed. Download or import one in Local models.")?;
             ensure_translation_model(task, &model)?;
@@ -727,7 +732,8 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                     .map(|bin| (bin, &handle.speech_helper)),
                 llama_cli: handle.find_llama(),
                 timeout: Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS),
-                cancel: &handle.worker_cancel,
+                cancel,
+                ahead: req.ahead,
             };
             let result = transcribe_dictation(&workers, model, Path::new(&req.wav_path), req.language, task)
                 .map_err(|e| e.to_string())?;
@@ -981,6 +987,7 @@ pub extern "C" fn hewn_init(data_dir: *const c_char, worker_dir: *const c_char) 
             download_service: DownloadService::approved(),
             download_cancel: Arc::new(AtomicBool::new(false)),
             worker_cancel: Arc::new(AtomicBool::new(false)),
+            ahead_cancel: Arc::new(AtomicBool::new(false)),
             prepare_cancel: Arc::new(AtomicBool::new(false)),
             speech_helper,
             history_lock: Mutex::new(()),
@@ -1002,6 +1009,7 @@ pub extern "C" fn hewn_destroy(handle: *mut HewnHandle) {
         let boxed = unsafe { Box::from_raw(handle) };
         boxed.download_cancel.store(true, Ordering::SeqCst);
         boxed.worker_cancel.store(true, Ordering::SeqCst);
+        boxed.ahead_cancel.store(true, Ordering::SeqCst);
         boxed.prepare_cancel.store(true, Ordering::SeqCst);
         boxed.speech_helper.shutdown();
         if let Ok(mut sink) = boxed.sink.lock() {
@@ -1073,7 +1081,17 @@ pub extern "C" fn hewn_cancel_worker(handle: *mut HewnHandle) {
     }
     let h = unsafe { &*handle };
     h.worker_cancel.store(true, Ordering::SeqCst);
+    h.ahead_cancel.store(true, Ordering::SeqCst);
     h.prepare_cancel.store(true, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn hewn_cancel_ahead(handle: *mut HewnHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    h.ahead_cancel.store(true, Ordering::SeqCst);
 }
 
 #[no_mangle]
@@ -1354,6 +1372,7 @@ mod tests {
             download_service: DownloadService::approved(),
             download_cancel: Arc::new(AtomicBool::new(false)),
             worker_cancel: Arc::new(AtomicBool::new(false)),
+            ahead_cancel: Arc::new(AtomicBool::new(false)),
             prepare_cancel: Arc::new(AtomicBool::new(false)),
             speech_helper: WarmSpeechManager::new(HELPER_IDLE_TIMEOUT),
             history_lock: Mutex::new(()),
@@ -1362,6 +1381,26 @@ mod tests {
             sink: Arc::new(Mutex::new(EventSink { ctx: 0, cb: None })),
         };
         (handle, root)
+    }
+
+    #[test]
+    fn stopping_work_done_ahead_does_not_stop_the_dictation() {
+        use hewn_runtime::models::ModelSource;
+        let (mut handle, root) = temp_handle("cancel-ahead", "whisper-small-q5_1", ModelSource::Curated);
+        let flags = |h: &HewnHandle| (h.ahead_cancel.load(Ordering::SeqCst), h.worker_cancel.load(Ordering::SeqCst));
+        hewn_cancel_ahead(&mut handle);
+        assert_eq!(flags(&handle), (true, false));
+        // The ordinary pass clears only its own flag, and a request ahead only the other one.
+        handle.worker_cancel.store(true, Ordering::SeqCst);
+        let _ = dispatch(&handle, "transcribe_wav", json!({"wavPath": "/tmp/none.wav", "language": "en"}));
+        assert_eq!(flags(&handle), (true, false));
+        handle.worker_cancel.store(true, Ordering::SeqCst);
+        let _ = dispatch(&handle, "transcribe_wav", json!({"wavPath": "/tmp/none.wav", "language": "en", "ahead": true}));
+        assert_eq!(flags(&handle), (false, true));
+        hewn_cancel_worker(&mut handle);
+        assert_eq!(flags(&handle), (true, true));
+        hewn_cancel_ahead(std::ptr::null_mut());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]
@@ -1649,6 +1688,7 @@ esac
             download_service: DownloadService::approved(),
             download_cancel: Arc::new(AtomicBool::new(false)),
             worker_cancel: Arc::new(AtomicBool::new(false)),
+            ahead_cancel: Arc::new(AtomicBool::new(false)),
             prepare_cancel: Arc::new(AtomicBool::new(false)),
             speech_helper: WarmSpeechManager::new(HELPER_IDLE_TIMEOUT),
             history_lock: Mutex::new(()),
