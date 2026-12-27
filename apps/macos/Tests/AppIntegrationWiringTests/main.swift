@@ -491,6 +491,17 @@ do {
 // MARK: - 4. Review copy promises, final approved draft Copy, and renderFailureNote
 
 do {
+    // A paste that was sent as intended is not a problem to report, unlike an uncertain direct write.
+    let sentPaste = DeliveryReceipt(
+        outcome: .unconfirmed, pasted: false, copiedToClipboard: false, manualPasteRequired: false,
+        targetAppName: "T3 Code", headline: "", detail: "",
+        insertionStatusRaw: "unconfirmed", insertionMethodRaw: "commandV", clipboardStatusRaw: "temporary"
+    )
+    var uncertainWrite = sentPaste
+    uncertainWrite.insertionMethodRaw = "axSelectedText"
+    expect(sentPaste.pasteWasSent && !uncertainWrite.pasteWasSent, "only a sent Command-V counts as a sent paste")
+    expect(sentPaste.clipboardStatus == .temporary && !sentPaste.clipboardWriteFailed && !sentPaste.clipboardPreservedExternalCopy, "temporary clipboard use is not reported as a problem")
+
     // Accessibility readiness copy must not promise automatic copying when copyToClipboard is off.
     let deniedCopyOff = AccessibilityReadinessCopy.make(accessibilityGranted: false, copyToClipboard: false)
     expect(deniedCopyOff.status == "Manual copy", "Accessibility denied + copy off says Manual copy")
@@ -506,7 +517,7 @@ do {
 
     let grantedCopyOff = AccessibilityReadinessCopy.make(accessibilityGranted: true, copyToClipboard: false)
     expect(grantedCopyOff.status == "On", "Accessibility granted says On")
-    expect(grantedCopyOff.detail.lowercased().contains("unchanged"), "granted + copy off notes clipboard unchanged")
+    expect(grantedCopyOff.detail.contains("briefly, then restores it"), "granted + copy off notes the temporary clipboard use")
 
     let grantedCopyOn = AccessibilityReadinessCopy.make(accessibilityGranted: true, copyToClipboard: true)
     expect(grantedCopyOn.status == "On", "Accessibility granted + copy on says On")

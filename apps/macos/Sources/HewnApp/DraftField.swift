@@ -42,8 +42,10 @@ struct DraftField {
     static func prepareEditor(_ target: CapturedTarget) {
         guard target.bundleId == t3Bundle, AXIsProcessTrusted(), !target.isSecure,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return }
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(target.pid),
-                                     "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let app = AXUIElementCreateApplication(target.pid)
+        // Runs on the main thread, so do not wait the default six seconds for a busy app.
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
     // Query only role and length while the chip is visible. Never read AXValue here.

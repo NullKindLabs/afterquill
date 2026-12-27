@@ -48,6 +48,11 @@ final class AppState: ObservableObject {
             if activeSession == nil {
                 navigation.ensureValidDestination(hasActiveSession: false)
             }
+            // No paste can follow in the other stages, so do not keep clipboard contents in memory.
+            switch activeSession?.stage {
+            case .recording, .transcribing, .rendering, .inserting: break
+            default: ClipboardLease.shared.discardPrefetchedSnapshot()
+            }
         }
     }
     var audioLevel: Double = 0
@@ -167,6 +172,13 @@ final class AppState: ObservableObject {
     private let hotkey = HotkeyMonitor()
     private var deliveryCancelled = OSAllocatedUnfairLock(initialState: false)
 
+    /// Set only by an explicit cancel. `deliveryCancelled` is also set when a newer delivery begins.
+    private var lastCancelledSessionId: String?
+
+    private var clipboardPolicy: ClipboardPolicy {
+        .dictation(keepOnClipboard: appSettings.copyDictationToClipboard)
+    }
+
     private func beginDelivery() -> OSAllocatedUnfairLock<Bool> {
         deliveryCancelled.withLock { $0 = true }
         deliveryCancelled = OSAllocatedUnfairLock(initialState: false)
@@ -251,6 +263,9 @@ final class AppState: ObservableObject {
     }
 
     func shutdown() {
+        // Stop a delivery before it borrows the clipboard, then return it if one already did.
+        deliveryCancelled.withLock { $0 = true }
+        ClipboardLease.shared.flush()
         promptPanel.dismiss()
         permissionTimer?.invalidate()
         permissionTimer = nil
@@ -1414,7 +1429,7 @@ final class AppState: ObservableObject {
                 self.activeSession?.elapsedMs = transcription.elapsedMs
                 self.activeSession?.renderResult = renderResult
 
-                let copyToClipboard = self.appSettings.copyDictationToClipboard
+                let clipboardPolicy = self.clipboardPolicy
                 let route = decideDeliveryRoute(
                     wantsRewrite: wantsRewrite,
                     renderResult: renderResult,
@@ -1440,13 +1455,15 @@ final class AppState: ObservableObject {
                     let capture = latencyEnabled ? DeliveryTimingCapture() : nil
                     let timing = makeDeliveryTimingHandler(capture)
                     let cancelled = self.beginDelivery()
+                    let secureInputActive = TextInserter.isSecureInputActive()
                     let delivery = await Task.detached { () -> (DeliveryReceipt, DeliveryTimingCapture?) in
                         let result = TextInserter.deliverDetailed(
                             text: text,
                             target: target,
                             bridge: bridge,
                             allowAutoPaste: false,
-                            copyToClipboard: copyToClipboard,
+                            clipboardPolicy: clipboardPolicy,
+                            secureInputActive: secureInputActive,
                             isCancelled: { cancelled.withLock { $0 } },
                             timing: timing
                         )
@@ -1454,6 +1471,11 @@ final class AppState: ObservableObject {
                         return (DeliveryReceipt(from: result), capture)
                     }.value
 
+                    // Both belong to the finished delivery, even if a newer session has started.
+                    self.recordHistoryOnce(
+                        sessionId: sessionId, triggerMode: triggerMode, text: text, appName: target?.appName
+                    )
+                    TextInserter.wakeAccessibilityTreeIfNeeded(for: target)
                     guard self.currentSessionId == sessionId,
                           self.activeSession?.stage != .cancelled else { return }
                     trace?.applyDelivery(delivery.1)
@@ -1476,7 +1498,6 @@ final class AppState: ObservableObject {
                     self.activeSession?.receipt = receipt
                     self.activeSession?.stage = (receipt.outcome == .manualOnly && !receipt.insertionSucceeded) ? .error : .ready
                     finishLatency(outcome: receipt.outcome.rawValue, confirmationAt: ProcessInfo.processInfo.systemUptime)
-                    self.recordHistoryOnce(sessionId: sessionId, text: text, appName: target?.appName)
                     self.refreshIndicatorVisibility()
 
                 case .directDeliver(let text, let hasWarning):
@@ -1485,13 +1506,15 @@ final class AppState: ObservableObject {
                     let capture = latencyEnabled ? DeliveryTimingCapture() : nil
                     let timing = makeDeliveryTimingHandler(capture)
                     let cancelled = self.beginDelivery()
+                    let secureInputActive = TextInserter.isSecureInputActive()
                     let delivery = await Task.detached { () -> (DeliveryReceipt, DeliveryTimingCapture?) in
                         let result = TextInserter.deliverDetailed(
                             text: text,
                             target: target,
                             bridge: bridge,
                             allowAutoPaste: true,
-                            copyToClipboard: copyToClipboard,
+                            clipboardPolicy: clipboardPolicy,
+                            secureInputActive: secureInputActive,
                             isCancelled: { cancelled.withLock { $0 } },
                             timing: timing
                         )
@@ -1499,6 +1522,11 @@ final class AppState: ObservableObject {
                         return (DeliveryReceipt(from: result), capture)
                     }.value
 
+                    // Both belong to the finished delivery, even if a newer session has started.
+                    self.recordHistoryOnce(
+                        sessionId: sessionId, triggerMode: triggerMode, text: text, appName: target?.appName
+                    )
+                    TextInserter.wakeAccessibilityTreeIfNeeded(for: target)
                     guard self.currentSessionId == sessionId,
                           self.activeSession?.stage != .cancelled else { return }
                     let receipt = delivery.0
@@ -1516,12 +1544,12 @@ final class AppState: ObservableObject {
                     self.activeSession?.receipt = receipt
                     // Keep stage .ready when insertion succeeded even if clipboard copying failed.
                     self.activeSession?.stage = (receipt.outcome == .manualOnly && !receipt.insertionSucceeded) ? .error : .ready
-                    if receipt.outcome == .unconfirmed || (receipt.outcome == .manualOnly && !receipt.insertionSucceeded) {
+                    if (receipt.outcome == .unconfirmed && !receipt.pasteWasSent)
+                        || (receipt.outcome == .manualOnly && !receipt.insertionSucceeded) {
                         self.activeSession?.errorMessage = receipt.detail
                     }
                     finishLatency(outcome: receipt.outcome.rawValue, confirmationAt: ProcessInfo.processInfo.systemUptime)
                     self.offerPrompt(receipt, text: text, target: target)
-                    self.recordHistoryOnce(sessionId: sessionId, text: text, appName: target?.appName)
                     self.refreshIndicatorVisibility()
                 }
             }
@@ -1569,6 +1597,7 @@ final class AppState: ObservableObject {
         if stage == .recording, restoreSetAsideDraft() {
             // Cancelled before any speech was processed: go back to the draft.
         } else if wasActive, activeSession?.stage != .cancelled {
+            lastCancelledSessionId = activeSession?.id
             activeSession?.stage = .cancelled
             activeSession?.errorMessage = nil
         }
@@ -1643,6 +1672,10 @@ final class AppState: ObservableObject {
             }
             if let session = activeSession, session.stage == .recording {
                 startLiveTranscriptionIfEnabled(session: session)
+            }
+            if clipboardPolicy == .restore, let target = capturedTarget {
+                // The microphone is running, so this can no longer delay it.
+                Task.detached(priority: .utility) { TextInserter.saveClipboardIfPasteIsLikely(for: target) }
             }
             refreshIndicatorVisibility()
         case .markRecovering:
@@ -1891,13 +1924,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func recordHistoryOnce(sessionId: String, text: String, appName: String?) {
-        guard appSettings.saveHistory else { return }
-        guard currentSessionId == sessionId,
-              let session = activeSession,
-              session.id == sessionId,
-              session.stage != .cancelled,
-              session.triggerMode != "typed" else { return }
+    /// Does not need `sessionId` to be the current session: a quick second dictation must not lose
+    /// the entry of the first one. Cancelled and typed sessions are never stored.
+    private func recordHistoryOnce(sessionId: String, triggerMode: String, text: String, appName: String?) {
+        guard appSettings.saveHistory, triggerMode != "typed", lastCancelledSessionId != sessionId else { return }
         guard recordedHistorySessionId != sessionId else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1906,7 +1936,7 @@ final class AppState: ObservableObject {
         // then perform the blocking append/snapshot off the paste path. Clear/disable bumps
         // the epoch under the FFI lock, so this queued append can never resurrect deleted data.
         guard let epoch = try? bridge.historyEpoch() else { return }
-        recordedHistorySessionId = sessionId
+        if currentSessionId == sessionId { recordedHistorySessionId = sessionId }
         Task.detached { [weak self] in
             _ = try? bridge.appendHistory(text: trimmed, appName: appName, epoch: epoch)
             let state = try? bridge.historyState()
@@ -2067,7 +2097,9 @@ final class AppState: ObservableObject {
     func commitReviewText(_ text: String) {
         guard let bridge, let sessionId = activeSession?.id, canCommitReview(text) else { return }
         let target = capturedTarget
-        let copyToClipboard = appSettings.copyDictationToClipboard
+        let clipboardPolicy = clipboardPolicy
+        let triggerMode = activeSession?.triggerMode ?? "typed"
+        let sourceAppName = activeSession?.sourceAppName
         activeSession?.stage = .inserting
         Task { [weak self] in
             // Review made Afterquill frontmost. Return to the app the user dictated into so direct
@@ -2076,17 +2108,25 @@ final class AppState: ObservableObject {
             guard let self, self.currentSessionId == sessionId,
                   self.activeSession?.stage == .inserting else { return }
             let cancelled = self.beginDelivery()
+            let secureInputActive = TextInserter.isSecureInputActive()
             let receipt = await Task.detached {
                 let result = TextInserter.deliverDetailed(
                     text: text,
                     target: target,
                     bridge: bridge,
                     allowAutoPaste: true,
-                    copyToClipboard: copyToClipboard,
+                    clipboardPolicy: clipboardPolicy,
+                    secureInputActive: secureInputActive,
                     isCancelled: { cancelled.withLock { $0 } }
                 )
                 return DeliveryReceipt(from: result)
             }.value
+            if receipt.insertionSucceeded || receipt.outcome == .copied || receipt.outcome == .unconfirmed {
+                self.recordHistoryOnce(
+                    sessionId: sessionId, triggerMode: triggerMode, text: text, appName: sourceAppName
+                )
+            }
+            TextInserter.wakeAccessibilityTreeIfNeeded(for: target)
             guard self.currentSessionId == sessionId,
                   self.activeSession?.stage == .inserting else { return }
             self.finishReviewCommit(receipt, text: text)
@@ -2109,16 +2149,12 @@ final class AppState: ObservableObject {
         activeSession?.finalText = text
         activeSession?.receipt = receipt
         activeSession?.stage = (receipt.outcome == .manualOnly && !receipt.insertionSucceeded) ? .error : .ready
-        if let session = activeSession,
-           receipt.insertionSucceeded || receipt.outcome == .copied || receipt.outcome == .unconfirmed {
-            recordHistoryOnce(sessionId: session.id, text: text, appName: session.sourceAppName)
-        }
         let tone: ToastMessage.Tone
         if receipt.insertionSucceeded && (receipt.clipboardWriteFailed || receipt.clipboardPreservedExternalCopy) {
             tone = .warn
         } else if receipt.insertionSucceeded {
             tone = .ok
-        } else if receipt.outcome == .unconfirmed {
+        } else if receipt.outcome == .unconfirmed && !receipt.pasteWasSent {
             tone = .warn
         } else {
             tone = .info
@@ -2133,7 +2169,9 @@ final class AppState: ObservableObject {
         let (ok, _) = TextInserter.copyTextOnce(text)
         if ok {
             if let session = activeSession {
-                recordHistoryOnce(sessionId: session.id, text: text, appName: session.sourceAppName)
+                recordHistoryOnce(
+                    sessionId: session.id, triggerMode: session.triggerMode, text: text, appName: session.sourceAppName
+                )
             }
             showToast("Copied to clipboard", detail: "Press ⌘V to paste.", tone: .ok)
         } else {

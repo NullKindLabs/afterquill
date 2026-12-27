@@ -1,7 +1,9 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import os
 
 struct CapturedTarget: @unchecked Sendable {
     let bundleId: String?
@@ -11,6 +13,10 @@ struct CapturedTarget: @unchecked Sendable {
     let selectedRange: CFRange?
     let isSecure: Bool
     let isSelfApp: Bool
+    /// The element is Electron's window or page standing in for a field it has not exposed yet.
+    let elementIsPlaceholder: Bool
+    /// Read only when no real field was exposed, so a paste can still notice a window change.
+    let focusedWindow: AXUIElement?
     /// General pasteboard `changeCount` sampled when the target was captured.
     /// Used to avoid overwriting a newer user clipboard copy during automatic delivery.
     let initialPasteboardChangeCount: Int?
@@ -23,6 +29,8 @@ struct CapturedTarget: @unchecked Sendable {
         selectedRange: CFRange?,
         isSecure: Bool,
         isSelfApp: Bool,
+        elementIsPlaceholder: Bool = false,
+        focusedWindow: AXUIElement? = nil,
         initialPasteboardChangeCount: Int? = nil
     ) {
         self.bundleId = bundleId
@@ -32,8 +40,13 @@ struct CapturedTarget: @unchecked Sendable {
         self.selectedRange = selectedRange
         self.isSecure = isSecure
         self.isSelfApp = isSelfApp
+        self.elementIsPlaceholder = elementIsPlaceholder
+        self.focusedWindow = focusedWindow
         self.initialPasteboardChangeCount = initialPasteboardChangeCount
     }
+
+    /// True when Accessibility identified the field itself, not only its app or window.
+    var hasIdentifiedField: Bool { element != nil && !elementIsPlaceholder }
 }
 
 enum TextInserter {
@@ -62,24 +75,25 @@ enum TextInserter {
             )
         }
 
-        let appEl = AXUIElementCreateApplication(pid)
-        var focusedRef: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef)
-        guard status == .success, let focusedRef else {
-            return CapturedTarget(
-                bundleId: bundleId,
-                appName: appName,
-                pid: pid,
-                element: nil,
-                selectedRange: nil,
-                isSecure: false,
-                isSelfApp: isSelf,
-                initialPasteboardChangeCount: pasteboardChangeCount
-            )
+        // Runs before the microphone starts, so an app that does not answer ends the inspection early.
+        let probe = probeFocusedElement(for: pid)
+        var element: AXUIElement?
+        var isSecure = false
+        var isPlaceholder = false
+        var range: CFRange?
+        if case .found(let found) = probe {
+            element = found
+            let security = readSecurity(found)
+            isSecure = security == .secure
+            if security != .unknown {
+                isPlaceholder = DirectDeliveryEngine.isPlaceholder(
+                    role: readString(found, attribute: kAXRoleAttribute as CFString),
+                    isEditable: readBool(found, attribute: axEditableAttribute)
+                )
+                range = readSelectedRange(found)
+            }
         }
-        let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
-        let isSecure = isSecureElement(element)
-        let range = readSelectedRange(element)
+        let needsWindow = probe == .noElement || isPlaceholder
         return CapturedTarget(
             bundleId: bundleId,
             appName: appName,
@@ -88,6 +102,8 @@ enum TextInserter {
             selectedRange: range,
             isSecure: isSecure,
             isSelfApp: isSelf,
+            elementIsPlaceholder: isPlaceholder,
+            focusedWindow: needsWindow ? focusedWindow(for: pid) : nil,
             initialPasteboardChangeCount: pasteboardChangeCount
         )
     }
@@ -116,9 +132,18 @@ enum TextInserter {
 
     static func copyTextOnce(_ text: String) -> (success: Bool, changeCount: Int) {
         let pb = NSPasteboard.general
-        pb.clearContents()
+        // This count belongs to our write even if another app copies right after it.
+        let changeCount = pb.clearContents()
         let ok = pb.setString(text, forType: .string)
-        return (ok, pb.changeCount)
+        return (ok, changeCount)
+    }
+
+    /// Saves the clipboard while the user speaks when delivery will probably paste. Reads nothing for
+    /// native fields, whose delivery does not need the clipboard. Call off the main thread.
+    static func saveClipboardIfPasteIsLikely(for target: CapturedTarget) {
+        guard !target.isSelfApp, !target.isSecure, AXIsProcessTrusted() else { return }
+        if target.hasIdentifiedField, let element = target.element, !ignoresSelectedTextWrites(element) { return }
+        ClipboardLease.shared.prefetchSnapshot()
     }
 
     static func clipboardHasText(_ changeCount: Int) -> Bool {
@@ -128,19 +153,24 @@ enum TextInserter {
 
     /// Detects secure text fields whether the app exposes the secure marker as a subrole or a role.
     static func isSecureElement(_ element: AXUIElement) -> Bool {
-        var subroleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-           let subrole = subroleRef as? String,
-           subrole == "AXSecureTextField" {
-            return true
+        readSecurity(element) == .secure
+    }
+
+    private enum FieldSecurity {
+        case secure
+        case notSecure
+        /// The app did not answer in time. Never treat this as "not secure" before sending text.
+        case unknown
+    }
+
+    private static func readSecurity(_ element: AXUIElement) -> FieldSecurity {
+        for attribute in [kAXSubroleAttribute, kAXRoleAttribute] {
+            var ref: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
+            if status == .cannotComplete { return .unknown }
+            if status == .success, ref as? String == "AXSecureTextField" { return .secure }
         }
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String,
-           role == "AXSecureTextField" {
-            return true
-        }
-        return false
+        return .notSecure
     }
 
     /// Chromium web content fields return `.success` for `AXSelectedText` writes but never apply
@@ -165,68 +195,21 @@ enum TextInserter {
         )
     }
 
-    /// Safely delivers text once using the portable `DirectDeliveryEngine`:
-    /// - Keeps existing `DeliveryReceipt` callers buildable during integration while defaulting
-    ///   `copyToClipboard` to `false` (no pasteboard writes, no Command-V).
-    /// - Prefer `deliverDetailed(...)` for separated insertion vs clipboard status.
-    static func deliver(
-        text: String,
-        target: CapturedTarget?,
-        bridge: HewnBridge,
-        allowAutoPaste: Bool,
-        copyToClipboard: Bool = false,
-        expectedClipboardChangeCount: Int? = nil,
-        timing: (@Sendable (DeliveryTimingMark) -> Void)? = nil
-    ) -> DeliveryReceipt {
-        let result = deliverDetailed(
-            text: text,
-            target: target,
-            bridge: bridge,
-            allowAutoPaste: allowAutoPaste,
-            copyToClipboard: copyToClipboard,
-            expectedClipboardChangeCount: expectedClipboardChangeCount,
-            timing: timing
-        )
-        let outcome: DeliveryOutcome
-        switch result.outcome {
-        case .inserted:
-            outcome = .pasted
-        case .copied:
-            outcome = .copied
-        case .unconfirmed:
-            outcome = .unconfirmed
-        case .manualOnly:
-            outcome = .manualOnly
-        }
-        return DeliveryReceipt(
-            outcome: outcome,
-            pasted: result.inserted,
-            copiedToClipboard: result.copiedToClipboard,
-            manualPasteRequired: result.manualPasteRequired,
-            targetAppName: result.targetAppName,
-            headline: result.headline,
-            detail: result.detail
-        )
-    }
-
-    /// Safely delivers text once with separated insertion, clipboard, and partial-write status:
-    /// - When `copyToClipboard` is `false`, never writes to `NSPasteboard` (even temporarily) and
-    ///   never posts Command-V. Inserts via AX `kAXSelectedTextAttribute`, falling back to safe
-    ///   Unicode keyboard input only when AX is demonstrably unsupported before writing and the
-    ///   same editable target remains valid.
-    /// - When `copyToClipboard` is `true`, writes the clipboard at most once, preserves newer user
-    ///   copies, verifies clipboard ownership before Command-V, and never inserts twice if copying
-    ///   fails after a confirmed direct insertion.
+    /// Delivers text once with separate insertion and clipboard status. See `DirectDeliveryEngine`
+    /// for the order of attempts and the safety rules. Call off the main thread.
+    ///
+    /// Sample `secureInputActive` with `isSecureInputActive()` on the main thread just before.
     static func deliverDetailed(
         text: String,
         target: CapturedTarget?,
         bridge: HewnBridge,
         allowAutoPaste: Bool,
-        copyToClipboard: Bool = false,
-        expectedClipboardChangeCount: Int? = nil,
+        clipboardPolicy: ClipboardPolicy,
+        secureInputActive: Bool = false,
         isCancelled: @escaping @Sendable () -> Bool = { false },
         timing: (@Sendable (DeliveryTimingMark) -> Void)? = nil
     ) -> DirectDeliveryResult {
+        defer { ClipboardLease.shared.discardPrefetchedSnapshot() }
         let snapshot = target.map {
             DirectTargetSnapshot(
                 appName: $0.appName,
@@ -234,19 +217,26 @@ enum TextInserter {
                 bundleId: $0.bundleId,
                 isSelfApp: $0.isSelfApp,
                 isSecure: $0.isSecure,
-                hadElement: $0.element != nil,
-                hadSelectedRange: $0.selectedRange != nil
+                hadElement: $0.hasIdentifiedField,
+                hadSelectedRange: $0.hasIdentifiedField && $0.selectedRange != nil
             )
         }
         let request = DirectDeliveryRequest(
             text: text,
             target: snapshot,
             allowAutoInsert: allowAutoPaste,
-            copyToClipboard: copyToClipboard,
-            initialClipboardChangeCount: expectedClipboardChangeCount ?? target?.initialPasteboardChangeCount
+            clipboardPolicy: clipboardPolicy,
+            initialClipboardChangeCount: target?.initialPasteboardChangeCount,
+            secureInputActive: secureInputActive
         )
         let env = makeLiveEnvironment(target: target, bridge: bridge, timing: timing, isCancelled: isCancelled)
         return DirectDeliveryEngine.deliver(request: request, env: env)
+    }
+
+    /// A password field anywhere turns this on. `IsSecureEventInputEnabled` is not thread safe.
+    @MainActor
+    static func isSecureInputActive() -> Bool {
+        IsSecureEventInputEnabled()
     }
 
     private static func makeLiveEnvironment(
@@ -268,8 +258,7 @@ enum TextInserter {
                 guard let target,
                       accessibilityTrusted,
                       frontmostPid == target.pid,
-                      (target.bundleId == nil || frontmostBundleId == target.bundleId),
-                      let nowElement = focusedElement(for: target.pid) else {
+                      (target.bundleId == nil || frontmostBundleId == target.bundleId) else {
                     return LiveFieldCheck(
                         accessibilityTrusted: accessibilityTrusted,
                         frontmostPid: frontmostPid,
@@ -286,21 +275,52 @@ enum TextInserter {
                     )
                 }
 
-                let currentIsSecure = isSecureElement(nowElement)
+                let windowMatch: DirectMatch = target.focusedWindow.map { captured in
+                    guard let window = focusedWindow(for: target.pid) else { return .unreadable }
+                    return CFEqual(window, captured) ? .same : .different
+                } ?? .unreadable
+                let probe = probeFocusedElement(for: target.pid)
+                let security: FieldSecurity
+                if case .found(let found) = probe { security = readSecurity(found) } else { security = .unknown }
+                guard case .found(let nowElement) = probe, security != .unknown else {
+                    return LiveFieldCheck(
+                        accessibilityTrusted: accessibilityTrusted,
+                        frontmostPid: frontmostPid,
+                        frontmostBundleId: frontmostBundleId,
+                        hasFocusedElement: false,
+                        isSecure: false,
+                        isEnabled: nil,
+                        isEditable: nil,
+                        role: nil,
+                        elementTokenMatch: .unreadable,
+                        rangeMatch: .unreadable,
+                        currentRange: nil,
+                        baselineText: nil,
+                        windowMatch: windowMatch,
+                        accessibilityTimedOut: probe != .noElement
+                    )
+                }
+
+                let currentIsSecure = security == .secure
                 let enabled = readBool(nowElement, attribute: kAXEnabledAttribute as CFString)
                 let editable = readBool(nowElement, attribute: axEditableAttribute)
                 let role = readString(nowElement, attribute: kAXRoleAttribute as CFString)
 
                 let elementMatch: DirectMatch
                 if let originalElement = target.element {
-                    elementMatch = CFEqual(nowElement, originalElement) ? .same : .different
+                    if CFEqual(nowElement, originalElement) {
+                        elementMatch = .same
+                    } else {
+                        // The real field may replace Electron's placeholder at any time.
+                        elementMatch = target.elementIsPlaceholder ? .unreadable : .different
+                    }
                 } else {
                     elementMatch = .unreadable
                 }
 
                 let nowRange = readSelectedRange(nowElement)
                 let rangeMatch: DirectMatch
-                if let originalRange = target.selectedRange, let nowRange {
+                if target.hasIdentifiedField, let originalRange = target.selectedRange, let nowRange {
                     rangeMatch = (nowRange.location == originalRange.location &&
                                   nowRange.length == originalRange.length) ? .same : .different
                 } else {
@@ -327,7 +347,8 @@ enum TextInserter {
                     rangeMatch: rangeMatch,
                     currentRange: currentRange,
                     baselineText: baseline,
-                    ignoresSelectedTextWrites: ignoresSelectedTextWrites(nowElement)
+                    ignoresSelectedTextWrites: ignoresSelectedTextWrites(nowElement),
+                    windowMatch: windowMatch
                 )
             },
             expectedText: { baseline, selection, inserted in
@@ -363,8 +384,13 @@ enum TextInserter {
                       CFEqual(nowElement, originalElement) else {
                     return .failedBeforeWrite(reason: "Cursor moved to a different field.")
                 }
-                guard !isSecureElement(nowElement) else {
+                switch readSecurity(nowElement) {
+                case .secure:
                     return .failedBeforeWrite(reason: "Secure field detected. Afterquill never auto-inserts into password fields.")
+                case .unknown:
+                    return .failedBeforeWrite(reason: "The app did not answer Accessibility in time.")
+                case .notSecure:
+                    break
                 }
                 if let enabled = readBool(nowElement, attribute: kAXEnabledAttribute as CFString), !enabled {
                     return .failedBeforeWrite(reason: "The target field is disabled.")
@@ -392,6 +418,9 @@ enum TextInserter {
                     return .unsupportedBeforeWrite(reason: "This field does not support direct selected-text replacement.")
                 }
                 guard !isCancelled() else { return .failedBeforeWrite(reason: "Dictation cancelled.") }
+                // The write itself may take a slow app longer. Giving up on it early would report an
+                // uncertain result for text that still lands, so go back to the system default.
+                AXUIElementSetMessagingTimeout(nowElement, 0)
                 let writeStatus = AXUIElementSetAttributeValue(
                     nowElement,
                     kAXSelectedTextAttribute as CFString,
@@ -415,8 +444,13 @@ enum TextInserter {
                       CFEqual(nowElement, originalElement) else {
                     return .failedBeforeWrite(reason: "Cursor moved to a different field.")
                 }
-                guard !isSecureElement(nowElement) else {
+                switch readSecurity(nowElement) {
+                case .secure:
                     return .failedBeforeWrite(reason: "Secure field detected. Afterquill never types into password fields.")
+                case .unknown:
+                    return .failedBeforeWrite(reason: "The app did not answer Accessibility in time.")
+                case .notSecure:
+                    break
                 }
                 guard let nowRange = readSelectedRange(nowElement),
                       nowRange.location == expectedSelection.location,
@@ -445,8 +479,8 @@ enum TextInserter {
                 return .succeeded
             },
             readValue: {
-                guard let element = verifiedElement, !isSecureElement(element) else { return nil }
-                return readValue(element)
+                guard let element = verifiedElement else { return nil }
+                return readValueIfNotSecure(element)
             },
             currentClipboardChangeCount: { NSPasteboard.general.changeCount },
             copyTextOnce: { copyTextOnce($0) },
@@ -465,19 +499,95 @@ enum TextInserter {
                 case .axWriteDispatch, .unicodeDispatch, .completed:
                     break
                 }
+            },
+            clipboardLease: .shared,
+            confirmPasteInBackground: { expected, token in
+                guard let element = verifiedElement else { return }
+                confirmPaste(of: expected, in: SendableElement(element), token: token)
             }
         )
     }
 
-    private static func focusedElement(for pid: pid_t) -> AXUIElement? {
-        let appEl = AXUIElementCreateApplication(pid)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focusedRef,
-              CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
-            return nil
+    // MARK: - Paste confirmation
+
+    private struct SendableElement: @unchecked Sendable {
+        let element: AXUIElement
+        init(_ element: AXUIElement) { self.element = element }
+    }
+
+    /// Only lets the clipboard go back early. Delivery has already returned, and the lease restores
+    /// on its own when the text never shows up here.
+    private static func confirmPaste(of expected: String, in field: SendableElement, token: ClipboardLease.Token) {
+        let lease = ClipboardLease.shared
+        DispatchQueue.global(qos: .utility).async {
+            let deadline = Date().addingTimeInterval(lease.timing.restoreDelay)
+            while Date() < deadline, lease.hasPendingRestore {
+                if readValueIfNotSecure(field.element) == expected {
+                    lease.pasteConfirmed(token)
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
-        return unsafeDowncast(focusedRef, to: AXUIElement.self)
+    }
+
+    // MARK: - Electron Accessibility
+
+    private static let wokenApps = OSAllocatedUnfairLock(initialState: Set<pid_t>())
+
+    /// Asks an app that exposed no field to build its Accessibility tree, so that the next dictation
+    /// can identify the field. Building the tree is slow in Electron, so call this only after
+    /// delivery, never before capture or microphone start. Works once per process, off the main thread.
+    static func wakeAccessibilityTreeIfNeeded(for target: CapturedTarget?) {
+        guard let target, target.pid > 0, !target.isSelfApp, !target.isSecure, !target.hasIdentifiedField,
+              AXIsProcessTrusted(),
+              wokenApps.withLock({ $0.insert(target.pid).inserted }) else { return }
+        let pid = target.pid
+        DispatchQueue.global(qos: .utility).async {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, axTimeout)
+            let status = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            // Other apps do not know this attribute. Only a busy app is worth asking again.
+            if status == .cannotComplete { wokenApps.withLock { _ = $0.remove(pid) } }
+        }
+    }
+
+    // MARK: - Focus
+
+    /// The system default is six seconds, which would hold up the microphone or the delivery.
+    static let axTimeout: Float = 0.25
+
+    private enum FocusProbe: Equatable {
+        case found(AXUIElement)
+        case noElement
+        case timedOut
+    }
+
+    private static func probeFocusedElement(for pid: pid_t) -> FocusProbe {
+        probe(kAXFocusedUIElementAttribute, for: pid)
+    }
+
+    private static func focusedElement(for pid: pid_t) -> AXUIElement? {
+        guard case .found(let element) = probeFocusedElement(for: pid) else { return nil }
+        return element
+    }
+
+    private static func focusedWindow(for pid: pid_t) -> AXUIElement? {
+        guard case .found(let window) = probe(kAXFocusedWindowAttribute, for: pid) else { return nil }
+        return window
+    }
+
+    private static func probe(_ attribute: String, for pid: pid_t) -> FocusProbe {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, axTimeout)
+        var ref: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(app, attribute as CFString, &ref)
+        if status == .cannotComplete { return .timedOut }
+        guard status == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return .noElement }
+        let element = unsafeDowncast(ref, to: AXUIElement.self)
+        // A timeout applies to one object only, so the app's does not carry over.
+        AXUIElementSetMessagingTimeout(element, axTimeout)
+        return .found(element)
     }
 
     private static func classifyAXSettableError(_ error: AXError) -> DirectWriteAttempt {
@@ -549,6 +659,10 @@ enum TextInserter {
         return range
     }
 
+    private static func readValueIfNotSecure(_ element: AXUIElement) -> String? {
+        readSecurity(element) == .notSecure ? readValue(element) : nil
+    }
+
     private static func readValue(_ element: AXUIElement) -> String? {
         var valueRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success else {
@@ -576,5 +690,120 @@ enum TextInserter {
         if let pid { down?.postToPid(pid) } else { down?.post(tap: .cghidEventTap) }
         Thread.sleep(forTimeInterval: 0.005)
         if let pid { up?.postToPid(pid) } else { up?.post(tap: .cghidEventTap) }
+    }
+}
+
+// MARK: - Live clipboard lease
+
+extension ClipboardLease {
+    /// The one lease on the general pasteboard.
+    static let shared = ClipboardLease(io: GeneralPasteboard.leaseIO)
+}
+
+/// General pasteboard access for `ClipboardLease`.
+private enum GeneralPasteboard {
+    private static let readQueue = DispatchQueue(label: "afterquill.clipboard-snapshot", qos: .userInitiated)
+    private static let restoreQueue = DispatchQueue(label: "afterquill.clipboard-restore", qos: .userInitiated)
+
+    static let leaseIO = ClipboardLeaseIO(
+        changeCount: { NSPasteboard.general.changeCount },
+        captureSnapshot: captureSnapshot,
+        writeTemporary: writeTemporary,
+        restore: restore,
+        schedule: { delay, work in
+            // Without this, App Nap can hold the timer back while Afterquill is in the background.
+            let activity = SendableActivity(ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Restoring the clipboard"
+            ))
+            restoreQueue.asyncAfter(deadline: .now() + delay) {
+                work()
+                ProcessInfo.processInfo.endActivity(activity.token)
+            }
+        },
+        now: { ProcessInfo.processInfo.systemUptime }
+    )
+
+    private struct SendableActivity: @unchecked Sendable {
+        let token: NSObjectProtocol
+        init(_ token: NSObjectProtocol) { self.token = token }
+    }
+
+    /// Bounded even when the clipboard's owner provides its data late or macOS shows a prompt.
+    private static func captureSnapshot(_ limits: ClipboardSnapshotLimits) -> ClipboardSnapshotResult {
+        guard mayRead() else { return .unavailable(.denied) }
+        let result = OSAllocatedUnfairLock<ClipboardSnapshotResult?>(initialState: nil)
+        let abandoned = OSAllocatedUnfairLock(initialState: false)
+        let done = DispatchSemaphore(value: 0)
+        readQueue.async {
+            // Signals even when skipped; nobody is waiting any more in that case.
+            defer { done.signal() }
+            guard !abandoned.withLock({ $0 }) else { return }
+            let value = autoreleasepool { read(limits) }
+            result.withLock { $0 = value }
+        }
+        guard done.wait(timeout: .now() + limits.maxSeconds + 0.1) == .success,
+              let value = result.withLock({ $0 }) else {
+            abandoned.withLock { $0 = true }
+            return .unavailable(.tooSlow)
+        }
+        return value
+    }
+
+    /// macOS 15.4 and later can ask the user about each programmatic read, or refuse it. Never raise
+    /// that prompt in the middle of a dictation: read only when macOS allows it without asking. Read
+    /// by name so this builds with SDKs that do not declare the property.
+    private static func mayRead() -> Bool {
+        guard #available(macOS 15.4, *) else { return true }
+        let key = "accessBehavior"
+        let pasteboard = NSPasteboard.general
+        guard pasteboard.responds(to: Selector((key))),
+              let behavior = pasteboard.value(forKey: key) as? Int else { return true }
+        // NSPasteboard.AccessBehavior: 0 default, 1 ask, 2 always allow, 3 always deny.
+        return behavior != 1 && behavior != 3
+    }
+
+    private static func read(_ limits: ClipboardSnapshotLimits) -> ClipboardSnapshotResult {
+        let pasteboard = NSPasteboard.general
+        var items: [NSPasteboardItem] = []
+        return ClipboardSnapshotReader.read(
+            limits: limits,
+            changeCount: { pasteboard.changeCount },
+            allTypes: { pasteboard.types?.map(\.rawValue) ?? [] },
+            itemTypes: {
+                guard let current = pasteboard.pasteboardItems else { return nil }
+                items = current
+                return current.map { $0.types.map(\.rawValue) }
+            },
+            data: { items[$0].data(forType: NSPasteboard.PasteboardType($1)) },
+            now: { ProcessInfo.processInfo.systemUptime }
+        )
+    }
+
+    /// The markers ask clipboard managers to skip this text, and `currentHostOnly` keeps it off
+    /// Universal Clipboard.
+    private static func writeTemporary(_ text: String) -> (success: Bool, changeCount: Int) {
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        for marker in [ClipboardFlavors.transient, ClipboardFlavors.autoGenerated] {
+            item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
+        }
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        return (pasteboard.writeObjects([item]), changeCount)
+    }
+
+    /// Stays on this Mac too: whether the original was shared with other devices cannot be read back.
+    private static func restore(_ snapshot: ClipboardSnapshot) -> (success: Bool, changeCount: Int) {
+        let items = snapshot.items.map { representations in
+            let item = NSPasteboardItem()
+            for representation in representations {
+                item.setData(representation.data, forType: NSPasteboard.PasteboardType(representation.type))
+            }
+            return item
+        }
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        return (items.isEmpty || pasteboard.writeObjects(items), changeCount)
     }
 }
