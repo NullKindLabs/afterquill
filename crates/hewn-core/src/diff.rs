@@ -277,16 +277,62 @@ fn push_term_matches(text: &str, terms: &[String], out: &mut Vec<ValueSpan>) {
 
 /// Extract protected values with non-overlapping, deterministic spans.
 pub fn extract_values(text: &str, protected_terms: &[String]) -> Vec<ValueSpan> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    // Single byte scan skips fixed ASCII-anchored regexes when a required literal byte is absent;
+    // Unicode `\b` scanning over Indic text otherwise dominates extraction time.
+    let mut has_ascii_upper = false;
+    let mut has_ascii_lower = false;
+    let mut has_ascii_digit = false;
+    let mut has_dot = false;
+    let mut has_colon = false;
+    let mut has_slash_or_dash = false;
+    let mut has_at = false;
+    let mut has_underscore = false;
+    let mut has_non_ascii = false;
+    for &b in text.as_bytes() {
+        match b {
+            b'A'..=b'Z' => has_ascii_upper = true,
+            b'a'..=b'z' => has_ascii_lower = true,
+            b'0'..=b'9' => has_ascii_digit = true,
+            b'.' => has_dot = true,
+            b':' => has_colon = true,
+            b'/' | b'-' => has_slash_or_dash = true,
+            b'@' => has_at = true,
+            b'_' => has_underscore = true,
+            0x80..=0xFF => has_non_ascii = true,
+            _ => {}
+        }
+    }
+    let has_ascii_letter = has_ascii_upper || has_ascii_lower;
+
     let mut all: Vec<ValueSpan> = Vec::new();
-    push_matches(text, &URL_RE, ValueCategory::Url, &mut all, true);
-    push_matches(text, &EMAIL_RE, ValueCategory::Email, &mut all, false);
-    push_matches(text, &SNAKE_RE, ValueCategory::Identifier, &mut all, false);
-    push_matches(text, &ALNUM_RE, ValueCategory::Identifier, &mut all, false);
-    push_matches(text, &VERSION_RE, ValueCategory::Identifier, &mut all, false);
-    push_matches(text, &DATETIME_RE, ValueCategory::DateTime, &mut all, false);
-    push_matches(text, &NUMBER_RE, ValueCategory::Number, &mut all, false);
+    if has_colon || has_dot {
+        push_matches(text, &URL_RE, ValueCategory::Url, &mut all, true);
+    }
+    if has_at {
+        push_matches(text, &EMAIL_RE, ValueCategory::Email, &mut all, false);
+    }
+    if has_underscore {
+        push_matches(text, &SNAKE_RE, ValueCategory::Identifier, &mut all, false);
+    }
+    if has_ascii_digit && has_ascii_letter {
+        push_matches(text, &ALNUM_RE, ValueCategory::Identifier, &mut all, false);
+    }
+    if has_ascii_digit && has_dot {
+        push_matches(text, &VERSION_RE, ValueCategory::Identifier, &mut all, false);
+    }
+    if has_colon || has_slash_or_dash {
+        push_matches(text, &DATETIME_RE, ValueCategory::DateTime, &mut all, false);
+    }
+    if has_ascii_digit || has_non_ascii {
+        push_matches(text, &NUMBER_RE, ValueCategory::Number, &mut all, false);
+    }
     push_term_matches(text, protected_terms, &mut all);
-    push_name_matches(text, &mut all);
+    if has_ascii_upper {
+        push_name_matches(text, &mut all);
+    }
 
     all.sort_by(|a, b| {
         a.start
@@ -507,11 +553,11 @@ fn push_script_run_violations(
 
 /// Extract native-script words in order, skipping words that sit inside URLs, emails or
 /// explicit protected terms. Used to detect partial script drops in native-script drafts.
-fn script_words(
-    text: &str,
+fn script_words<'a>(
+    text: &'a str,
     values: &[ValueSpan],
     is_target: fn(char) -> bool,
-) -> Vec<(String, usize, usize)> {
+) -> Vec<(&'a str, usize, usize)> {
     let excluded: Vec<(usize, usize)> = values
         .iter()
         .filter(|v| {
@@ -522,31 +568,46 @@ fn script_words(
         })
         .map(|v| (v.start, v.end))
         .collect();
-    let mut words: Vec<(String, usize, usize)> = Vec::new();
+    let mut words: Vec<(&'a str, usize, usize)> = Vec::new();
     let mut word_start: Option<usize> = None;
     let mut word_end = 0usize;
-    let flush = |start: usize, end: usize, words: &mut Vec<(String, usize, usize)>| {
-        let word = &text[start..end];
-        if word.chars().any(is_target) && !excluded.iter().any(|(s, e)| start < *e && *s < end) {
-            words.push((word.to_string(), start, end));
+    let mut has_target = false;
+    let flush = |start: usize,
+                 end: usize,
+                 has_target: bool,
+                 words: &mut Vec<(&'a str, usize, usize)>| {
+        if has_target
+            && (excluded.is_empty() || !excluded.iter().any(|(s, e)| start < *e && *s < end))
+        {
+            words.push((&text[start..end], start, end));
         }
     };
     for (idx, c) in text.char_indices() {
-        let is_word_char = c.is_alphanumeric()
-            || is_devanagari_mark(c)
-            || is_kannada_mark(c)
-            || matches!(c, '_' | '\u{200C}' | '\u{200D}');
+        let is_word_char = if c.is_ascii() {
+            c.is_ascii_alphanumeric() || c == '_'
+        } else {
+            is_fast_indic_alnum(c)
+                || is_devanagari_mark(c)
+                || is_kannada_mark(c)
+                || matches!(c, '\u{200C}' | '\u{200D}')
+                || c.is_alphanumeric()
+        };
         if is_word_char {
             if word_start.is_none() {
                 word_start = Some(idx);
+                has_target = false;
+            }
+            if !has_target && is_target(c) {
+                has_target = true;
             }
             word_end = idx + c.len_utf8();
         } else if let Some(start) = word_start.take() {
-            flush(start, word_end, &mut words);
+            flush(start, word_end, has_target, &mut words);
+            has_target = false;
         }
     }
     if let Some(start) = word_start {
-        flush(start, word_end, &mut words);
+        flush(start, word_end, has_target, &mut words);
     }
     words
 }
@@ -568,24 +629,30 @@ fn push_native_script_drop_violations(
     if rendered_words.is_empty() {
         return;
     }
-    let mut rewrite_words = script_words(rewrite, rewrite_values, is_target);
+    let rewrite_words = script_words(rewrite, rewrite_values, is_target);
     let rewrite_native_count = rewrite_words.len();
+    let mut rewrite_counts: HashMap<&str, usize> = HashMap::with_capacity(rewrite_native_count);
+    for (word, _, _) in rewrite_words {
+        *rewrite_counts.entry(word).or_insert(0) += 1;
+    }
     for (word, start, end) in rendered_words {
-        if let Some(pos) = rewrite_words.iter().position(|(candidate, _, _)| candidate == &word) {
-            rewrite_words.remove(pos);
-        } else {
-            let message = if rewrite_native_count == 0 {
-                format!("{language} script was removed from a native {language} draft.")
-            } else {
-                format!("Native {language} text was removed or rewritten (partial script drop): \"{word}\".")
-            };
-            violations.push(ScriptViolation {
-                script: script.to_string(),
-                message,
-                rendered_range: Some([start, end]),
-                rewrite_range: [0, rewrite.len()],
-            });
+        if let Some(count) = rewrite_counts.get_mut(word) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
         }
+        let message = if rewrite_native_count == 0 {
+            format!("{language} script was removed from a native {language} draft.")
+        } else {
+            format!("Native {language} text was removed or rewritten (partial script drop): \"{word}\".")
+        };
+        violations.push(ScriptViolation {
+            script: script.to_string(),
+            message,
+            rendered_range: Some([start, end]),
+            rewrite_range: [0, rewrite.len()],
+        });
     }
 }
 
@@ -655,22 +722,44 @@ enum TokClass {
     Punct,
 }
 
-#[derive(Debug, Clone)]
-struct Token {
-    text: String,
+#[derive(Debug, Clone, Copy)]
+struct Token<'a> {
+    text: &'a str,
     start: usize,
     end: usize,
 }
 
+/// Fast exact check for Unicode-alphanumeric Devanagari and Kannada letters, avoiding
+/// `char::is_alphanumeric()` binary searches over Unicode tables for every Indic character.
+/// Reserved Kannada slots (U+0C8D, U+0C91, U+0CA9, U+0CB4) and Vedic marks (U+1CD0..=U+1CFF)
+/// intentionally fall through to `char::is_alphanumeric()`.
+#[inline]
+fn is_fast_indic_alnum(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0904..=0x0939
+            | 0x0950
+            | 0x0958..=0x0961
+            | 0x0972..=0x097F
+            | 0x0C85..=0x0C8C
+            | 0x0C8E..=0x0C90
+            | 0x0C92..=0x0CA8
+            | 0x0CAA..=0x0CB3
+            | 0x0CB5..=0x0CB9
+    )
+}
+
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric()
-        || c == '_'
-        || c == '\''
-        || c == '\u{2019}'
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_' || c == '\'';
+    }
+    is_fast_indic_alnum(c)
         || is_devanagari_mark(c)
         || is_kannada_mark(c)
+        || c == '\u{2019}'
         || is_other_native_mark(c)
         || matches!(c as u32, 0x0300..=0x036F)
+        || c.is_alphanumeric()
 }
 
 fn classify(c: char) -> TokClass {
@@ -683,7 +772,7 @@ fn classify(c: char) -> TokClass {
     }
 }
 
-fn tokenize(text: &str) -> Vec<Token> {
+fn tokenize(text: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut current: Option<(TokClass, usize, usize)> = None;
     for (idx, c) in text.char_indices() {
@@ -696,7 +785,7 @@ fn tokenize(text: &str) -> Vec<Token> {
                     *cur_end = end;
                 } else {
                     tokens.push(Token {
-                        text: text[*start..*cur_end].to_string(),
+                        text: &text[*start..*cur_end],
                         start: *start,
                         end: *cur_end,
                     });
@@ -708,7 +797,7 @@ fn tokenize(text: &str) -> Vec<Token> {
     }
     if let Some((_, start, end)) = current {
         tokens.push(Token {
-            text: text[start..end].to_string(),
+            text: &text[start..end],
             start,
             end,
         });
@@ -723,7 +812,168 @@ enum Op {
     Insert(usize),
 }
 
-fn diff_tokens(a: &[Token], b: &[Token]) -> Vec<Op> {
+enum MatchBits {
+    Single(usize, u64),
+    Multi(usize),
+}
+
+enum SmallVRows {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+}
+
+impl SmallVRows {
+    fn new(rm: usize, len: usize) -> Self {
+        if rm <= 8 {
+            SmallVRows::U8(vec![0; len])
+        } else if rm <= 16 {
+            SmallVRows::U16(vec![0; len])
+        } else if rm <= 32 {
+            SmallVRows::U32(vec![0; len])
+        } else {
+            SmallVRows::U64(vec![0; len])
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, val: u64) {
+        match self {
+            SmallVRows::U8(v) => v[idx] = val as u8,
+            SmallVRows::U16(v) => v[idx] = val as u16,
+            SmallVRows::U32(v) => v[idx] = val as u32,
+            SmallVRows::U64(v) => v[idx] = val,
+        }
+    }
+
+    #[inline]
+    fn is_zero_bit(&self, idx: usize, bit_pos: usize) -> bool {
+        let mask = 1u64 << bit_pos;
+        match self {
+            SmallVRows::U8(v) => idx >= v.len() || ((v[idx] as u64) & mask) == 0,
+            SmallVRows::U16(v) => idx >= v.len() || ((v[idx] as u64) & mask) == 0,
+            SmallVRows::U32(v) => idx >= v.len() || ((v[idx] as u64) & mask) == 0,
+            SmallVRows::U64(v) => idx >= v.len() || (v[idx] & mask) == 0,
+        }
+    }
+}
+
+#[inline]
+fn record_match_bit(
+    entry: &mut MatchBits,
+    word: usize,
+    bit: u64,
+    words: usize,
+    multi_words: &mut Vec<u64>,
+) {
+    match entry {
+        MatchBits::Single(_, b0) if *b0 == 0 => {
+            *entry = MatchBits::Single(word, bit);
+        }
+        MatchBits::Single(w0, b0) if *w0 == word => {
+            *b0 |= bit;
+        }
+        MatchBits::Single(w0, b0) => {
+            let off = multi_words.len();
+            multi_words.resize(off + words, 0);
+            multi_words[off + *w0] = *b0;
+            multi_words[off + word] |= bit;
+            *entry = MatchBits::Multi(off);
+        }
+        MatchBits::Multi(off) => {
+            multi_words[*off + word] |= bit;
+        }
+    }
+}
+
+/// Single-word bit-parallel LCS for `2 <= rm <= 64`. Packs vertical step bits into the
+/// narrowest integer width (`u8`/`u16`/`u32`/`u64`) with no `row_slots` array so heavily
+/// skewed reverse inputs (`rn >> rm`) stay strictly smaller than the old `u32` DP table.
+fn diff_tokens_small_b(
+    a_rem: &[Token<'_>],
+    b_rem: &[Token<'_>],
+    p: usize,
+    mut ops: Vec<Op>,
+) -> Vec<Op> {
+    let rn = a_rem.len();
+    let rm = b_rem.len();
+    let mut b_map: HashMap<&str, u64> = HashMap::with_capacity(rn.min(rm));
+    if rn <= rm {
+        for tok in a_rem {
+            b_map.entry(tok.text).or_insert(0);
+        }
+        for (j, tok) in b_rem.iter().enumerate() {
+            if let Some(mask) = b_map.get_mut(tok.text) {
+                *mask |= 1u64 << (rm - 1 - j);
+            }
+        }
+    } else {
+        for (j, tok) in b_rem.iter().enumerate() {
+            *b_map.entry(tok.text).or_insert(0) |= 1u64 << (rm - 1 - j);
+        }
+    }
+
+    let mut s = 0u64;
+    let mut v_rows: Option<SmallVRows> = None;
+    for i in (0..rn).rev() {
+        let Some(&m) = b_map.get(a_rem[i].text) else {
+            continue;
+        };
+        if m == 0 {
+            continue;
+        }
+        let rows = v_rows.get_or_insert_with(|| SmallVRows::new(rm, i + 1));
+        let x = s | m;
+        let shifted = (s << 1) | 1;
+        let d = x.wrapping_sub(shifted);
+        rows.set(i, !s & (x | !d));
+        s = x & !d;
+    }
+
+    let Some(v_rows) = v_rows else {
+        for i in 0..rn {
+            ops.push(Op::Delete(p + i));
+        }
+        for j in 0..rm {
+            ops.push(Op::Insert(p + j));
+        }
+        return ops;
+    };
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < rn && j < rm {
+        if a_rem[i].text == b_rem[j].text {
+            ops.push(Op::Equal(p + i, p + j));
+            i += 1;
+            j += 1;
+        } else if v_rows.is_zero_bit(i, rm - 1 - j) {
+            ops.push(Op::Delete(p + i));
+            i += 1;
+        } else {
+            ops.push(Op::Insert(p + j));
+            j += 1;
+        }
+    }
+    while i < rn {
+        ops.push(Op::Delete(p + i));
+        i += 1;
+    }
+    while j < rm {
+        ops.push(Op::Insert(p + j));
+        j += 1;
+    }
+    ops
+}
+
+/// Exact token LCS diff matching the suffix-DP traceback tie-break (`Equal`, then `Delete` when
+/// `dp[i + 1][j] >= dp[i][j + 1]`, else `Insert`).
+///
+/// Trims any exact common prefix first, then uses bit-parallel horizontal/vertical differences
+/// (`H = dp[i][j] - dp[i][j + 1]`, `V = dp[i][j] - dp[i + 1][j]`) in 64-bit chunks so memory is
+/// bounded by `O(min(rn, rm) * ceil(rm / 64))` for match masks (only tokens present in both
+/// sides are allocated) and narrow row storage for small `rm`.
+fn diff_tokens(a: &[Token<'_>], b: &[Token<'_>]) -> Vec<Op> {
     let n = a.len();
     let m = b.len();
     // Guard against pathological token counts: present as one replacement hunk.
@@ -737,38 +987,244 @@ fn diff_tokens(a: &[Token], b: &[Token]) -> Vec<Op> {
         }
         return ops;
     }
-    let width = m + 1;
-    let mut dp = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i * width + j] = if a[i].text == b[j].text {
-                dp[(i + 1) * width + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * width + j].max(dp[i * width + (j + 1)])
-            };
-        }
+
+    // Any common prefix is unconditionally matched as Equal by the forward traceback.
+    let mut p = 0usize;
+    while p < n && p < m && a[p].text == b[p].text {
+        p += 1;
     }
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if a[i].text == b[j].text {
-            ops.push(Op::Equal(i, j));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * width + j] >= dp[i * width + (j + 1)] {
+    if p == n || p == m {
+        let mut ops = Vec::with_capacity(n.max(m));
+        for k in 0..p {
+            ops.push(Op::Equal(k, k));
+        }
+        for i in p..n {
             ops.push(Op::Delete(i));
-            i += 1;
-        } else {
+        }
+        for j in p..m {
             ops.push(Op::Insert(j));
-            j += 1;
+        }
+        return ops;
+    }
+
+    let a_rem = &a[p..];
+    let b_rem = &b[p..];
+    let rn = a_rem.len();
+    let rm = b_rem.len();
+
+    if rm == 1 {
+        let mut ops = Vec::with_capacity(p + rn + 1);
+        for k in 0..p {
+            ops.push(Op::Equal(k, k));
+        }
+        if let Some(hit) = a_rem.iter().position(|tok| tok.text == b_rem[0].text) {
+            for i in 0..hit {
+                ops.push(Op::Delete(p + i));
+            }
+            ops.push(Op::Equal(p + hit, p));
+            for i in (hit + 1)..rn {
+                ops.push(Op::Delete(p + i));
+            }
+        } else {
+            for i in 0..rn {
+                ops.push(Op::Delete(p + i));
+            }
+            ops.push(Op::Insert(p));
+        }
+        return ops;
+    }
+    if rn == 1 {
+        let mut ops = Vec::with_capacity(p + rm + 1);
+        for k in 0..p {
+            ops.push(Op::Equal(k, k));
+        }
+        if let Some(hit) = b_rem.iter().position(|tok| tok.text == a_rem[0].text) {
+            for j in 0..hit {
+                ops.push(Op::Insert(p + j));
+            }
+            ops.push(Op::Equal(p, p + hit));
+            for j in (hit + 1)..rm {
+                ops.push(Op::Insert(p + j));
+            }
+        } else {
+            ops.push(Op::Delete(p));
+            for j in 0..rm {
+                ops.push(Op::Insert(p + j));
+            }
+        }
+        return ops;
+    }
+
+    let mut ops = Vec::with_capacity(p + rn + rm);
+    for k in 0..p {
+        ops.push(Op::Equal(k, k));
+    }
+
+    if rm <= 64 {
+        return diff_tokens_small_b(a_rem, b_rem, p, ops);
+    }
+
+    // Column index `j` maps to bit `k = rm - 1 - j` so suffix DP runs from LSB to MSB.
+    // Preallocate the map at `min(rn, rm)` and build match bitvectors only for tokens present
+    // in BOTH `a_rem` and `b_rem`, preventing unbounded `multi_words` blowup on skewed inputs.
+    const NO_ENTRY: usize = usize::MAX;
+    const NO_ROW: u32 = u32::MAX;
+    let words = rm.div_ceil(64);
+    let mut tok_map: HashMap<&str, usize> = HashMap::with_capacity(rn.min(rm));
+    let mut entries: Vec<MatchBits> = Vec::new();
+    let mut multi_words: Vec<u64> = Vec::new();
+    let mut row_slots = vec![NO_ROW; rn];
+    let mut matched_rows = 0usize;
+
+    if rn <= rm {
+        for tok in a_rem {
+            tok_map.entry(tok.text).or_insert(NO_ENTRY);
+        }
+        for (j, tok) in b_rem.iter().enumerate() {
+            let Some(slot) = tok_map.get_mut(tok.text) else {
+                continue;
+            };
+            let k = rm - 1 - j;
+            let word = k >> 6;
+            let bit = 1u64 << (k & 63);
+            if *slot == NO_ENTRY {
+                let idx = entries.len();
+                entries.push(MatchBits::Single(word, bit));
+                *slot = idx;
+            } else {
+                record_match_bit(&mut entries[*slot], word, bit, words, &mut multi_words);
+            }
+        }
+        for (i, tok) in a_rem.iter().enumerate() {
+            if let Some(&entry_idx) = tok_map.get(tok.text) {
+                if entry_idx != NO_ENTRY {
+                    row_slots[i] = entry_idx as u32;
+                    matched_rows += 1;
+                }
+            }
+        }
+    } else {
+        for tok in b_rem {
+            tok_map.entry(tok.text).or_insert(NO_ENTRY);
+        }
+        for (i, tok) in a_rem.iter().enumerate() {
+            let Some(slot) = tok_map.get_mut(tok.text) else {
+                continue;
+            };
+            if *slot == NO_ENTRY {
+                let idx = entries.len();
+                entries.push(MatchBits::Single(0, 0));
+                *slot = idx;
+            }
+            row_slots[i] = *slot as u32;
+            matched_rows += 1;
+        }
+        if matched_rows > 0 {
+            for (j, tok) in b_rem.iter().enumerate() {
+                if let Some(&entry_idx) = tok_map.get(tok.text) {
+                    if entry_idx != NO_ENTRY {
+                        let k = rm - 1 - j;
+                        record_match_bit(
+                            &mut entries[entry_idx],
+                            k >> 6,
+                            1u64 << (k & 63),
+                            words,
+                            &mut multi_words,
+                        );
+                    }
+                }
+            }
         }
     }
-    while i < n {
-        ops.push(Op::Delete(i));
+
+    if matched_rows == 0 {
+        for i in 0..rn {
+            ops.push(Op::Delete(p + i));
+        }
+        for j in 0..rm {
+            ops.push(Op::Insert(p + j));
+        }
+        return ops;
+    }
+
+    // Horizontal step bits `s` (`dp[i+1][j] - dp[i+1][j+1]`) and vertical step bits `v_bits`
+    // (`dp[i][j] - dp[i+1][j]`). When `a_rem[i]` is absent from `b_rem`, `dp[i][j] == dp[i+1][j]`
+    // so `s` is unchanged and traceback always deletes `a_rem[i]`.
+    let mut s = vec![0u64; words];
+    let mut v_bits = vec![0u64; matched_rows * words];
+    let mut next_slot = 0usize;
+    for i in (0..rn).rev() {
+        let entry_idx = row_slots[i];
+        if entry_idx == NO_ROW {
+            continue;
+        }
+        let slot = next_slot;
+        next_slot += words;
+        row_slots[i] = slot as u32;
+        let v_row = &mut v_bits[slot..slot + words];
+        let mut shift_carry = 1u64;
+        let mut borrow = false;
+        match &entries[entry_idx as usize] {
+            MatchBits::Single(mw, mm) => {
+                let (mw, mm) = (*mw, *mm);
+                for w in 0..words {
+                    let sw = s[w];
+                    let x = if w == mw { sw | mm } else { sw };
+                    let shifted = (sw << 1) | shift_carry;
+                    shift_carry = sw >> 63;
+                    let (d1, b1) = x.overflowing_sub(shifted);
+                    let (d2, b2) = d1.overflowing_sub(borrow as u64);
+                    borrow = b1 || b2;
+                    s[w] = x & !d2;
+                    v_row[w] = !sw & (x | !d2);
+                }
+            }
+            MatchBits::Multi(off) => {
+                let m_row = &multi_words[*off..*off + words];
+                for w in 0..words {
+                    let sw = s[w];
+                    let x = sw | m_row[w];
+                    let shifted = (sw << 1) | shift_carry;
+                    shift_carry = sw >> 63;
+                    let (d1, b1) = x.overflowing_sub(shifted);
+                    let (d2, b2) = d1.overflowing_sub(borrow as u64);
+                    borrow = b1 || b2;
+                    s[w] = x & !d2;
+                    v_row[w] = !sw & (x | !d2);
+                }
+            }
+        }
+    }
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < rn && j < rm {
+        if a_rem[i].text == b_rem[j].text {
+            ops.push(Op::Equal(p + i, p + j));
+            i += 1;
+            j += 1;
+        } else {
+            let slot = row_slots[i];
+            let delete = if slot == NO_ROW {
+                true
+            } else {
+                let k = rm - 1 - j;
+                (v_bits[slot as usize + (k >> 6)] & (1u64 << (k & 63))) == 0
+            };
+            if delete {
+                ops.push(Op::Delete(p + i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(p + j));
+                j += 1;
+            }
+        }
+    }
+    while i < rn {
+        ops.push(Op::Delete(p + i));
         i += 1;
     }
-    while j < m {
-        ops.push(Op::Insert(j));
+    while j < rm {
+        ops.push(Op::Insert(p + j));
         j += 1;
     }
     ops
@@ -966,8 +1422,8 @@ pub fn validate_rewrite(
                 } else {
                     rewrite_start
                 };
-                let rendered_text: String = deleted.iter().map(|i| a[*i].text.as_str()).collect();
-                let rewrite_text: String = inserted.iter().map(|j| b[*j].text.as_str()).collect();
+                let rendered_text: String = deleted.iter().map(|i| a[*i].text).collect();
+                let rewrite_text: String = inserted.iter().map(|j| b[*j].text).collect();
                 hunks.push(DiffHunk {
                     id: hunks.len(),
                     rendered_start,
@@ -1600,5 +2056,429 @@ mod tests {
         let expected_refs: Vec<&Vec<HunkFlag>> = expected_flags.iter().collect();
         assert_eq!(actual_flags, expected_refs);
         assert!(review.hunks[0].flags.len() > FLAG_INDEX_THRESHOLD);
+    }
+
+    fn reference_diff_tokens(a: &[Token<'_>], b: &[Token<'_>]) -> Vec<Op> {
+        let n = a.len();
+        let m = b.len();
+        if (n + 1).saturating_mul(m + 1) > 4_000_000 {
+            let mut ops = Vec::with_capacity(n + m);
+            for i in 0..n {
+                ops.push(Op::Delete(i));
+            }
+            for j in 0..m {
+                ops.push(Op::Insert(j));
+            }
+            return ops;
+        }
+        let width = m + 1;
+        let mut dp = vec![0u32; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * width + j] = if a[i].text == b[j].text {
+                    dp[(i + 1) * width + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * width + j].max(dp[i * width + (j + 1)])
+                };
+            }
+        }
+        let mut ops = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if a[i].text == b[j].text {
+                ops.push(Op::Equal(i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * width + j] >= dp[i * width + (j + 1)] {
+                ops.push(Op::Delete(i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(j));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(Op::Delete(i));
+            i += 1;
+        }
+        while j < m {
+            ops.push(Op::Insert(j));
+            j += 1;
+        }
+        ops
+    }
+
+    fn reference_script_drop_violations(
+        rendered: &str,
+        rewrite: &str,
+        rendered_values: &[ValueSpan],
+        rewrite_values: &[ValueSpan],
+        script: &str,
+        language: &str,
+        is_target: fn(char) -> bool,
+    ) -> Vec<ScriptViolation> {
+        let mut out = Vec::new();
+        let rendered_words = script_words(rendered, rendered_values, is_target);
+        if rendered_words.is_empty() {
+            return out;
+        }
+        let mut rewrite_words = script_words(rewrite, rewrite_values, is_target);
+        let rewrite_native_count = rewrite_words.len();
+        for (word, start, end) in rendered_words {
+            if let Some(pos) = rewrite_words.iter().position(|(candidate, _, _)| candidate == &word) {
+                rewrite_words.remove(pos);
+            } else {
+                let message = if rewrite_native_count == 0 {
+                    format!("{language} script was removed from a native {language} draft.")
+                } else {
+                    format!("Native {language} text was removed or rewritten (partial script drop): \"{word}\".")
+                };
+                out.push(ScriptViolation {
+                    script: script.to_string(),
+                    message,
+                    rendered_range: Some([start, end]),
+                    rewrite_range: [0, rewrite.len()],
+                });
+            }
+        }
+        out
+    }
+
+    fn toks<'a>(strs: &[&'a str]) -> Vec<Token<'a>> {
+        strs.iter()
+            .enumerate()
+            .map(|(i, s)| Token { text: s, start: i, end: i + s.len() })
+            .collect()
+    }
+
+    #[test]
+    fn bit_parallel_diff_matches_reference_on_edge_cases() {
+        let cases: Vec<(Vec<&str>, Vec<&str>)> = vec![
+            (vec![], vec![]),
+            (vec!["a"], vec![]),
+            (vec![], vec!["a"]),
+            (vec!["a"], vec!["a"]),
+            (vec!["a"], vec!["b"]),
+            (vec!["x", "x"], vec!["x"]),
+            (vec!["x"], vec!["x", "x"]),
+            (vec!["y", "x", "x"], vec!["x"]),
+            (vec!["a", "b"], vec!["b", "a"]),
+            (vec!["a", "b", "c", "b"], vec!["a", "b"]),
+            (vec!["w75", "w76", "w77"], vec!["w76", "w76", "w77"]),
+            (vec!["p", "a", "b", "c"], vec!["p", "x", "y", "z"]),
+            (vec!["p", "a"], vec!["p", "x", "a", "y"]),
+            (vec!["p", "x", "a", "y"], vec!["p", "a"]),
+            (vec!["a", "b", "c"], vec!["d", "e", "f"]),
+            (vec!["a"; 70], vec!["a"; 35]),
+            (vec!["a"; 64], vec!["b"; 64]),
+            (vec!["a"; 128], {
+                let mut v = vec!["a"; 128];
+                v[63] = "b";
+                v[64] = "c";
+                v[127] = "d";
+                v
+            }),
+        ];
+        for (a, b) in cases {
+            let ta = toks(&a);
+            let tb = toks(&b);
+            assert_eq!(diff_tokens(&ta, &tb), reference_diff_tokens(&ta, &tb), "a={a:?} b={b:?}");
+        }
+
+        // Cross multi-word 64-bit boundaries cleanly.
+        let alpha: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+        for len in [63usize, 64, 65, 127, 128, 129, 191, 192, 193] {
+            let a: Vec<&str> = (0..len).map(|i| alpha[(i * 7 + 3) % alpha.len()]).collect();
+            let b: Vec<&str> = (0..len)
+                .map(|i| if i % 11 == 0 { "z" } else { alpha[(i * 5 + 1) % alpha.len()] })
+                .collect();
+            let ta = toks(&a);
+            let tb = toks(&b);
+            assert_eq!(diff_tokens(&ta, &tb), reference_diff_tokens(&ta, &tb), "len={len}");
+        }
+
+        // Exact fallback guard boundary: 2000 * 2000 == 4_000_000 runs LCS, 2001 * 2000 falls back.
+        let big_a = vec![Token { text: "a", start: 0, end: 1 }; 2000];
+        let big_b = vec![Token { text: "b", start: 0, end: 1 }; 1999];
+        let ops_in = diff_tokens(&big_a, &big_b);
+        assert_eq!(ops_in.len(), 3999);
+        let over_a = vec![Token { text: "a", start: 0, end: 1 }; 2000];
+        let over_b = vec![Token { text: "a", start: 0, end: 1 }; 2000];
+        let ops_over = diff_tokens(&over_a, &over_b);
+        assert_eq!(ops_over.len(), 4000);
+        assert!(matches!(ops_over[0], Op::Delete(0)));
+        assert!(matches!(ops_over[2000], Op::Insert(0)));
+    }
+
+    #[test]
+    fn bit_parallel_diff_fuzzes_identically_to_reference() {
+        let vocab: Vec<String> = (0..80).map(|i| format!("t{i}")).collect();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..2000usize {
+            let alpha_len = match case % 6 {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                3 => 5,
+                4 => 12,
+                _ => vocab.len(),
+            };
+            let n = if case % 10 == 0 {
+                (next() as usize) % 210
+            } else {
+                (next() as usize) % 85
+            };
+            let m = if case % 10 == 0 {
+                (next() as usize) % 210
+            } else {
+                (next() as usize) % 85
+            };
+            let a: Vec<Token<'_>> = (0..n)
+                .map(|i| {
+                    let s = vocab[(next() as usize) % alpha_len].as_str();
+                    Token { text: s, start: i, end: i + s.len() }
+                })
+                .collect();
+            let b: Vec<Token<'_>> = if case % 4 == 0 && n > 0 {
+                // Mutate a copy of `a` to stress shared prefixes, runs, and repeated tokens.
+                let mut mutated: Vec<Token<'_>> = a.iter().copied().take(m.min(n)).collect();
+                for t in &mut mutated {
+                    if (next() & 7) == 0 {
+                        let s = vocab[(next() as usize) % alpha_len].as_str();
+                        t.text = s;
+                    }
+                }
+                while mutated.len() < m {
+                    let s = vocab[(next() as usize) % alpha_len].as_str();
+                    mutated.push(Token { text: s, start: 0, end: s.len() });
+                }
+                mutated
+            } else {
+                (0..m)
+                    .map(|j| {
+                        let s = vocab[(next() as usize) % alpha_len].as_str();
+                        Token { text: s, start: j, end: j + s.len() }
+                    })
+                    .collect()
+            };
+            assert_eq!(diff_tokens(&a, &b), reference_diff_tokens(&a, &b), "case={case}");
+        }
+    }
+
+    #[test]
+    fn native_script_drop_multiset_matches_reference() {
+        let terms = vec!["भाई".to_string(), "ಬೆಂಗಳೂರು".to_string()];
+        let cases = [
+            ("कल कल सुबह भाई https://example.com/कल", "कल सुबह ऑफिस भाई", "devanagari", "Hindi", is_devanagari_letter as fn(char) -> bool),
+            ("कल कल सुबह", "कल", "devanagari", "Hindi", is_devanagari_letter),
+            ("कल सुबह", "hello world", "devanagari", "Hindi", is_devanagari_letter),
+            ("hello", "कल सुबह", "devanagari", "Hindi", is_devanagari_letter),
+            ("ನಾಳೆ ನಾಳೆ ಸಭೆ ಬೆಂಗಳೂರು", "ನಾಳೆ ಸಭೆ ಬದಲಾವಣೆ ಬೆಂಗಳೂರು", "kannada", "Kannada", is_kannada_letter),
+            ("ನಾಳೆ ಬೆಳಗ್ಗೆ ಸಭೆ", "tomorrow morning", "kannada", "Kannada", is_kannada_letter),
+        ];
+        for (rendered, rewrite, script, lang, is_target) in cases {
+            let rv = extract_values(rendered, &terms);
+            let wv = extract_values(rewrite, &terms);
+            let mut got = Vec::new();
+            push_native_script_drop_violations(
+                rendered,
+                rewrite,
+                &rv,
+                &wv,
+                script,
+                lang,
+                is_target,
+                &mut got,
+            );
+            let expected = reference_script_drop_violations(
+                rendered, rewrite, &rv, &wv, script, lang, is_target,
+            );
+            assert_eq!(got, expected, "rendered={rendered:?} rewrite={rewrite:?}");
+        }
+    }
+
+    fn reference_extract_values(text: &str, protected_terms: &[String]) -> Vec<ValueSpan> {
+        let mut all: Vec<ValueSpan> = Vec::new();
+        push_matches(text, &URL_RE, ValueCategory::Url, &mut all, true);
+        push_matches(text, &EMAIL_RE, ValueCategory::Email, &mut all, false);
+        push_matches(text, &SNAKE_RE, ValueCategory::Identifier, &mut all, false);
+        push_matches(text, &ALNUM_RE, ValueCategory::Identifier, &mut all, false);
+        push_matches(text, &VERSION_RE, ValueCategory::Identifier, &mut all, false);
+        push_matches(text, &DATETIME_RE, ValueCategory::DateTime, &mut all, false);
+        push_matches(text, &NUMBER_RE, ValueCategory::Number, &mut all, false);
+        push_term_matches(text, protected_terms, &mut all);
+        push_name_matches(text, &mut all);
+        all.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then(a.category.priority().cmp(&b.category.priority()))
+                .then(b.end.cmp(&a.end))
+        });
+        let mut selected: Vec<ValueSpan> = Vec::new();
+        let mut last_end = 0usize;
+        for cand in all {
+            if cand.start < last_end {
+                continue;
+            }
+            last_end = cand.end;
+            selected.push(cand);
+        }
+        selected
+    }
+
+    #[test]
+    fn guarded_extract_values_matches_reference() {
+        let terms = vec!["परियोजना".to_string(), "Afterquill".to_string(), "ಬೆಂಗಳೂರು".to_string()];
+        let cases = [
+            "",
+            "plain lowercase text with no triggers at all",
+            "भाई कल सुबह परियोजना की समीक्षा है",
+            "ನಾಳೆ ಬೆಂಗಳೂರು ಸಭೆ ಇದೆ",
+            "http\u{017F}://example.com/a and www.example.org.",
+            "२०२६ और ₹१२३.४५ और २०२६-१२-२७ और १०:३० AM",
+            "email dev_1@example.com about user_id AQ42 v1.2.3-rc1 for Afterquill and Alice",
+            "10:30 -> 10.30 at 2026/12/28",
+            "only_snake_case",
+            "onlyUppercase A",
+            "just digits 999 and 0%",
+            "AM PM Alice Bob",
+        ];
+        for text in cases {
+            assert_eq!(
+                extract_values(text, &terms),
+                reference_extract_values(text, &terms),
+                "text={text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_indic_alnum_is_subset_of_unicode_alphanumeric() {
+        for c in '\u{0000}'..=char::MAX {
+            if is_fast_indic_alnum(c) {
+                assert!(c.is_alphanumeric(), "U+{:04X} is not alphanumeric", c as u32);
+            }
+        }
+        // Check exact equivalence of is_word_char against the original order on Indic blocks.
+        for cp in (0x0900u32..=0x097F)
+            .chain(0x1CD0..=0x1CFF)
+            .chain(0x0C80..=0x0CFF)
+        {
+            let c = char::from_u32(cp).unwrap();
+            let expected = c.is_alphanumeric()
+                || c == '_'
+                || c == '\''
+                || c == '\u{2019}'
+                || is_devanagari_mark(c)
+                || is_kannada_mark(c)
+                || is_other_native_mark(c)
+                || matches!(c as u32, 0x0300..=0x036F);
+            assert_eq!(is_word_char(c), expected, "U+{cp:04X}");
+        }
+    }
+
+    #[test]
+    fn skewed_diff_matches_reference_across_widths_and_directions() {
+        let vocab: Vec<String> = (0..300).map(|i| format!("w{i}")).collect();
+        // Forward skew (rn <= rm): cover all SmallVRows widths and multi-word boundaries.
+        for rn in [2usize, 3, 5, 12] {
+            for rm in [7usize, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 257, 513] {
+                if (rn + 1) * (rm + 1) > 4_000_000 {
+                    continue;
+                }
+                // Case 1: b repeats many tokens absent from a.
+                let a_disjoint: Vec<&str> = (0..rn).map(|i| if i == 0 { "aa" } else { "bb" }).collect();
+                let b_rep: Vec<&str> = (0..rm)
+                    .map(|j| if j % 2 == 1 { " " } else { vocab[(j / 2) % 80].as_str() })
+                    .collect();
+                let ta = toks(&a_disjoint);
+                let tb = toks(&b_rep);
+                assert_eq!(diff_tokens(&ta, &tb), reference_diff_tokens(&ta, &tb), "disjoint rn={rn} rm={rm}");
+
+                // Case 2: a shares repeated tokens spanning multiple 64-bit words in b.
+                let a_shared: Vec<&str> = (0..rn)
+                    .map(|i| if i % 2 == 0 { " " } else { vocab[(i * 3) % 10].as_str() })
+                    .collect();
+                let ta2 = toks(&a_shared);
+                assert_eq!(diff_tokens(&ta2, &tb), reference_diff_tokens(&ta2, &tb), "shared rn={rn} rm={rm}");
+            }
+        }
+
+        // Reverse skew (rn > rm): exercise U8/U16/U32/U64 SmallVRows and multi-word Branch B.
+        for rm in [2usize, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 66] {
+            for rn in [rm + 1, 64, 65, 128, 257, 513] {
+                if rn <= rm || (rn + 1) * (rm + 1) > 4_000_000 {
+                    continue;
+                }
+                let b_vals: Vec<&str> = (0..rm).map(|j| vocab[j % 12].as_str()).collect();
+                let a_all_match: Vec<&str> = (0..rn).map(|i| vocab[i % rm.min(12)].as_str()).collect();
+                let a_tail_unmatched: Vec<&str> = (0..rn)
+                    .map(|i| if i * 2 < rn { vocab[i % rm.min(12)].as_str() } else { "zz" })
+                    .collect();
+                let a_disjoint: Vec<&str> = (0..rn).map(|_| "zz").collect();
+                let tb = toks(&b_vals);
+                assert_eq!(diff_tokens(&toks(&a_all_match), &tb), reference_diff_tokens(&toks(&a_all_match), &tb), "rev all rn={rn} rm={rm}");
+                assert_eq!(diff_tokens(&toks(&a_tail_unmatched), &tb), reference_diff_tokens(&toks(&a_tail_unmatched), &tb), "rev tail rn={rn} rm={rm}");
+                assert_eq!(diff_tokens(&toks(&a_disjoint), &tb), reference_diff_tokens(&toks(&a_disjoint), &tb), "rev disj rn={rn} rm={rm}");
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_large_inputs_exact_ops_without_unmatched_mask_allocation() {
+        // Reviewer reproducer shape: rn=2, rm=99_999 with 25k distinct words repeated twice
+        // separated by spaces (passes the 4M cell guard).
+        let words: Vec<String> = (0..25_000).map(|i| format!("u{i}")).collect();
+        let mut b: Vec<Token<'_>> = Vec::with_capacity(99_999);
+        for pass in 0..2 {
+            for w in &words {
+                if !b.is_empty() {
+                    b.push(Token { text: " ", start: 0, end: 1 });
+                }
+                b.push(Token { text: w.as_str(), start: pass, end: pass + w.len() });
+            }
+        }
+        assert_eq!(b.len(), 99_999);
+
+        let a_disjoint = [
+            Token { text: "only_a0", start: 0, end: 7 },
+            Token { text: "only_a1", start: 8, end: 15 },
+        ];
+        let ops_disj = diff_tokens(&a_disjoint, &b);
+        assert_eq!(ops_disj.len(), 2 + b.len());
+        assert_eq!(&ops_disj[..3], &[Op::Delete(0), Op::Delete(1), Op::Insert(0)]);
+        assert_eq!(ops_disj.last().copied(), Some(Op::Insert(b.len() - 1)));
+
+        let a_shared = [
+            Token { text: " ", start: 0, end: 1 },
+            Token { text: "u0", start: 1, end: 3 },
+        ];
+        let ops_shared = diff_tokens(&a_shared, &b);
+        // Optimal LCS matches " " at b[1] and the second "u0" at b[50_000].
+        assert_eq!(ops_shared.len(), b.len());
+        assert_eq!(&ops_shared[..3], &[Op::Insert(0), Op::Equal(0, 1), Op::Insert(2)]);
+        assert_eq!(ops_shared[50_000], Op::Equal(1, 50_000));
+        assert_eq!(ops_shared.last().copied(), Some(Op::Insert(b.len() - 1)));
+
+        // Reverse skew: rn=100_000, rm=2 (all matching, leading mismatch so prefix trim is 0).
+        let a_rev: Vec<Token<'_>> = (0..100_000)
+            .map(|i| Token { text: "a", start: i, end: i + 1 })
+            .collect();
+        let b_rev = [
+            Token { text: "b", start: 0, end: 1 },
+            Token { text: "a", start: 1, end: 2 },
+        ];
+        let ops_rev = diff_tokens(&a_rev, &b_rev);
+        assert_eq!(ops_rev.len(), 100_001);
+        assert_eq!(ops_rev[0], Op::Delete(0));
+        assert_eq!(ops_rev[99_998], Op::Delete(99_998));
+        assert_eq!(ops_rev[99_999], Op::Insert(0));
+        assert_eq!(ops_rev[100_000], Op::Equal(99_999, 1));
     }
 }
