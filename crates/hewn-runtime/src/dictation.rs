@@ -238,7 +238,9 @@ struct Speech<'a> {
 
 impl<'a> Speech<'a> {
     fn new(workers: &'a DictationWorkers<'a>, wav: &'a Path) -> Self {
-        let recording = Recording::open(wav);
+        // `self.run` passes `wav` to the speech worker by path, so streaming avoids buffering the
+        // full PCM payload in RAM while still pinning the opened inode against unlink/rename.
+        let recording = Recording::open_streaming(wav);
         let standard = standard_speech_model(workers.paths);
         let limit = SPEECH_TIMEOUT + recording.as_ref().map(Recording::duration).unwrap_or_default();
         let fallback_time = if standard.is_some() { limit / FALLBACK_SHARE } else { Duration::ZERO };
