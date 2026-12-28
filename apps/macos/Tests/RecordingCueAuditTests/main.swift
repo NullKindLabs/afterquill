@@ -66,7 +66,7 @@ private func runCueWaveAuditTests() {
         if i == frameCount - 1 { lastSample = raw }
     }
     let peakNormalized = Double(maxAbs) / Double(Int16.max)
-    // RecordingCue.playerVolume is 0.85 (copied from source constant; simulated, not AVAudioPlayer runtime).
+    // SystemRecordingCuePlayer.volume is 0.85 (copied from source constant; simulated, not AVAudioPlayer runtime).
     let effectivePeakWithPlayerVolume = peakNormalized * 0.85
 
     Tally.expect(peakNormalized > 0.22 && peakNormalized <= 0.24, "raw WAV peak normalized near 0.23 (~-12.8 dBFS)")
@@ -184,8 +184,118 @@ private func runSimulatedCueGateTests() {
     )
 }
 
+/// Stands in for the audio player. It never touches audio hardware, and a test can hold it in
+/// `playFromStart()` the way a sleeping Bluetooth output does.
+private final class FakeCuePlayer: RecordingCuePlayer, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    private var sawMainThread = false
+    let playEntered = DispatchSemaphore(value: 0)
+    let playMayReturn = DispatchSemaphore(value: 0)
+    let blocksPlay: Bool
+
+    init(blocksPlay: Bool = false) { self.blocksPlay = blocksPlay }
+
+    var calls: [String] { lock.lock(); defer { lock.unlock() }; return recorded }
+    var touchedMainThread: Bool { lock.lock(); defer { lock.unlock() }; return sawMainThread }
+
+    private func record(_ call: String) {
+        lock.lock()
+        recorded.append(call)
+        if Thread.isMainThread { sawMainThread = true }
+        lock.unlock()
+    }
+
+    func prepare() { record("prepare") }
+    func stopAndRewind() { record("stop") }
+    func playFromStart() {
+        record("play")
+        if blocksPlay {
+            playEntered.signal()
+            _ = playMayReturn.wait(timeout: .now() + 5)
+        }
+    }
+}
+
+private final class FakeClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval = 100
+    func now() -> TimeInterval { lock.lock(); defer { lock.unlock() }; return value }
+    func advance(_ seconds: TimeInterval) { lock.lock(); value += seconds; lock.unlock() }
+}
+
+@MainActor
+private func runCueIsolationTests() {
+    func makeCue(_ player: FakeCuePlayer) -> (RecordingCue, DispatchQueue, FakeClock) {
+        let queue = DispatchQueue(label: "cue-test")
+        let clock = FakeClock()
+        return (RecordingCue(queue: queue, now: { clock.now() }, makePlayer: { player }), queue, clock)
+    }
+
+    do {
+        let player = FakeCuePlayer()
+        let (cue, queue, _) = makeCue(player)
+        cue.stop()
+        queue.sync {}
+        Tally.expect(player.calls == ["prepare"], "cue is prepared ahead and an idle stop does not reopen the output")
+        cue.play()
+        queue.sync {}
+        cue.stop()
+        queue.sync {}
+        Tally.expect(player.calls == ["prepare", "play", "stop", "prepare"], "a ready output plays once and is prepared again after stop")
+    }
+
+    do {
+        let player = FakeCuePlayer(blocksPlay: true)
+        let (cue, queue, _) = makeCue(player)
+        cue.play()
+        Tally.expect(player.playEntered.wait(timeout: .now() + 5) == .success, "play reaches the output while the caller continues")
+        // The output is still blocked here. These calls run on main and must return anyway.
+        cue.stop()
+        cue.play()
+        cue.stop()
+        Tally.expect(player.calls == ["prepare", "play"], "play and stop return on main while the output is blocked")
+        player.playMayReturn.signal()
+        queue.sync {}
+        Tally.expect(
+            player.calls == ["prepare", "play", "stop", "prepare"],
+            "a cancel during a blocked play silences it, and the cancelled second play never starts"
+        )
+        Tally.expect(!player.touchedMainThread, "no player call runs on the main thread")
+    }
+
+    do {
+        let player = FakeCuePlayer()
+        let (cue, queue, _) = makeCue(player)
+        queue.sync {}
+        queue.suspend()
+        cue.play()
+        cue.stop()
+        cue.play()
+        queue.resume()
+        queue.sync {}
+        Tally.expect(player.calls == ["prepare", "play"], "a new session plays its own cue once after a cancelled one")
+    }
+
+    do {
+        let player = FakeCuePlayer()
+        let (cue, queue, clock) = makeCue(player)
+        queue.sync {}
+        queue.suspend()
+        cue.play()
+        clock.advance(RecordingCue.maximumQueueDelay + 0.01)
+        queue.resume()
+        queue.sync {}
+        Tally.expect(player.calls == ["prepare"], "a cue that waited too long is dropped instead of landing in speech")
+        cue.play()
+        queue.sync {}
+        Tally.expect(player.calls == ["prepare", "play"], "the next cue still plays after a dropped one")
+    }
+}
+
 runCueWaveAuditTests()
 runSimulatedCueGateTests()
+runCueIsolationTests()
 
 print("\nRecordingCueAuditTests: \(Tally.passed) passed, \(Tally.failed) failed")
 if Tally.failed > 0 {

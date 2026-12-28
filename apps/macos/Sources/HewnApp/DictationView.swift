@@ -19,8 +19,8 @@ struct DictationView: View {
     @AppStorage(PromptButtonPreference.enabledKey) private var promptEnabled = PromptButtonPreference.defaultEnabled
     @AppStorage("hewn.recordingStartSound") private var recordingStartSound = true
     @AppStorage(AudioInputDevices.defaultsKey) private var preferredMicrophoneUID = ""
-    @State private var inputDevices: [AudioInputDevice] = []
-    @State private var bluetoothDefaultMic = false
+    private var inputDevices: [AudioInputDevice] { inputSnapshot?.devices ?? [] }
+    @State private var inputSnapshot: AudioInputDeviceSnapshot?
     @State private var microphoneDiscovery = MicrophoneDiscoveryState()
     @State private var settingsPresentation = DictationSettingsPresentationState()
     @FocusState private var focusedControl: DictationHomeFocus?
@@ -207,7 +207,9 @@ struct DictationView: View {
             preferredUID: preferredMicrophoneUID,
             devices: microphoneSummaryItems,
             devicesLoaded: microphoneDiscovery.hasResult,
-            bluetoothDefaultMic: bluetoothDefaultMic,
+            bluetoothDefaultMic: inputSnapshot?.bluetoothDefaultMic ?? false,
+            defaultLabel: inputSnapshot?.defaultInput?.displayLabel,
+            replacementLabel: inputSnapshot?.standIn?.displayLabel,
             avoidsBluetoothMicrophone: state.appSettings.avoidBluetoothMicrophone
         )
     }
@@ -227,8 +229,7 @@ struct DictationView: View {
             case .stale:
                 return
             case .accepted(let nextGeneration):
-                inputDevices = snapshot.devices
-                bluetoothDefaultMic = snapshot.bluetoothDefaultMic
+                inputSnapshot = snapshot
                 if let nextGeneration {
                     discoverInputDevices(generation: nextGeneration)
                 }

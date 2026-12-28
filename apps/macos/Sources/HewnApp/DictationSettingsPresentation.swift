@@ -102,6 +102,8 @@ enum DictationSettingsSummary {
         devices: [DictationMicrophoneSummaryItem],
         devicesLoaded: Bool,
         bluetoothDefaultMic: Bool,
+        defaultLabel: String? = nil,
+        replacementLabel: String? = nil,
         avoidsBluetoothMicrophone: Bool = true
     ) -> String {
         if !preferredUID.isEmpty {
@@ -118,6 +120,12 @@ enum DictationSettingsSummary {
         }
         if devices.isEmpty {
             return "No input microphones were found. Connect one to choose it here."
+        }
+        if let defaultLabel {
+            if bluetoothDefaultMic && avoidsBluetoothMicrophone, let replacementLabel {
+                return "Afterquill will try \(replacementLabel) first. Select \(defaultLabel) to use its microphone."
+            }
+            return "System default currently selects \(defaultLabel)."
         }
         if bluetoothDefaultMic && avoidsBluetoothMicrophone {
             return "Bluetooth is your current system microphone. Afterquill records from another microphone when one is available. To use Bluetooth, pin it here."
