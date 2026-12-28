@@ -109,3 +109,9 @@ test("release notes only expand the version and the checksums", () => {
     .replace("$(cat release/SHA256SUMS.txt)", "");
   assert.deepEqual(rest.split("\n").filter((line) => /[`$]/.test(line)), []);
 });
+
+test("release workflow never replaces published assets", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(workflow, /gh release (?:upload|edit|delete)|--clobber/);
+  assert.match(workflow, /gh release create "\$TAG" release\/\* --verify-tag/);
+});

@@ -78,6 +78,8 @@ Deploying the Worker is an external admin step; this repository documents and te
 
 ## Admin setup
 
+Before enabling Sparkle, test an upgrade between two packaged builds on a Mac with microphone and Accessibility access enabled. An ad-hoc signature can change the app identity across builds. Warn alpha users in the release notes that they may need to grant access again in System Settings → Privacy & Security. Use a consistent Developer ID signing identity for permission continuity.
+
 Repository admins configure public keys as **GitHub Actions repository variables** and private keys as **repository secrets**:
 
 | GitHub setting | Kind | Purpose |

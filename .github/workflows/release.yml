@@ -397,7 +397,7 @@ jobs:
           AFTERQUILL_TAURI_PUBLIC_KEY: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY }}
         run: node scripts/verify-update-metadata.mjs --dir release --version "$VERSION" --tag "$TAG"
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release once per tag
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -413,9 +413,9 @@ jobs:
             cat release/SHA256SUMS.txt
             printf '```\n'
           } > notes.md
+          # Never replace binaries under an existing signed feed, even on a keyless rerun.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Afterquill v${VERSION}" --notes-file notes.md $prerelease_flag
-          else
-            gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --title "Afterquill v${VERSION}" --notes-file notes.md $prerelease_flag
+            echo "::error::Release $TAG already exists. Publish a new version instead."
+            exit 1
           fi
+          gh release create "$TAG" release/* --verify-tag --repo "$GITHUB_REPOSITORY" --title "Afterquill v${VERSION}" --notes-file notes.md $prerelease_flag
