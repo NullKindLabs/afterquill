@@ -163,6 +163,8 @@ struct DictationView: View {
                         hairline
                         settingsRow(bluetoothMicrophoneRow)
                         hairline
+                        settingsRow(HesitationSettings(state: state))
+                        hairline
                         settingsRow(rewritesRow)
                         hairline
                         settingsRow(copyToClipboardRow)

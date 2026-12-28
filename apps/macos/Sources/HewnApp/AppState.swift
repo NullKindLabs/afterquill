@@ -1130,7 +1130,9 @@ final class AppState: ObservableObject {
             hiScriptOverridden: false,
             knScriptOverridden: false,
             outputMode: activePreferences.outputMode,
-            outputModeOverridden: false
+            outputModeOverridden: false,
+            removeHesitations: appSettings.removeHesitations,
+            hesitationWords: appSettings.hesitationWords
         )
         // Capture one immutable preference snapshot and derived speech task for the whole
         // session. Changing settings mid-recording only applies to the next session.
@@ -1436,6 +1438,10 @@ final class AppState: ObservableObject {
                     // A failed translation is a plain transcript, and must be rendered as one.
                     var renderPrefs = prefs
                     if transcription.translationError != nil { renderPrefs.outputMode = .plain }
+                    // Keep partial results intact so a missing-words warning always reaches Review.
+                    if transcription.reviewReason != nil || transcription.translationError != nil {
+                        renderPrefs.removeHesitations = false
+                    }
                     var renderResult = try bridge.render(
                         text: transcription.text,
                         detectedLanguage: transcription.detectedLanguage,
@@ -1506,9 +1512,17 @@ final class AppState: ObservableObject {
                 if transcription.translationError != nil {
                     self.activeSession?.preferences.outputMode = .plain
                 }
+                if transcription.reviewReason != nil || transcription.translationError != nil {
+                    self.activeSession?.preferences.removeHesitations = false
+                }
                 self.activeSession?.detectedLanguage = transcription.detectedLanguage
                 self.activeSession?.elapsedMs = transcription.elapsedMs
                 self.activeSession?.renderResult = renderResult
+                if self.activeSession?.finishIfOnlyHesitations() == true {
+                    finishLatency(outcome: "empty", confirmationAt: ProcessInfo.processInfo.systemUptime)
+                    self.refreshIndicatorVisibility()
+                    return
+                }
 
                 let clipboardPolicy = self.clipboardPolicy
                 let route = decideDeliveryRoute(
@@ -2105,7 +2119,13 @@ final class AppState: ObservableObject {
             let aboutDictation = session.renderResult?.warnings.filter { dictationWarningCodes.contains($0.code) } ?? []
             session.renderResult = result
             session.renderResult?.warnings.insert(contentsOf: aboutDictation, at: 0)
+            if session.finishIfOnlyHesitations() {
+                activeSession = session
+                refreshIndicatorVisibility()
+                return
+            }
             session.rewriteReview = nil
+            session.rewriteRunning = false
             session.acceptedHunkIds = []
             activeSession = session
         } catch {
@@ -2125,30 +2145,31 @@ final class AppState: ObservableObject {
 
     func requestRewriteForSession() {
         guard let session = activeSession,
-              let rendered = session.renderResult?.renderedText else { return }
+              let rendered = session.renderResult?.renderedText,
+              !rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         Task.detached { [weak self] in
             await self?.runRewrite(sessionId: session.id, renderedText: rendered, prefs: session.preferences)
         }
     }
 
     private func runRewrite(sessionId: String, renderedText: String, prefs: ResolvedPreferences) async {
-        guard let bridge else { return }
-        await MainActor.run {
-            guard self.currentSessionId == sessionId else { return }
-            self.activeSession?.rewriteRunning = true
-            self.activeSession?.rewriteError = nil
-        }
+        guard let bridge, currentSessionId == sessionId,
+              activeSession?.renderResult?.renderedText == renderedText else { return }
+        activeSession?.rewriteRunning = true
+        activeSession?.rewriteError = nil
         do {
             let review = try bridge.rewriteText(renderedText: renderedText, preferences: prefs)
             await MainActor.run {
-                guard self.currentSessionId == sessionId else { return }
+                guard self.currentSessionId == sessionId,
+                      self.activeSession?.renderResult?.renderedText == renderedText else { return }
                 self.activeSession?.rewriteReview = review
                 self.activeSession?.acceptedHunkIds = Set(review.hunks.map(\.id))
                 self.activeSession?.rewriteRunning = false
             }
         } catch {
             await MainActor.run {
-                guard self.currentSessionId == sessionId else { return }
+                guard self.currentSessionId == sessionId,
+                      self.activeSession?.renderResult?.renderedText == renderedText else { return }
                 self.activeSession?.rewriteRunning = false
                 self.activeSession?.rewriteError = error.localizedDescription
             }

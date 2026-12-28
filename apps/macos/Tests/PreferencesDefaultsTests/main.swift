@@ -17,6 +17,29 @@ func expect(_ condition: @autoclosure () -> Bool, _ label: String, _ detail: Str
 let decoder = JSONDecoder()
 let encoder = JSONEncoder()
 
+do {
+    let legacy = try decoder.decode(AppSettings.self, from: Data("{}".utf8))
+    expect(!legacy.removeHesitations && legacy.hesitationWords.isEmpty, "legacy settings keep hesitation cleanup off")
+    var settings = AppSettings.default
+    expect(!settings.removeHesitations && settings.hesitationWords.isEmpty, "fresh profile leaves speech unchanged")
+    settings.removeHesitations = true
+    settings.hesitationWords = ["ah", "like"]
+    let encoded = try encoder.encode(settings)
+    let json = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+    expect(json["removeHesitations"] as? Bool == true && json["hesitationWords"] as? [String] == ["ah", "like"],
+           "settings use Rust JSON names")
+    let decoded = try decoder.decode(AppSettings.self, from: encoded)
+    expect(decoded == settings, "hesitation settings round trip")
+    expect(HesitationWords.addition("  OoH ", to: []) == "ooh", "trim and lowercase ASCII words")
+    for bad in ["a", "two words", "u.h", "um", "ERM", "ooh", "öoh", "a1", String(repeating: "x", count: 33)] {
+        expect(HesitationWords.addition(bad, to: ["ooh"]) == nil, "reject invalid or redundant word: \(bad)")
+    }
+    let longest = String(repeating: "a", count: 32)
+    expect(HesitationWords.addition(longest, to: []) == longest, "32 letters allowed")
+    let full = HesitationWords.suggestions + Array(repeating: "extra", count: HesitationWords.limit - HesitationWords.suggestions.count)
+    expect(HesitationWords.addition("like", to: full) == nil, "optional sounds count toward the 50 word limit")
+}
+
 // MARK: - 1. Make your prompts ambitious (afterquill.promptButton)
 
 do {

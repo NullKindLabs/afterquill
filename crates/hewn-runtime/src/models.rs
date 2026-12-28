@@ -280,8 +280,15 @@ pub fn dictation_model(
 pub fn dictation_preferences(
     paths: &HewnPaths,
     settings: &AppSettings,
-    resolved: ResolvedPreferences,
+    mut resolved: ResolvedPreferences,
 ) -> ResolvedPreferences {
+    // Snapshot once at shortcut press. Rendering and Review never reread settings.
+    resolved.remove_hesitations = settings.remove_hesitations;
+    if settings.remove_hesitations {
+        resolved.hesitation_words.clone_from(&settings.hesitation_words);
+    } else {
+        resolved.hesitation_words.clear();
+    }
     if parakeet_in_use(paths, settings).is_some() {
         resolved.english_only()
     } else {

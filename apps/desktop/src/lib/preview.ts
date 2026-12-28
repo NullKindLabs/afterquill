@@ -64,6 +64,8 @@ function defaultState(): PreviewState {
       accent: "graphite",
       onboardingComplete: false,
       rewriteEnabled: false,
+      removeHesitations: false,
+      hesitationWords: [],
       saveHistory: false,
       historyRetention: null,
       shortcut: "Option",
@@ -163,6 +165,8 @@ function resolvePrefs(over?: RenderOverrides | null): ResolvedPreferences {
   const effective = appId ? state.overrides.find((o) => o.appId === appId) : undefined;
   return {
     schemaVersion: 1,
+    removeHesitations: state.settings.removeHesitations,
+    hesitationWords: state.settings.removeHesitations ? [...state.settings.hesitationWords] : [],
     spokenLanguage: over?.spokenLanguage ?? effective?.spokenLanguage ?? p.spokenLanguage,
     hiScript: over?.hiScript ?? effective?.hiScript ?? p.hiScript,
     knScript: over?.knScript ?? effective?.knScript ?? p.knScript,

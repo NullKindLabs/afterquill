@@ -411,8 +411,17 @@ export default function Review({ boot, session, onSession, onClose, onOpenModels
         {cancelled && (
           <div className="inline-alert" role="status">
             <div className="alert-body">
-              <strong>This dictation was cancelled</strong>
-              <p>Nothing further will be inserted. Late transcription or rewrite results are ignored.</p>
+              {session.onlyHesitations ? (
+                <>
+                  <strong>Only hesitation sounds were heard</strong>
+                  <p>Nothing was inserted or copied.</p>
+                </>
+              ) : (
+                <>
+                  <strong>This dictation was cancelled</strong>
+                  <p>Nothing further will be inserted. Late transcription or rewrite results are ignored.</p>
+                </>
+              )}
             </div>
           </div>
         )}

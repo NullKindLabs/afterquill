@@ -673,8 +673,21 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
             } else {
                 Vec::new()
             };
+            // Only the joined speech result is eligible. Keep raw recognition for quality
+            // checks above and in the caller's session, including across Review re-renders.
+            let mut text = req.text;
+            if req.speech
+                && prefs.cleans_english_speech()
+                && task == SpeechTask::Transcribe
+                && !req.text_translated
+            {
+                let clean = hewn_core::hesitations::clean(&text, &prefs.hesitation_words, &terms);
+                if clean != text {
+                    text = clean.into_owned();
+                }
+            }
             let mut result = render_with_glossary(
-                req.text,
+                text,
                 prefs,
                 task,
                 req.detected_language,
@@ -1483,6 +1496,49 @@ mod tests {
         assert_eq!(flags(&handle), (true, true));
         hewn_cancel_ahead(std::ptr::null_mut());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hesitation_cleanup_uses_the_capture_snapshot_only_for_english_speech() {
+        use hewn_runtime::models::ModelSource;
+        let (handle, root) = temp_handle("hesitations", "whisper-small-q5_1", ModelSource::Curated);
+        let mut settings = AppSettings::default();
+        let resolve = || dispatch(&handle, "resolve_prefs", json!({})).unwrap();
+        assert_eq!(resolve()["removeHesitations"], false);
+        settings.remove_hesitations = true;
+        settings.hesitation_words = vec!["Ooh".into(), "ooh".into(), ".*".into()];
+        save_app_settings(&handle.paths, &settings).unwrap();
+        let mut snapshot = resolve();
+        assert_eq!(snapshot["hesitationWords"], json!(["ooh"]));
+        snapshot["spokenLanguage"] = json!("en");
+        snapshot["outputMode"] = json!("plain");
+        save_app_settings(&handle.paths, &AppSettings::default()).unwrap();
+        let raw = "Um, please uh send it.";
+        let args = json!({"speech": true, "text": raw, "preferences": snapshot});
+        let render = |args| dispatch(&handle, "render", args).unwrap();
+        assert_eq!(render(args.clone())["rendered"], "Please send it.");
+        for (input, expected) in [("Ooh, hello", "Hello"), ("Um... uh.", ""), ("5 um wide", "5 um wide")] {
+            let mut request = args.clone();
+            request["text"] = json!(input);
+            assert_eq!(render(request)["rendered"], expected);
+        }
+        for (key, value) in [
+            ("speech", json!(false)), ("spokenLanguage", json!("auto")),
+            ("spokenLanguage", json!("hi")), ("textTranslated", json!(true)),
+        ] {
+            let mut request = args.clone();
+            request[key] = value;
+            assert_eq!(render(request)["rendered"], raw);
+        }
+        for mode in ["hinglish", "translateToEnglish"] {
+            let mut request = args.clone();
+            request["preferences"]["outputMode"] = json!(mode);
+            assert_eq!(render(request)["rendered"], raw);
+        }
+        let mut disabled = args;
+        disabled["preferences"]["removeHesitations"] = json!(false);
+        assert_eq!(render(disabled)["rendered"], raw);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "macos")]

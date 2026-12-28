@@ -306,6 +306,8 @@ pub struct SessionView {
     pub target_captured: bool,
     pub preferences: Option<ResolvedPreferences>,
     pub original_asr: Option<String>,
+    #[serde(default)]
+    pub only_hesitations: bool,
     pub render: Option<RenderResult>,
     pub rewrite: Option<RewriteReview>,
     pub rewrite_job_id: Option<String>,
@@ -474,6 +476,10 @@ pub struct SettingsPatch {
     pub latency_diagnostics: Option<bool>,
     #[serde(default)]
     pub use_parakeet: Option<bool>,
+    #[serde(default)]
+    pub remove_hesitations: Option<bool>,
+    #[serde(default)]
+    pub hesitation_words: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -489,7 +495,27 @@ pub struct RenderOverrides {
 // Internal state
 // ---------------------------------------------------------------------------------------------
 
+fn validate_hesitation_words(words: Vec<String>) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::new();
+    for word in words {
+        let word = word.trim();
+        if !(2..=32).contains(&word.len()) || !word.bytes().all(|c| c.is_ascii_alphabetic()) {
+            return Err("Use 2–32 letters A–Z per hesitation word.".into());
+        }
+        let word = word.to_ascii_lowercase();
+        if !normalized.contains(&word) {
+            if normalized.len() == 50 {
+                return Err("Use at most 50 hesitation words.".into());
+            }
+            normalized.push(word);
+        }
+    }
+    Ok(normalized)
+}
+
 struct ActiveSession {
+    // Rerender can change the language, and failed translations become transcriptions.
+    captured_english_speech: bool,
     view: SessionView,
     target: Option<CapturedTarget>,
     mode: TriggerMode,
@@ -1049,6 +1075,12 @@ fn update_app_settings(
         }
         if let Some(v) = patch.rewrite_enabled {
             settings.rewrite_enabled = v;
+        }
+        if let Some(v) = patch.remove_hesitations {
+            settings.remove_hesitations = v;
+        }
+        if let Some(words) = patch.hesitation_words {
+            settings.hesitation_words = validate_hesitation_words(words)?;
         }
         if let Some(v) = patch.save_history {
             settings.save_history = v;
@@ -2448,6 +2480,7 @@ fn empty_view(id: String, generation: u64, source: SessionSource) -> SessionView
         target_captured: false,
         preferences: None,
         original_asr: None,
+        only_hesitations: false,
         render: None,
         rewrite: None,
         rewrite_job_id: None,
@@ -2491,6 +2524,7 @@ fn install_error_session(
     view.preferences = preferences;
     view.error = Some(error);
     let active = ActiveSession {
+        captured_english_speech: false,
         view: view.clone(),
         target: None,
         mode: TriggerMode::Toggle,
@@ -2800,12 +2834,14 @@ fn begin_dictation(app: &AppHandle, state: &Arc<AppState>, mode: TriggerMode) ->
     view.app_id = app_id;
     view.app_name = app_name;
     view.target_captured = captured.is_some();
+    let captured_english_speech = resolved.spoken_language == SpokenLanguage::En && task == SpeechTask::Transcribe;
     view.preferences = Some(resolved);
     view.english_only = parakeet_in_use(&state.paths, &settings).is_some();
     view.trigger_mode = Some(mode);
     view.task = Some(task);
     let active = ActiveSession {
         view: view.clone(),
+        captured_english_speech,
         target: captured,
         mode,
         task,
@@ -3064,6 +3100,38 @@ fn stop_recording_and_transcribe_at(app: AppHandle, state: Arc<AppState>, releas
     });
 }
 
+// None means the entire utterance was hesitation sounds. End it before any delivery,
+// history or rewrite work. Keep original_asr independent of the rendered draft.
+fn speech_draft(
+    session: &ActiveSession,
+    prefs: &ResolvedPreferences,
+    original: &str,
+    glossary: &[String],
+) -> Option<String> {
+    if !session.captured_english_speech
+        || session.view.source != SessionSource::Microphone
+        || session.task != SpeechTask::Transcribe
+        || !prefs.cleans_english_speech()
+    {
+        return Some(original.to_owned());
+    }
+    let cleaned = hewn_core::hesitations::clean(original, &prefs.hesitation_words, glossary);
+    (!cleaned.trim().is_empty()).then(|| cleaned.into_owned())
+}
+
+fn finish_empty_speech(session: &mut ActiveSession) -> SessionView {
+    session.view.only_hesitations = true;
+    session.cancel.store(true, Ordering::SeqCst);
+    session.view.stage = SessionStage::Cancelled;
+    session.view.render = None;
+    session.view.rewrite = None;
+    session.view.rewrite_job_id = None;
+    session.view.rewrite_state = RewriteState::Idle;
+    session.view.rewrite_error = None;
+    session.view.error = None;
+    session.view.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_asr_success(
     app: AppHandle,
@@ -3098,6 +3166,10 @@ fn handle_asr_success(
         };
         // A failed translation is a plain transcript, and must be handled as one.
         let task = output.task;
+        // Preserve every recovered word and the Review warning, even on re-render.
+        if output.needs_review.is_some() || output.translation_error.is_some() {
+            session.captured_english_speech = false;
+        }
         if output.translation_error.is_some() {
             session.output_mode = OutputMode::Plain;
             prefs.output_mode = Some(OutputMode::Plain);
@@ -3106,7 +3178,7 @@ fn handle_asr_success(
             session.view.task = Some(task);
         }
         let output_mode = session.output_mode;
-        let original = output.text.clone();
+        let original = &output.text;
         let started = Instant::now();
         let auto = prefs.spoken_language == SpokenLanguage::Auto;
         let detected = output
@@ -3116,6 +3188,13 @@ fn handle_asr_success(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let detection_unknown = auto && detected.is_none() && task != SpeechTask::TranslateToEnglish;
+        let raw_warnings = speech_quality_warnings(
+            original,
+            prefs.spoken_language,
+            detected.as_deref(),
+            output.speech_path(),
+        );
+        session.view.original_asr = Some(original.clone());
         let mut render = if task == SpeechTask::TranslateToEnglish {
             // One-pass Whisper English translation returns one English stream; no bogus script
             // mismatch warning is invented from the source-language hint.
@@ -3123,7 +3202,7 @@ fn handle_asr_success(
                 original: original.clone(),
                 rendered: original.clone(),
                 status: RenderStatus::Rendered,
-                mappings: baseline_mappings(&original, &[]),
+                mappings: baseline_mappings(original, &[]),
                 warnings: Vec::new(),
                 errors: Vec::new(),
                 preferences: prefs.clone(),
@@ -3133,8 +3212,17 @@ fn handle_asr_success(
                 fallback_available: true,
             }
         } else {
+            let Some(text) = speech_draft(session, &prefs, original, &glossary_terms) else {
+                let view = finish_empty_speech(session);
+                drop(inner);
+                state.pipeline_busy.store(false, Ordering::SeqCst);
+                schedule_escape_reconcile(&app, &state);
+                emit_session(&app, &view);
+                refresh_indicator_and_tray(&app, &state);
+                return;
+            };
             render_transcript(&RenderInput {
-                text: original.clone(),
+                text,
                 preferences: prefs.clone(),
                 metadata: RecognitionMetadata {
                     detected_language: detected.clone(),
@@ -3146,12 +3234,7 @@ fn handle_asr_success(
                 pack_versions: PackVersions::builtin(),
             })
         };
-        render.add_review_warnings(speech_quality_warnings(
-            &original,
-            prefs.spoken_language,
-            detected.as_deref(),
-            output.speech_path(),
-        ));
+        render.add_review_warnings(raw_warnings);
         if let Some(reason) = &output.translation_error {
             render.add_review_warnings(vec![RenderWarning {
                 code: RenderWarningCode::TranslationFailed,
@@ -3167,7 +3250,6 @@ fn handle_asr_success(
             }]);
         }
         let render_ms = started.elapsed().as_millis() as u64;
-        session.view.original_asr = Some(original);
         session.view.source_text = output.source_text.clone();
         session.view.timings.asr_ms = Some(output.elapsed_ms);
         session.view.render = Some(render.clone());
@@ -3761,6 +3843,7 @@ fn start_typed_review(app: AppHandle, state: State<'_, Arc<AppState>>, text: Str
     view.render = Some(render);
     view.task = Some(SpeechTask::Transcribe);
     let active = ActiveSession {
+        captured_english_speech: false,
         view: view.clone(),
         target: None,
         mode: TriggerMode::Toggle,
@@ -3793,6 +3876,7 @@ fn rerender_session(
 ) -> Result<SessionView, String> {
     let s = state.inner().clone();
     let mut inner = s.lock();
+    let terms = inner.glossary.terms();
     let Some(session) = inner.session.as_mut().filter(|s| s.view.id == session_id) else {
         return Err("This dictation session is no longer active.".into());
     };
@@ -3802,7 +3886,7 @@ fn rerender_session(
     if session.task == SpeechTask::TranslateToEnglish {
         return Err("English translation sessions have no source transcript to re-render.".into());
     }
-    let Some(original) = session.view.original_asr.clone() else {
+    let Some(original) = session.view.original_asr.as_deref() else {
         return Err("There is no original transcript to re-render yet.".into());
     };
     let Some(mut prefs) = session.view.preferences.clone() else {
@@ -3823,10 +3907,17 @@ fn rerender_session(
     }
     let detected_language = session.view.detected_language.clone();
     let detection_unknown = session.view.detection_unknown;
-    let terms: Vec<String> = inner.glossary.terms();
+    let Some(text) = speech_draft(session, &prefs, original, &terms) else {
+        let view = finish_empty_speech(session);
+        drop(inner);
+        schedule_escape_reconcile(&app, &s);
+        emit_session(&app, &view);
+        refresh_indicator_and_tray(&app, &s);
+        return Ok(view);
+    };
     drop(inner);
     let mut render = render_transcript(&RenderInput {
-        text: original, // immutable ASR text; distinct from rendered output
+        text,
         preferences: prefs.clone(),
         metadata: RecognitionMetadata {
             detected_language,
@@ -4686,6 +4777,7 @@ mod tests {
 
     fn test_session() -> ActiveSession {
         ActiveSession {
+            captured_english_speech: false,
             view: empty_view("test-session".into(), 1, SessionSource::Typed),
             target: None,
             mode: TriggerMode::Toggle,
@@ -5078,6 +5170,77 @@ mod tests {
         assert_eq!(missing_speech_worker(&whisper, true, false), None);
         assert!(missing_speech_worker(&whisper, false, true).unwrap().contains("whisper-cli"));
         let _ = std::fs::remove_dir_all(&state.paths.root);
+    }
+
+    #[test]
+    fn hesitation_patch_limits_and_normalizes_plain_words() {
+        let patch: SettingsPatch = serde_json::from_str(
+            r#"{"removeHesitations":true,"hesitationWords":[" Ooh ","hmm","ooh"]}"#,
+        ).unwrap();
+        assert_eq!(patch.remove_hesitations, Some(true));
+        assert_eq!(validate_hesitation_words(patch.hesitation_words.unwrap()).unwrap(), ["ooh", "hmm"]);
+        for invalid in ["a", "two words", "uh-oh", "áh", "a*", &"x".repeat(33)] {
+            assert!(validate_hesitation_words(vec![invalid.into()]).is_err());
+        }
+        let words: Vec<_> = (2..=27).flat_map(|i| ["a".repeat(i), "b".repeat(i)]).collect();
+        assert!(validate_hesitation_words(words[..50].to_vec()).is_ok());
+        assert!(validate_hesitation_words(words).is_err());
+    }
+
+    #[test]
+    fn only_explicit_english_microphone_speech_is_cleaned_on_render_and_rerender() {
+        let mut session = test_session();
+        session.captured_english_speech = true;
+        session.view.source = SessionSource::Microphone;
+        let mut prefs = ResolvedPreferences {
+            spoken_language: SpokenLanguage::En,
+            hesitation_words: vec!["hmm".into()],
+            ..Default::default()
+        };
+        let raw = "Ummm, hello hmm Team Um.";
+        let draft = |s: &ActiveSession, p: &ResolvedPreferences| {
+            speech_draft(s, p, raw, &["Team Um".into()]).unwrap()
+        };
+        assert_eq!(draft(&session, &prefs), raw);
+        prefs.remove_hesitations = true;
+        assert_eq!(draft(&session, &prefs), "Hello Team Um.");
+        prefs.output_mode = Some(OutputMode::Hinglish);
+        assert_eq!(draft(&session, &prefs), raw);
+        prefs.output_mode = Some(OutputMode::Plain);
+        for language in [SpokenLanguage::Auto, SpokenLanguage::Hi] {
+            prefs.spoken_language = language;
+            assert_eq!(draft(&session, &prefs), raw);
+        }
+        prefs.spoken_language = SpokenLanguage::En;
+        session.view.source = SessionSource::Typed;
+        assert_eq!(draft(&session, &prefs), raw);
+        session.view.source = SessionSource::Microphone;
+        session.task = SpeechTask::TranslateToEnglish;
+        assert_eq!(draft(&session, &prefs), raw);
+        session.task = SpeechTask::Transcribe;
+        session.captured_english_speech = false;
+        assert_eq!(draft(&session, &prefs), raw);
+    }
+
+    #[test]
+    fn only_hesitations_end_quietly_and_keep_the_original() {
+        let mut session = test_session();
+        session.captured_english_speech = true;
+        session.view.source = SessionSource::Microphone;
+        session.view.original_asr = Some("Uh, erm.".into());
+        let prefs = ResolvedPreferences {
+            spoken_language: SpokenLanguage::En,
+            remove_hesitations: true,
+            ..Default::default()
+        };
+        assert!(speech_draft(&session, &prefs, "Uh, erm.", &[]).is_none());
+        assert!(!session.view.only_hesitations);
+        let view = finish_empty_speech(&mut session);
+        assert!(view.only_hesitations);
+        assert_eq!(view.original_asr.as_deref(), Some("Uh, erm."));
+        assert_eq!(view.stage, SessionStage::Cancelled);
+        assert!(view.error.is_none() && view.render.is_none() && view.rewrite.is_none());
+        assert!(claim_session_delivery(&mut session).is_err());
     }
 
     #[test]

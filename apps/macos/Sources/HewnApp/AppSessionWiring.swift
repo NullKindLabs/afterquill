@@ -310,7 +310,7 @@ enum DraftCopyText {
     /// final approved/delivered text first (covers edited Review / accepted rewrites),
     /// then rendered draft, then raw transcript for error-stage drafts.
     static func bestCopyableText(for session: ActiveSession?) -> String? {
-        guard let session else { return nil }
+        guard let session, session.stage != .idle else { return nil }
         for candidate in [session.finalText, session.renderResult?.renderedText, session.rawTranscript] {
             if let candidate, !candidate.isEmpty {
                 return candidate

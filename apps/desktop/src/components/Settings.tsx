@@ -112,6 +112,77 @@ function Toggle({
 // Dictation
 // ---------------------------------------------------------------------------------------------
 
+const optionalSounds = ["ooh", "oh", "ah", "er", "hmm"];
+
+function HesitationSettings({ boot, onBootChange, onToast }: Pick<SettingsProps, "boot" | "onBootChange" | "onToast">) {
+  const { removeHesitations, hesitationWords } = boot.settings;
+  const savedWords = hesitationWords.filter((word) => !optionalSounds.includes(word)).join(", ");
+  const [draft, setDraft] = useState(savedWords);
+  const [saving, setSaving] = useState(false);
+  const selected = optionalSounds.filter((word) => hesitationWords.includes(word));
+  const words = draft.split(/[,\s]+/).filter(Boolean);
+  const combined = [...new Set([...selected, ...words.map((word) => word.toLowerCase())])];
+  const error = words.some((word) => !/^[a-zA-Z]{2,32}$/.test(word))
+    ? "Use 2–32 letters A–Z per word."
+    : combined.length > 50 ? "Use at most 50 words, including selected sounds." : null;
+
+  async function save(patch: Partial<AppSettings>, resetDraft = false) {
+    setSaving(true);
+    try {
+      const settings = await invoke<AppSettings>("update_app_settings", { patch });
+      onBootChange({ settings });
+      if (resetDraft) setDraft(settings.hesitationWords.filter((word) => !optionalSounds.includes(word)).join(", "));
+    } catch (err) {
+      onToast({ headline: "Could not save hesitation settings", detail: errorMessage(err), tone: "error" });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="setting-block" aria-labelledby="hesitations-heading">
+      <div className="setting-row-head">
+        <div>
+          <h2 id="hesitations-heading">Remove hesitation sounds</h2>
+          <p>Remove “uh”, “um”, “erm” and stretched versions like “ummm” from English dictation.
+            Skips Auto, translations and typed text. Review keeps the original transcript.</p>
+        </div>
+        <Toggle id="toggle-hesitations" checked={removeHesitations} disabled={saving}
+          onChange={(next) => void save({ removeHesitations: next })}
+          label={removeHesitations ? "On — remove hesitations" : "Off — keep hesitations"} />
+      </div>
+      {removeHesitations && (
+        <>
+          <div className="button-row" role="group" aria-label="Optional sounds">
+            <span>Also remove</span>
+            {optionalSounds.map((word) => (
+              <Toggle key={word} id={`hesitation-${word}`} label={word} checked={selected.includes(word)}
+                disabled={saving || (!selected.includes(word) && hesitationWords.length >= 50)}
+                onChange={(next) => void save({ hesitationWords: next
+                  ? [...hesitationWords, word] : hesitationWords.filter((item) => item !== word) })} />
+            ))}
+          </div>
+          <form className="field" onSubmit={(event) => {
+            event.preventDefault();
+            if (!error && !saving) void save({ hesitationWords: combined }, true);
+          }}>
+            <label htmlFor="hesitation-words">Extra words</label>
+            <input className="input" id="hesitation-words" value={draft} disabled={saving}
+              aria-describedby="hesitation-hint" aria-invalid={Boolean(error)}
+              onChange={(event) => setDraft(event.target.value)} placeholder="Separate words with commas" />
+            <p id="hesitation-hint" className="field-hint" aria-live="polite">
+              {error ?? "Use 2–32 letters A–Z per word. Up to 50 including optional sounds. These words may carry meaning."}
+            </p>
+            <div className="button-row">
+              <button className="button small" type="submit" disabled={saving || Boolean(error) || draft === savedWords}>Save words</button>
+            </div>
+          </form>
+        </>
+      )}
+    </section>
+  );
+}
+
 function DictationSection({ boot, onBootChange, onToast }: Pick<SettingsProps, "boot" | "onBootChange" | "onToast">) {
   const [saving, setSaving] = useState(false);
   const [enablingShortcut, setEnablingShortcut] = useState(false);
@@ -278,6 +349,8 @@ function DictationSection({ boot, onBootChange, onToast }: Pick<SettingsProps, "
           <p className="field-hint">Install a local speech model in Local models to use the warm helper.</p>
         )}
       </section>
+
+      <HesitationSettings boot={boot} onBootChange={onBootChange} onToast={onToast} />
 
       <section className="setting-block" aria-labelledby="rewrite-heading">
         <div className="setting-row-head">

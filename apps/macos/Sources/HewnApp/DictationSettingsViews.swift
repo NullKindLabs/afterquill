@@ -182,3 +182,88 @@ extension SettingsPageHeader where Subtitle == EmptyView {
         self.init(title) { EmptyView() }
     }
 }
+
+struct HesitationSettings: View {
+    @ObservedObject var state: AppState
+    @State private var input = ""
+
+    private var words: [String] { state.appSettings.hesitationWords }
+    private var custom: [String] { words.filter { !HesitationWords.suggestions.contains($0) } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { state.appSettings.removeHesitations },
+                set: { enabled in
+                    var next = state.appSettings
+                    next.removeHesitations = enabled
+                    state.saveAppSettings(next)
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Remove hesitation sounds")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text("Remove “uh”, “um”, “erm” and longer sounds like “ummm”. Parakeet uses English automatically. With Whisper, select English instead of Auto.")
+                        .font(.system(size: 12))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if state.appSettings.removeHesitations {
+                HStack {
+                    Text("Also skip")
+                    ForEach(HesitationWords.suggestions, id: \.self) { word in
+                        Toggle(word, isOn: Binding(
+                            get: { words.contains(word) },
+                            set: { setWord(word, enabled: $0) }
+                        ))
+                        .toggleStyle(.button)
+                        .disabled(words.count >= HesitationWords.limit && !words.contains(word))
+                    }
+                }
+                HStack {
+                    TextField("Extra word", text: $input)
+                        .onSubmit(addWord)
+                    Button("Add", action: addWord)
+                        .disabled(HesitationWords.addition(input, to: words) == nil)
+                }
+                Text("Use 2–32 letters (A–Z) per word. Each word is removed every time you say it. \(words.count)/\(HesitationWords.limit) extras.")
+                    .font(.system(size: 12))
+                    .quietInk()
+                    .fixedSize(horizontal: false, vertical: true)
+                if !custom.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(custom, id: \.self) { word in
+                                HStack {
+                                    Text(word)
+                                    Spacer()
+                                    Button("Remove") { setWord(word, enabled: false) }
+                                        .accessibilityLabel("Remove \(word) from skipped words")
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: min(CGFloat(custom.count) * 30, 120))
+                }
+            }
+        }
+    }
+
+    private func addWord() {
+        guard let word = HesitationWords.addition(input, to: words) else { return }
+        setWord(word, enabled: true)
+        if words.contains(word) { input = "" }
+    }
+
+    private func setWord(_ word: String, enabled: Bool) {
+        var next = state.appSettings
+        if enabled {
+            guard let addition = HesitationWords.addition(word, to: words) else { return }
+            next.hesitationWords.append(addition)
+        } else {
+            next.hesitationWords.removeAll { $0 == word }
+        }
+        state.saveAppSettings(next)
+    }
+}
