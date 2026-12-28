@@ -140,6 +140,14 @@ function DownloadIcon() {
   );
 }
 
+/** A release without a usable manifest can be fixed later, so the user may check again. */
+function canCheckAgain(updater: UpdaterView): boolean {
+  return (
+    updater.phase === "manual" &&
+    (updater.manualReason === "missingManifest" || updater.manualReason === "unverifiedManifest")
+  );
+}
+
 export default function UpdaterControl({ updater, onChange, onToast }: UpdaterControlProps) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState<PendingAction>(null);
@@ -178,6 +186,11 @@ export default function UpdaterControl({ updater, onChange, onToast }: UpdaterCo
   useEffect(() => {
     if (open) popoverRef.current?.focus();
   }, [open]);
+
+  // A silent check can clear the state the popover was showing. Idle has nothing to show.
+  useEffect(() => {
+    if (open && updater.phase === "idle" && pending === null) setOpen(false);
+  }, [open, pending, updater.phase]);
 
   const runManualCheck = useCallback(async () => {
     setOpen(true);
@@ -245,7 +258,7 @@ export default function UpdaterControl({ updater, onChange, onToast }: UpdaterCo
 
   const handleTrigger = useCallback(() => {
     if (pending === "open" || pending === "restart") return;
-    if (updater.phase === "manual") {
+    if (updater.phase === "manual" && !canCheckAgain(updater)) {
       void openReleasePage();
       return;
     }
@@ -269,10 +282,11 @@ export default function UpdaterControl({ updater, onChange, onToast }: UpdaterCo
       case "downloading":
       case "ready":
       case "error":
+      case "manual":
         setOpen(true);
         break;
     }
-  }, [open, openReleasePage, pending, runManualCheck, updater.checkingManual, updater.phase]);
+  }, [open, openReleasePage, pending, runManualCheck, updater]);
 
   const retry = () => {
     if (pending) return;
@@ -288,6 +302,7 @@ export default function UpdaterControl({ updater, onChange, onToast }: UpdaterCo
   const version = updateVersion(updater);
   const notes = updater.update?.notes?.trim() ?? "";
   const busy = Boolean(updater.busyReason);
+  const opensDialog = updater.phase !== "manual" || canCheckAgain(updater);
 
   return (
     <div className={`updater-wrap ${open ? "is-open" : ""}`} ref={wrapRef}>
@@ -299,8 +314,8 @@ export default function UpdaterControl({ updater, onChange, onToast }: UpdaterCo
         disabled={pending === "open" || pending === "restart"}
         title={tooltip}
         aria-label={ariaLabel}
-        aria-haspopup={updater.phase === "manual" ? undefined : "dialog"}
-        aria-expanded={updater.phase === "manual" ? undefined : open}
+        aria-haspopup={opensDialog ? "dialog" : undefined}
+        aria-expanded={opensDialog ? open : undefined}
         aria-busy={spinning ? true : undefined}
         data-updater-phase={updater.phase}
         data-updater-spinning={spinning ? "true" : "false"}
@@ -459,6 +474,11 @@ export default function UpdaterControl({ updater, onChange, onToast }: UpdaterCo
                 >
                   Open GitHub releases
                 </button>
+                {canCheckAgain(updater) && (
+                  <button type="button" className="button small" onClick={() => void runManualCheck()} disabled={pending !== null || busy}>
+                    Check again
+                  </button>
+                )}
                 <button type="button" className="button small quiet" onClick={() => void dismiss()} disabled={pending !== null}>
                   Later
                 </button>

@@ -759,7 +759,7 @@ pub fn view(app: &AppHandle, state: &AppState) -> UpdaterView {
         && busy_reason.is_none()
         && !matches!(
             phase,
-            UpdaterPhase::Checking | UpdaterPhase::Downloading | UpdaterPhase::Manual
+            UpdaterPhase::Checking | UpdaterPhase::Downloading
         );
     let can_download = static_reason.is_none()
         && busy_reason.is_none()
@@ -823,9 +823,6 @@ enum CheckResult {
         via_fallback: bool,
     },
     UpToDate {
-        via_fallback: bool,
-    },
-    NotModified {
         via_fallback: bool,
     },
     Manual {
@@ -947,22 +944,19 @@ async fn check_github_fallback(
         Err(_) => return CheckResult::NetworkError { via_fallback: true },
     };
     let (items, new_etag) = match fetched {
+        // The ETag is stored only for a release list without a newer version (see below).
         GithubFetch::NotModified => {
-            return CheckResult::NotModified { via_fallback: true };
+            return CheckResult::UpToDate { via_fallback: true };
         }
         GithubFetch::Releases { items, etag } => (items, etag),
     };
-    {
-        let mut inner = state.updater.lock();
-        inner.github_etag = new_etag;
-    }
-
-    let Some((version, release)) = select_newest_release(&items) else {
+    let newest = select_newest_release(&items).filter(|(version, _)| version > current);
+    // Remember the ETag only when this list has nothing newer. Otherwise a failed manifest request
+    // would be followed by "304 Not Modified", which would hide the update.
+    state.updater.lock().github_etag = if newest.is_none() { new_etag } else { None };
+    let Some((version, release)) = newest else {
         return CheckResult::UpToDate { via_fallback: true };
     };
-    if version <= *current {
-        return CheckResult::UpToDate { via_fallback: true };
-    }
     let tag = release.tag_name.trim().to_string();
     let release_url = match Url::parse(release.html_url.trim()) {
         Ok(url) if trusted_release_tag_url(&url, &tag) => release.html_url.trim().to_string(),
@@ -1043,45 +1037,149 @@ async fn perform_check(
     }
 }
 
-async fn run_check(app: &AppHandle, state: &Arc<AppState>, origin: CheckOrigin) {
-    let manager = &state.updater;
-    if manager
-        .check_in_flight
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        if origin == CheckOrigin::Manual {
-            let upgraded = {
-                let mut inner = manager.lock();
-                if inner.phase == UpdaterPhase::Checking && !inner.checking_manual {
-                    inner.checking_manual = true;
-                    inner.revision = inner.revision.wrapping_add(1);
-                    true
-                } else {
-                    false
-                }
-            };
-            if upgraded {
-                emit(app, state);
-            }
+/// States a silent check may replace. A running download, a verified update waiting for Restart
+/// and a failed install must stay as they are.
+fn background_check_allowed(inner: &UpdaterInner) -> bool {
+    match inner.phase {
+        UpdaterPhase::Idle
+        | UpdaterPhase::UpToDate
+        | UpdaterPhase::Available
+        | UpdaterPhase::Manual => true,
+        UpdaterPhase::Error => inner.retry != Some(RetryAction::Restart),
+        UpdaterPhase::Checking | UpdaterPhase::Downloading | UpdaterPhase::Ready => false,
+    }
+}
+
+fn clear_update_state(inner: &mut UpdaterInner) {
+    inner.manual_reason = None;
+    inner.update = None;
+    inner.pending_update = None;
+    inner.verified_bytes = None;
+    inner.progress = None;
+    inner.error = None;
+    inner.retry = None;
+}
+
+impl UpdaterManager {
+    /// Claims the single check slot. The slot changes only while `inner` is locked, so a manual
+    /// request either starts a check or joins one whose result has not been applied yet. A manual
+    /// request shows the check; a background check leaves the visible state untouched. A manual
+    /// request does nothing once an update was found, because the user already sees it.
+    fn begin_check(&self, origin: CheckOrigin) -> bool {
+        let mut inner = self.lock();
+        if origin == CheckOrigin::Manual
+            && matches!(
+                inner.phase,
+                UpdaterPhase::Available | UpdaterPhase::Downloading | UpdaterPhase::Ready
+            )
+        {
+            return false;
         }
-        return;
+        let started = self
+            .check_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if origin == CheckOrigin::Manual {
+            clear_update_state(&mut inner);
+            inner.phase = UpdaterPhase::Checking;
+            inner.checking_manual = true;
+            inner.revision = inner.revision.wrapping_add(1);
+        }
+        started
     }
 
-    {
-        let mut inner = manager.lock();
-        inner.phase = UpdaterPhase::Checking;
-        inner.checking_manual = origin == CheckOrigin::Manual;
-        inner.manual_reason = None;
-        inner.update = None;
-        inner.pending_update = None;
-        inner.verified_bytes = None;
-        inner.progress = None;
-        inner.error = None;
-        inner.retry = None;
+    fn finish_check(&self, result: CheckResult, now: u64) {
+        let mut inner = self.lock();
+        apply_check_result(&mut inner, result, now);
         inner.revision = inner.revision.wrapping_add(1);
+        self.check_in_flight.store(false, Ordering::SeqCst);
     }
-    emit(app, state);
+}
+
+fn apply_check_result(inner: &mut UpdaterInner, result: CheckResult, now: u64) {
+    // A user who asked while a background check was running gets that check's result.
+    let manual = inner.phase == UpdaterPhase::Checking && inner.checking_manual;
+    inner.checking_manual = false;
+    // The user may have started a download while a background check was running.
+    let applies = manual || background_check_allowed(inner);
+    match result {
+        CheckResult::Update {
+            update,
+            info,
+            via_fallback,
+        } => {
+            if applies {
+                clear_update_state(inner);
+                inner.phase = UpdaterPhase::Available;
+                inner.release_url = Some(info.release_url.clone());
+                inner.pending_update = Some(update);
+                inner.update = Some(info);
+            }
+            inner.consecutive_failures = 0;
+            inner.use_fallback_cadence = via_fallback;
+            inner.next_check_at_ms = next_due_after_success(now, via_fallback);
+        }
+        CheckResult::UpToDate { via_fallback } => {
+            if applies {
+                // Keep an "up to date" answer the user may still be reading.
+                let keep_answer = manual || inner.phase == UpdaterPhase::UpToDate;
+                clear_update_state(inner);
+                inner.phase = if keep_answer {
+                    UpdaterPhase::UpToDate
+                } else {
+                    UpdaterPhase::Idle
+                };
+            }
+            inner.consecutive_failures = 0;
+            inner.use_fallback_cadence = via_fallback;
+            inner.next_check_at_ms = next_due_after_success(now, via_fallback);
+        }
+        CheckResult::Manual {
+            reason,
+            release_url,
+        } => {
+            if applies {
+                clear_update_state(inner);
+                inner.phase = UpdaterPhase::Manual;
+                inner.manual_reason = Some(reason);
+                inner.release_url = Some(release_url);
+            }
+            inner.consecutive_failures = 0;
+            // The manifest may still be published later, so keep looking at the slower cadence.
+            inner.next_check_at_ms = next_due_after_success(now, true);
+        }
+        CheckResult::NetworkError { via_fallback } => {
+            if via_fallback {
+                inner.use_fallback_cadence = true;
+            }
+            // Background failures are silent and keep what the user already sees.
+            if manual {
+                clear_update_state(inner);
+                inner.phase = UpdaterPhase::Error;
+                inner.error = Some(FRIENDLY_CHECK_ERROR.to_string());
+                inner.retry = Some(RetryAction::Check);
+            }
+            inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+            let base = if inner.use_fallback_cadence {
+                FALLBACK_INTERVAL_MS
+            } else {
+                BASE_INTERVAL_MS
+            };
+            inner.next_check_at_ms =
+                now.saturating_add(backoff_delay_ms(inner.consecutive_failures, base));
+        }
+    }
+}
+
+async fn run_check(app: &AppHandle, state: &Arc<AppState>, origin: CheckOrigin) {
+    let manager = &state.updater;
+    let started = manager.begin_check(origin);
+    if origin == CheckOrigin::Manual {
+        emit(app, state);
+    }
+    if !started {
+        return;
+    }
 
     let result = match compiled_pubkey() {
         Some(pubkey) => {
@@ -1094,100 +1192,7 @@ async fn run_check(app: &AppHandle, state: &Arc<AppState>, origin: CheckOrigin) 
             release_url: official_releases_url(),
         },
     };
-
-    let manual = origin == CheckOrigin::Manual;
-    let now = wall_clock_ms();
-    {
-        let mut inner = manager.lock();
-        inner.checking_manual = false;
-        match result {
-            CheckResult::Update {
-                update,
-                info,
-                via_fallback,
-            } => {
-                let release_url = info.release_url.clone();
-                inner.pending_update = Some(update);
-                inner.update = Some(info);
-                inner.phase = UpdaterPhase::Available;
-                inner.manual_reason = None;
-                inner.error = None;
-                inner.retry = None;
-                inner.progress = None;
-                inner.verified_bytes = None;
-                inner.release_url = Some(release_url);
-                inner.consecutive_failures = 0;
-                inner.use_fallback_cadence = via_fallback;
-                inner.next_check_at_ms = next_due_after_success(now, via_fallback);
-            }
-            CheckResult::UpToDate { via_fallback } | CheckResult::NotModified { via_fallback } => {
-                inner.phase = if manual {
-                    UpdaterPhase::UpToDate
-                } else {
-                    UpdaterPhase::Idle
-                };
-                inner.manual_reason = None;
-                inner.update = None;
-                inner.pending_update = None;
-                inner.verified_bytes = None;
-                inner.progress = None;
-                inner.error = None;
-                inner.retry = None;
-                inner.consecutive_failures = 0;
-                inner.use_fallback_cadence = via_fallback;
-                inner.next_check_at_ms = next_due_after_success(now, via_fallback);
-            }
-            CheckResult::Manual {
-                reason,
-                release_url,
-            } => {
-                inner.phase = UpdaterPhase::Manual;
-                inner.manual_reason = Some(reason);
-                inner.release_url = Some(release_url);
-                inner.update = None;
-                inner.pending_update = None;
-                inner.verified_bytes = None;
-                inner.progress = None;
-                inner.error = None;
-                inner.retry = None;
-                inner.next_check_at_ms = now.saturating_add(BASE_INTERVAL_MS);
-            }
-            CheckResult::NetworkError { via_fallback } => {
-                if via_fallback {
-                    inner.use_fallback_cadence = true;
-                }
-                if manual {
-                    inner.phase = UpdaterPhase::Error;
-                    inner.manual_reason = None;
-                    inner.update = None;
-                    inner.pending_update = None;
-                    inner.verified_bytes = None;
-                    inner.progress = None;
-                    inner.error = Some(FRIENDLY_CHECK_ERROR.to_string());
-                    inner.retry = Some(RetryAction::Check);
-                } else {
-                    if inner.phase == UpdaterPhase::Checking {
-                        inner.phase = UpdaterPhase::Idle;
-                    }
-                    inner.error = None;
-                    inner.retry = None;
-                    inner.progress = None;
-                }
-                inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-                let base = if inner.use_fallback_cadence {
-                    FALLBACK_INTERVAL_MS
-                } else {
-                    BASE_INTERVAL_MS
-                };
-                inner.next_check_at_ms = now.saturating_add(backoff_delay_ms(
-                    inner.consecutive_failures,
-                    base,
-                ));
-            }
-        }
-        inner.revision = inner.revision.wrapping_add(1);
-    }
-    manager.check_in_flight.store(false, Ordering::SeqCst);
+    manager.finish_check(result, wall_clock_ms());
     emit(app, state);
 }
 
@@ -1270,15 +1275,6 @@ pub async fn updater_check(
     if let Some(reason) = s.update_block_reason() {
         return Err(busy_message(reason));
     }
-    {
-        let inner = s.updater.lock();
-        if matches!(
-            inner.phase,
-            UpdaterPhase::Available | UpdaterPhase::Downloading | UpdaterPhase::Ready
-        ) {
-            return Ok(view(&app, &s));
-        }
-    }
     run_check(&app, &s, CheckOrigin::Manual).await;
     Ok(view(&app, &s))
 }
@@ -1295,23 +1291,6 @@ pub async fn updater_download(
     if let Some(reason) = s.update_block_reason() {
         return Err(busy_message(reason));
     }
-    let update = {
-        let inner = s.updater.lock();
-        let allowed = match inner.phase {
-            UpdaterPhase::Available => inner.pending_update.is_some(),
-            UpdaterPhase::Error if inner.retry == Some(RetryAction::Download) => {
-                inner.pending_update.is_some()
-            }
-            _ => false,
-        };
-        if !allowed {
-            return Err("No update is ready to download.".into());
-        }
-        inner
-            .pending_update
-            .clone()
-            .ok_or_else(|| "No update is ready to download.".to_string())?
-    };
     if s.updater
         .download_in_flight
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1319,16 +1298,28 @@ pub async fn updater_download(
     {
         return Ok(view(&app, &s));
     }
-    {
+    // Take the update and enter Downloading under one lock, so that a background check cannot
+    // replace the pending update in between.
+    let update = {
         let mut inner = s.updater.lock();
-        inner.phase = UpdaterPhase::Downloading;
-        inner.checking_manual = false;
-        inner.error = None;
-        inner.retry = None;
-        inner.verified_bytes = None;
-        inner.progress = Some(progress_from(0, None));
-        inner.revision = inner.revision.wrapping_add(1);
-    }
+        let allowed = inner.phase == UpdaterPhase::Available
+            || (inner.phase == UpdaterPhase::Error && inner.retry == Some(RetryAction::Download));
+        let update = inner.pending_update.clone().filter(|_| allowed);
+        if update.is_some() {
+            inner.phase = UpdaterPhase::Downloading;
+            inner.checking_manual = false;
+            inner.error = None;
+            inner.retry = None;
+            inner.verified_bytes = None;
+            inner.progress = Some(progress_from(0, None));
+            inner.revision = inner.revision.wrapping_add(1);
+        }
+        update
+    };
+    let Some(update) = update else {
+        s.updater.download_in_flight.store(false, Ordering::SeqCst);
+        return Err("No update is ready to download.".into());
+    };
     emit(&app, &s);
 
     let result = download_with_progress(&app, &s, &update).await;
@@ -1533,7 +1524,7 @@ pub fn updater_set_background_checks(
     s.updater.set_background_checks(enabled)?;
     {
         let mut inner = s.updater.lock();
-        if enabled && inner.phase == UpdaterPhase::Idle {
+        if enabled && background_check_allowed(&inner) {
             inner.next_check_at_ms = 0;
         }
         inner.revision = inner.revision.wrapping_add(1);
@@ -1650,7 +1641,7 @@ async fn scheduler_tick(app: &AppHandle, state: &Arc<AppState>) {
     }
     let due = {
         let inner = manager.lock();
-        if inner.phase != UpdaterPhase::Idle {
+        if !background_check_allowed(&inner) {
             return;
         }
         inner.next_check_at_ms
@@ -1922,6 +1913,108 @@ mod tests {
         assert_eq!(backoff_delay_ms(1, FALLBACK_INTERVAL_MS), FALLBACK_INTERVAL_MS);
         assert_eq!(backoff_delay_ms(2, FALLBACK_INTERVAL_MS), 30 * 60 * 1000);
         assert_eq!(backoff_delay_ms(3, FALLBACK_INTERVAL_MS), MAX_BACKOFF_MS);
+    }
+
+    fn test_manager(name: &str) -> UpdaterManager {
+        UpdaterManager::new(std::env::temp_dir().join(format!(
+            "afterquill-updater-{name}-{}-missing.json",
+            std::process::id()
+        )))
+    }
+
+    #[test]
+    fn background_checks_continue_except_during_download_and_restart() {
+        let manager = test_manager("allowed");
+        let mut inner = manager.lock();
+        for (phase, retry, allowed) in [
+            (UpdaterPhase::Idle, None, true),
+            (UpdaterPhase::UpToDate, None, true),
+            (UpdaterPhase::Available, None, true),
+            (UpdaterPhase::Manual, None, true),
+            (UpdaterPhase::Error, Some(RetryAction::Check), true),
+            (UpdaterPhase::Error, Some(RetryAction::Download), true),
+            (UpdaterPhase::Error, Some(RetryAction::Restart), false),
+            (UpdaterPhase::Checking, None, false),
+            (UpdaterPhase::Downloading, None, false),
+            (UpdaterPhase::Ready, None, false),
+        ] {
+            inner.phase = phase;
+            inner.retry = retry;
+            assert_eq!(background_check_allowed(&inner), allowed, "{phase:?} {retry:?}");
+        }
+    }
+
+    #[test]
+    fn background_results_are_silent_and_never_replace_a_download() {
+        let manager = test_manager("background");
+        assert!(manager.begin_check(CheckOrigin::Background));
+        assert_eq!(manager.lock().phase, UpdaterPhase::Idle, "background checks are not shown");
+        assert!(!manager.begin_check(CheckOrigin::Background), "only one check at a time");
+
+        // The user starts a download before the background check returns.
+        manager.lock().phase = UpdaterPhase::Downloading;
+        manager.finish_check(CheckResult::UpToDate { via_fallback: false }, 1_000);
+        assert_eq!(manager.lock().phase, UpdaterPhase::Downloading);
+        assert_eq!(manager.lock().next_check_at_ms, 1_000 + BASE_INTERVAL_MS);
+
+        // A silent failure keeps an available update; a silent success keeps "up to date" open.
+        manager.lock().phase = UpdaterPhase::Available;
+        assert!(manager.begin_check(CheckOrigin::Background));
+        manager.finish_check(CheckResult::NetworkError { via_fallback: true }, 1_000);
+        assert_eq!(manager.lock().phase, UpdaterPhase::Available);
+        manager.lock().phase = UpdaterPhase::UpToDate;
+        assert!(manager.begin_check(CheckOrigin::Background));
+        manager.finish_check(CheckResult::UpToDate { via_fallback: false }, 1_000);
+        assert_eq!(manager.lock().phase, UpdaterPhase::UpToDate);
+    }
+
+    #[test]
+    fn manual_request_during_a_background_check_gets_a_visible_result() {
+        for (result, phase) in [
+            (CheckResult::UpToDate { via_fallback: false }, UpdaterPhase::UpToDate),
+            (CheckResult::NetworkError { via_fallback: true }, UpdaterPhase::Error),
+        ] {
+            let manager = test_manager("joined");
+            assert!(manager.begin_check(CheckOrigin::Background));
+            assert!(!manager.begin_check(CheckOrigin::Manual), "joins the running check");
+            assert_eq!(manager.lock().phase, UpdaterPhase::Checking);
+            assert!(manager.lock().checking_manual);
+            manager.finish_check(result, 1_000);
+            assert_eq!(manager.lock().phase, phase);
+            assert!(!manager.lock().checking_manual);
+            assert!(manager.begin_check(CheckOrigin::Manual), "the check slot is free again");
+        }
+    }
+
+    #[test]
+    fn manual_request_keeps_an_update_that_was_already_found() {
+        for phase in [UpdaterPhase::Available, UpdaterPhase::Downloading, UpdaterPhase::Ready] {
+            let manager = test_manager("found");
+            manager.lock().phase = phase;
+            assert!(!manager.begin_check(CheckOrigin::Manual));
+            assert_eq!(manager.lock().phase, phase);
+            assert!(!manager.check_in_flight.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn missing_manifest_is_checked_again_and_can_recover() {
+        let manager = test_manager("manifest");
+        assert!(manager.begin_check(CheckOrigin::Background));
+        manager.finish_check(
+            CheckResult::Manual {
+                reason: ManualReason::MissingManifest,
+                release_url: official_releases_url(),
+            },
+            1_000,
+        );
+        assert_eq!(manager.lock().phase, UpdaterPhase::Manual);
+        assert_eq!(manager.lock().next_check_at_ms, 1_000 + FALLBACK_INTERVAL_MS);
+        assert!(background_check_allowed(&manager.lock()));
+        assert!(manager.begin_check(CheckOrigin::Background));
+        manager.finish_check(CheckResult::UpToDate { via_fallback: false }, 2_000);
+        assert_eq!(manager.lock().phase, UpdaterPhase::Idle);
+        assert_eq!(manager.lock().manual_reason, None);
     }
 
     #[test]

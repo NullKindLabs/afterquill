@@ -130,12 +130,15 @@ npx tauri signer generate -w ~/.tauri/afterquill-updater.key
 
 ### Key rotation and migration
 
-Public keys are embedded in installed apps, so rotation is a release process, not just a secret edit:
+Public keys are embedded in installed apps, so rotation is a release process, not just a secret edit. **The current pipeline has one key pair per platform and cannot do an overlapping rotation.** The build jobs embed the same `AFTERQUILL_*_PUBLIC_KEY` variable that the publish job checks the private key against, so a build that embeds a new key cannot be signed with the old one.
 
-1. Generate the new key pair and keep the old private key available.
-2. Release an app build that embeds the new public key **while still signing that release with the old private key** (so existing installs can verify and update to it).
-3. Keep both keys valid for the transition window; only switch the repository variables/secrets to the new pair after the transition build is broadly installed, and only sign future releases with a key that matches the embedded public key.
-4. If a private key is lost or compromised, existing apps that trust it cannot automatically verify new updates. Rotate the public key in a new build distributed manually from the official release page, and treat old-key releases as untrusted going forward.
+Until the workflow supports separate embedded and signing keys, a rotation needs a manual upgrade:
+
+1. Generate the new key pair and replace the variable and secret together. A mismatched pair fails the publish job.
+2. Publish the release. Installs that embed the old key reject it, so ask those users to install it manually from the official release page. In-app updates work again from that release.
+3. If a private key is lost or compromised, use the same steps and treat releases signed with the old key as untrusted.
+
+Back up the private keys: losing one forces every user through a manual upgrade.
 
 Old releases (`v0.1.0-alpha.*` and other releases published before update metadata signing) have no `appcast.xml`/`latest.json` and no embedded updater public key in old builds. They are never auto-updated: users on those builds download and install the first updater-capable release manually from the official GitHub release page. `.deb` packages remain manual-only on every release. If signing is temporarily unavailable, cutting a no-key release keeps the manual path working; do not hand-edit metadata or publish unsigned binaries.
 

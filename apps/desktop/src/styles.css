@@ -680,6 +680,11 @@ kbd {
   flex: none;
 }
 
+.side-offline.needs-model .side-offline-dot {
+  background: var(--muted);
+  box-shadow: none;
+}
+
 .side-version {
   padding: 0 9px;
   font-size: 10px;

@@ -7,7 +7,7 @@ import AfterquillUpdaterSupport
 /// All UI state changes happen on the main actor; networking is limited to static release
 /// metadata and Sparkle's verified update flow.
 @MainActor
-final class UpdateController: ObservableObject {
+final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDelegate {
     private enum MetadataFetchResult {
         case success(UpdateCheckOutcome)
         case failure(UpdateFailure)
@@ -778,7 +778,7 @@ final class UpdateController: ObservableObject {
             return .upToDate
         }
 
-        var parsed: (AppcastDocument, URL)?
+        var parsed: AppcastDocument?
         for candidate in appcastCandidates where isTrustedAppcastURL(candidate, tag: validated.tag) {
             do {
                 let data: Data
@@ -787,8 +787,7 @@ final class UpdateController: ObservableObject {
                 } else {
                     data = try await service.fetchAppcast(url: candidate)
                 }
-                let document = try AppcastParser.parse(data: data)
-                parsed = (document, candidate)
+                parsed = try AppcastParser.parse(data: data)
                 break
             } catch {
                 continue
@@ -796,8 +795,10 @@ final class UpdateController: ObservableObject {
         }
         return UpdatePlanner.evaluate(
             release: validated,
-            appcast: parsed?.0,
-            appcastFeedURL: parsed?.1,
+            appcast: parsed,
+            // Sparkle downloads the feed again when the user chooses Update. Give it the release
+            // asset, so that step needs only GitHub, which also hosts the update itself.
+            appcastFeedURL: validated.trustedAssetURL(named: "appcast.xml"),
             currentVersion: current,
             currentMacOSVersion: configuration.currentMacOSVersion
         )

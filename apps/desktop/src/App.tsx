@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, invoke, isTauriRuntime, listen } from "./lib/bridge";
 import { applyAccent, applyReduceMotion, applyTheme, getReduceMotionPref, watchSystemTheme } from "./lib/theme";
+import { activeSpeechModel, speechWorkerReady } from "./lib/format";
 import { deviceLabel } from "./lib/platform";
 import type { AppearanceEvent, Bootstrap, DownloadView, HistoryStateResponse, SessionView, SettingsSection, UpdaterView, ViewName } from "./lib/types";
 import { BrandMark } from "./components/Artwork";
@@ -24,6 +25,12 @@ export function needsReview(session: SessionView, settings: Bootstrap["settings"
   const renderNeeds = session.render ? session.render.status !== "rendered" : false;
   const rewriteInvolved = settings.rewriteEnabled || session.rewriteState !== "idle" || Boolean(session.rewrite);
   return renderNeeds || rewriteInvolved;
+}
+
+function isSpeechReady(boot: Bootstrap): boolean {
+  const { installed, workers } = boot.models;
+  const model = activeSpeechModel(installed, boot.settings, boot.preferences, workers);
+  return Boolean(model && speechWorkerReady(model, workers));
 }
 
 /** Keep the footer update action's busy state live from session/download events (the backend
@@ -103,6 +110,7 @@ function Sidebar({
   onOpenSettings,
   onOpenSetup,
   version,
+  speechReady,
   updater,
   onUpdaterChange,
   onToast,
@@ -114,6 +122,7 @@ function Sidebar({
   onOpenSettings: (section: SettingsSection) => void;
   onOpenSetup: () => void;
   version: string;
+  speechReady: boolean;
   updater: UpdaterView;
   onUpdaterChange: (view: UpdaterView) => void;
   onToast: (message: ToastMessage) => void;
@@ -182,11 +191,11 @@ function Sidebar({
         </button>
         <div className="side-status-row">
           <span
-            className="side-offline"
+            className={`side-offline ${speechReady ? "" : "needs-model"}`}
             title="Speech, script rendering and optional rewrites run on this device. No telemetry."
           >
             <span className="side-offline-dot" aria-hidden="true" />
-            Offline ready
+            {speechReady ? "Offline ready" : "Model needed"}
           </span>
           <UpdaterControl updater={updater} onChange={onUpdaterChange} onToast={onToast} />
         </div>
@@ -526,6 +535,7 @@ function MainApp() {
               onOpenSettings={openSettings}
               onOpenSetup={() => setView("setup")}
               version={boot.app.version}
+              speechReady={isSpeechReady(boot)}
               updater={{ ...boot.updater, busyReason: liveUpdaterBusyReason(boot) }}
               onUpdaterChange={applyUpdater}
               onToast={showToast}
