@@ -1601,6 +1601,32 @@ for skip in [true, false] {
     h.assertCleanTeardown()
 }
 
+do {
+    let h = Harness()
+    let devices = [("builtin", builtInMic), ("usb", usbMic), ("buds", budsMic)]
+    h.backend.configureDevices(devices, defaultUID: "usb")
+    _ = h.controller.startSession(gestureID: "keep-usb", requestedUID: nil, avoidBluetoothDefault: true)
+    h.scheduler.runReady()
+    let engine = h.backend.createdEngines[0]
+    engine.emitBuffer([0.4], format: stdFormat)
+    h.backend.configureDevices(devices, defaultUID: "buds")
+    engine.setEffectiveDevice(id: budsMic.deviceID, transport: .bluetooth)
+    engine.emitConfigChange()
+    h.scheduler.advance(by: 0.2)
+    expect(engine.effectiveInputDeviceID() == usbMic.deviceID, "Keep the active USB mic instead of preferring built-in")
+    engine.emitBuffer([0.5], format: stdFormat)
+    engine.setFormat(widebandFormat)
+    engine.emitConfigChange()
+    h.scheduler.advance(by: 2.5)
+    let recovering = h.controller.snapshot()
+    expect(recovering.phase == .recovering && recovering.recommendedWatchdogTimeout == 5,
+           "A slow format change keeps the recovery budget past the listening watchdog")
+    engine.emitBuffer([0.6], format: widebandFormat)
+    expect(h.controller.snapshot().phase == .listening, "Audio resumes after a slow format change")
+    _ = h.controller.stopSession(waitForTeardown: true)
+    h.assertCleanTeardown()
+}
+
 // 23b. A Bluetooth link that fails to start for 1.5 s is retried until it connects.
 do {
     let h = Harness()

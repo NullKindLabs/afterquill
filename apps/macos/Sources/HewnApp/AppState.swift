@@ -279,7 +279,7 @@ final class AppState: ObservableObject {
         recordingCue.stop()
         liveTranscription?.cancel()
         liveTranscription = nil
-        _ = recorder.cancelSession(waitForTeardown: true)
+        recorder.shutdown()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
         if let obs = appearanceObserver {

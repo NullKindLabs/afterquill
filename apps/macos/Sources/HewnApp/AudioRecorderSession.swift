@@ -497,6 +497,11 @@ protocol AudioCaptureEngine: AnyObject, Sendable {
     func prepare()
     func start() throws
     func stop()
+    func prepareForRebuild()
+}
+
+extension AudioCaptureEngine {
+    func prepareForRebuild() { stop() }
 }
 
 protocol AudioCaptureBackend: Sendable {
@@ -537,6 +542,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         var actualTransport: AudioInputTransport = .unknown
         /// Last known transport of the system default. Used only without `expectedDeviceID`.
         var defaultTransport: AudioInputTransport
+        var defaultDeviceID: UInt32?
 
         init(engine: any AudioCaptureEngine, expectedDeviceID: UInt32?, defaultTransport: AudioInputTransport) {
             self.engine = engine
@@ -979,6 +985,12 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         return outcome
     }
 
+    func shutdown() {
+        _ = cancelSession(waitForTeardown: false)
+        // Never enter a blocking CoreAudio stop on the main thread during quit.
+        _ = engineGroup.wait(timeout: .now() + 0.5)
+    }
+
     @discardableResult
     func cancelSession(waitForTeardown: Bool = false) -> AudioCaptureOutcome? {
         let now = clock.now()
@@ -1258,6 +1270,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         let selectedDevice: AudioResolvedDevice?
         let resolvedRequestedTransport: AudioInputTransport
         var defaultTransport: AudioInputTransport = .unknown
+        var defaultDeviceID: UInt32?
         if let uid = requestedUID {
             guard let resolved = backend.resolveDevice(uid: uid) else {
                 finishEngineOperationAndKickPending()
@@ -1342,6 +1355,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 )
                 return
             }
+            defaultDeviceID = def.deviceID
             defaultTransport = def.transport
             selectedDevice = avoidsBluetoothDefault && def.transport == .bluetooth
                 ? AudioStandInClass.pick(from: devices, lidClosed: lidClosed)
@@ -1376,6 +1390,8 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             expectedDeviceID: expectedDeviceID,
             defaultTransport: defaultTransport
         )
+
+        record.defaultDeviceID = defaultDeviceID
 
         // Register configuration-change observer BEFORE applying device or starting engine.
         engine.setConfigurationChangeHandler { [weak self] in
@@ -1962,9 +1978,18 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         // Inspect engine & CoreAudio state outside the lock.
         // The default can become a headset while recording. Reuse the start
         // policy on this route change only, without scanning on a normal press.
-        if avoidNewBluetoothDefault, backend.defaultInputDevice()?.transport == .bluetooth,
-           let mic = AudioStandInClass.pick(from: backend.availableDevices(), lidClosed: backend.isLidClosed()) {
-            record.expectedDeviceID = mic.deviceID
+        if avoidNewBluetoothDefault, let current = backend.defaultInputDevice() {
+            if current.transport == .bluetooth {
+                let inputs = backend.availableDevices()
+                let closed = backend.isLidClosed()
+                let existing = inputs.first {
+                    $0.deviceID == record.defaultDeviceID && $0.hasInputChannels &&
+                    ($0.standIn == .external || ($0.standIn == .appleBuiltIn && !closed))
+                }
+                record.expectedDeviceID = (existing ?? AudioStandInClass.pick(from: inputs, lidClosed: closed))?.deviceID
+            } else if current.transport != .unknown {
+                record.defaultDeviceID = current.deviceID
+            }
         }
         let isRunning = record.engine.isRunning()
         let hwFormat = record.engine.inputFormat()
@@ -2121,7 +2146,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             record.engine.removeTap()
             record.tapInstalled = false
         }
-        record.engine.stop()
+        record.engine.prepareForRebuild()
 
         attemptInstallAndStart(
             record: record,

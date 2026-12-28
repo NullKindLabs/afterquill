@@ -21,6 +21,6 @@ Compare cold starts separately from warm starts. Compare median and p95 across a
 
 - `startToFirstBufferMs` and `startToFirstNonZeroMs` separate startup from silent headset buffers.
 - `maxBufferGapMs` measures the longest gap between delivered audio buffers. `maxLevelQueueDelayMs` measures how long a level update waited for the main actor. The latter is absent with Reduce Motion or no level updates.
-- `captureLastRouteIssue` indicates a reset to another device, a format mismatch or a stopped engine when the session attempted recovery. `captureRetryCount` counts session retries. Internal audio unit format changes do not increment that count.
+- `captureLastRouteIssue` indicates a reset to another device, a format mismatch or a stopped engine when the session attempted recovery. `captureRetryCount` counts session retries. Format changes that require a replacement unit count as session retries.
 
 For the Mac mic with headphone output, check the Afterquill process in Console for repeated switches to `CADefaultDeviceAggregate` or repeated Bluetooth profile changes. Investigate any such sequence, skipped speech, or repeatable increase in built-in microphone latency before release.

@@ -48,6 +48,16 @@ do {
     expect(!budget.allowChange(at: 3.6) && budget.exhausted, "A format loop cannot renew its budget on a session restart")
 }
 
+do {
+    var progress = InputProgress()
+    for _ in 0..<3 { expect(!progress.stalled(frames: 0), "Allow Bluetooth to connect") }
+    expect(progress.stalled(frames: 0), "Retry missing first buffer before the five second deadline")
+    for frames in [160, 160, 320, 320] {
+        expect(!progress.stalled(frames: frames), "An isolated late callback is not a stall")
+    }
+    expect(progress.stalled(frames: 320), "Recover a stopped driver before the listening watchdog")
+}
+
 // 1. Route policy.
 do {
     typealias T = AudioInputTransport

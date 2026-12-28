@@ -117,6 +117,13 @@ final class RoutedCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     func prepare() { engine().prepare() }
     func start() throws { try engine().start() }
 
+    func prepareForRebuild() {
+        existing()?.prepareForRebuild()
+        lock.lock()
+        shouldCheckRoute = true
+        lock.unlock()
+    }
+
     func stop() {
         existing()?.stop()
         lock.lock()
@@ -266,6 +273,12 @@ final class CaptureRing: @unchecked Sendable {
     }
 
     func waitForChange() { wake.wait() }
+
+    var publishedFrames: Int {
+        os_unfair_lock_lock(state.pointee.lock)
+        defer { os_unfair_lock_unlock(state.pointee.lock) }
+        return state.pointee.shared.pointee.published
+    }
 
     func status() -> (failuresInARow: Int, closed: Bool) {
         os_unfair_lock_lock(state.pointee.lock)
@@ -466,6 +479,19 @@ private final class HALPropertyListener: @unchecked Sendable {
 
 // MARK: - Input-only engine
 
+/// Check half-second intervals. Initial Bluetooth negotiation gets two seconds.
+/// Once callbacks start, allow one second of no progress before recovery.
+struct InputProgress {
+    private var previous = 0
+    private var quiet = 0
+
+    mutating func stalled(frames: Int) -> Bool {
+        quiet = frames == previous ? quiet + 1 : 0
+        previous = frames
+        return quiet >= (frames == 0 ? 4 : 2)
+    }
+}
+
 /// One budget per capture engine. Handing recovery back to the session must
 /// not renew it, or a single rate-change loop can multiply the session retries.
 struct InputRestartBudget {
@@ -483,12 +509,11 @@ struct InputRestartBudget {
 
 /// Records from one microphone through an Audio HAL unit with its output side turned off.
 ///
-/// A sample rate change restarts only the unit, at once, and the session keeps its 16 kHz stream.
-/// Everything else (a lost device, a new system default, a failed restart) goes to the session as a
-/// configuration change, so its retries and deadlines apply.
+/// The session owns recovery and deadlines. During a profile change the old
+/// unit keeps the microphone active until the replacement starts.
 final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     private let targetFormat: AVAudioFormat
-    /// Restarts happen here, never on a CoreAudio thread.
+    /// Inspect notifications away from the CoreAudio thread.
     private let control = DispatchQueue(label: "dev.nullkind.hewn.audio.input-only", qos: .userInteractive)
 
     private let handlerLock = NSLock()
@@ -501,7 +526,8 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     private var unit: AudioUnit?
     private var run: CaptureRun?
     private var hardwareSpec: AudioStreamSpec?
-    private var tapSpec: AudioStreamSpec?
+    private var stalled = false
+    private var replacing = false
     private var tapHandler: CaptureRun.Handler?
     private var listeners: [HALPropertyListener] = []
     private var started = false
@@ -562,11 +588,8 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
         return deviceID.map(AudioInputDevices.transport(forDeviceID:)) ?? .unknown
     }
 
-    /// While recording this is the format the session installed, because rate changes are handled here
-    /// and need no rebuild. Otherwise it is the live hardware format.
     func inputFormat() -> AudioStreamSpec? {
         withLock {
-            if let tapSpec, isHealthy() { return tapSpec }
             if unit == nil { _ = bindUnit() }
             return liveSpec()
         }
@@ -581,14 +604,12 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
             throw Self.failure(.invalidFormat, "No microphone input device is available.", domain: "HewnAudio", code: 1)
         }
         withLock {
-            tapSpec = format
             tapHandler = bufferHandler
         }
     }
 
     func removeTap() {
         withLock {
-            tapSpec = nil
             tapHandler = nil
             run?.discard()
         }
@@ -598,7 +619,26 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
 
     func start() throws {
         try withLock {
-            closeStartedUnit()
+            // The session invalidated the old tap. Hold its unit open through
+            // AudioOutputUnitStart so the headset stays in call mode.
+            let retiringUnit = replacing ? unit : nil
+            let retiringRun = replacing ? run : nil
+            if replacing {
+                unit = nil
+                run = nil
+                boundDeviceID = nil
+                hardwareSpec = nil
+                listeners = []
+                replacing = false
+            } else if run != nil {
+                closeUnit(discardingRest: true)
+            }
+            defer {
+                if let retiringUnit {
+                    Self.dispose(retiringUnit, run: retiringRun, discardingRest: true)
+                }
+            }
+            stalled = false
             guard !restartBudget.exhausted else {
                 throw AudioBackendError.failure(
                     reason: .retriesExhausted, message: "The microphone format kept changing.",
@@ -607,6 +647,7 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
             }
             serviceRestarted = false
             try openUnit(after: nil)
+            if let run { monitorProgress(of: run, progress: InputProgress()) }
             started = true
             // The device can go away, or the default can move, between binding and listening.
             if !isHealthy() {
@@ -713,19 +754,28 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
         }
     }
 
-    /// `start()` can reuse a unit that was bound but not started.
-    private func closeStartedUnit() {
-        if run != nil { closeUnit(discardingRest: true) }
+    func prepareForRebuild() {
+        withLock {
+            if let live = liveSpec(), let hardwareSpec, !live.matches(hardwareSpec),
+               let boundDeviceID, started, run != nil, !serviceRestarted,
+               selectedDeviceID == boundDeviceID || (selectedDeviceID == nil && AudioInputDevices.defaultInputDeviceID() == boundDeviceID) {
+                replacing = restartBudget.allowChange(at: ProcessInfo.processInfo.systemUptime)
+            }
+            started = false
+            if !replacing { closeUnit(discardingRest: true) }
+        }
+    }
+
+    private static func dispose(_ unit: AudioUnit, run: CaptureRun?, discardingRest: Bool) {
+        if run != nil { AudioOutputUnitStop(unit) }
+        AudioUnitUninitialize(unit)
+        AudioComponentInstanceDispose(unit)
+        run?.finish(discardingRest: discardingRest)
     }
 
     private func closeUnit(discardingRest: Bool) {
-        if let unit {
-            if run != nil { AudioOutputUnitStop(unit) }
-            AudioUnitUninitialize(unit)
-            AudioComponentInstanceDispose(unit)
-        }
-        // The callback memory belongs to the run, so let it go only after the unit is gone.
-        run?.finish(discardingRest: discardingRest)
+        replacing = false
+        if let unit { Self.dispose(unit, run: run, discardingRest: discardingRest) }
         unit = nil
         run = nil
         hardwareSpec = nil
@@ -742,7 +792,8 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
         listeners.append(HALPropertyListener(objectID: deviceID, selectors: [
             (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
             (kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput),
-            (kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal)
+            (kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal),
+            (kAudioDevicePropertyIOStoppedAbnormally, kAudioObjectPropertyScopeGlobal)
         ], handler: changed))
         let system = AudioObjectID(kAudioObjectSystemObject)
         if selectedDeviceID == nil {
@@ -761,30 +812,29 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
         }))
     }
 
-    /// Compares the unit with the live hardware. `troubled` is a run whose hardware stopped handing over
-    /// audio. A headset can do that for a moment while it connects, so with an unchanged format the
-    /// session retries it, spaced out and inside its deadline, and the restart budget stays untouched.
+    // Catch a driver that stops callbacks without removing the device, including before buffer one.
+    private func monitorProgress(of observed: CaptureRun, progress: InputProgress) {
+        control.asyncAfter(deadline: .now() + 0.5) { [weak self, weak observed] in
+            guard let self, let observed,
+                  self.withLock({ self.started && self.run === observed }) else { return }
+            var next = progress
+            if next.stalled(frames: observed.ring.publishedFrames) {
+                self.reconcile(troubled: observed)
+            } else {
+                self.monitorProgress(of: observed, progress: next)
+            }
+        }
+    }
+
     private func reconcile(troubled: CaptureRun?) {
         let needsSession: Bool = withLock {
             guard started, let run else { return false }
-            if let troubled, troubled !== run { return false }
-            guard isHealthy() else { return true }
-            let live = liveSpec()
-            if let live, let hardwareSpec, live.matches(hardwareSpec) {
-                guard troubled != nil else { return false }
-                closeUnit(discardingRest: false)
-                return true
+            if let troubled {
+                guard troubled === run else { return false }
+                stalled = true
             }
-
-            let previous = run
-            closeUnit(discardingRest: false)
-            guard restartBudget.allowChange(at: ProcessInfo.processInfo.systemUptime) else { return true }
-            do {
-                try openUnit(after: previous)
-                return false
-            } catch {
-                return true
-            }
+            guard isHealthy(), let live = liveSpec(), let hardwareSpec else { return true }
+            return !live.matches(hardwareSpec)
         }
         guard needsSession else { return }
         handlerLock.lock()
@@ -794,7 +844,12 @@ final class InputOnlyCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     }
 
     private func isHealthy() -> Bool {
-        guard started, run != nil, !serviceRestarted, let boundDeviceID, Self.isAlive(boundDeviceID) else { return false }
+        guard started, run != nil, !stalled, !serviceRestarted, let unit, let boundDeviceID,
+              Self.isAlive(boundDeviceID) else { return false }
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0,
+                                &running, &size) == noErr, running == 0 { return false }
         // Without a selection, follow the system default. It can be missing for a moment during a change.
         if selectedDeviceID == nil, let current = AudioInputDevices.defaultInputDeviceID(), current != boundDeviceID {
             return false

@@ -766,6 +766,8 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
         sessionController.stopSession(reason: reason, waitForTeardown: waitForTeardown)
     }
 
+    func shutdown() { sessionController.shutdown() }
+
     @discardableResult
     func cancelSession(waitForTeardown: Bool = false) -> AudioCaptureOutcome? {
         sessionController.cancelSession(waitForTeardown: waitForTeardown)
