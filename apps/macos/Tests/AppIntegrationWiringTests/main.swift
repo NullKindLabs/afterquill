@@ -656,15 +656,18 @@ do {
     diag.stoppedAt = 3.42
     diag.frameCount = 32_000
     diag.retryCount = 1
+    diag.lastRouteIssue = "formatMismatch"
+    diag.maxBufferGap = 0.125
     diag.appendFormatChange(at: 1.2, generation: 9, spec: sampleSpec)
     diag.errorDomain = "/Users/secret/raw path or UID"
     diag.errorCode = 35
-    let summary = SessionDiagnosticsCorrelator.summarize(
+    var summary = SessionDiagnosticsCorrelator.summarize(
         gestureID: 7,
         gestureEvents: traceBuffer,
         diagnostics: diag,
         outcome: "finished"
     )
+    summary.maxLevelQueueDelay = 0.012
     var latencyTrace = LatencyTrace(trigger: "hold", releaseAt: 3.42)
     latencyTrace.applyCapture(summary)
     latencyTrace.applyDeliveryOutcome(method: "axSelectedText", clipboardStatus: "notRequested")
@@ -674,6 +677,8 @@ do {
     expect(record.gestureDownToAcceptedMs == 252, "latency record computes down-to-accepted ms")
     expect(record.startToEngineCreatedMs == 50 && record.startToEngineReturnMs == 180 && record.startToFirstBufferMs == 420,
            "latency record computes audio startup stage timings")
+    expect(record.maxBufferGapMs == 125 && record.maxLevelQueueDelayMs == 12 && record.captureLastRouteIssue == "formatMismatch",
+           "separate input delivery gaps from main actor queue delay")
     expect(record.captureDurationMs == 2420 && record.captureFrameCount == 32_000 && record.captureRetryCount == 1 && record.captureFormatChangeCount == 1,
            "latency record records capture duration, frames, retries, and format changes")
     expect(record.requestedTransport == "bluetooth" && record.actualTransport == "bluetooth",

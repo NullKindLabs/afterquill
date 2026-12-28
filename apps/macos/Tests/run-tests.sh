@@ -71,6 +71,7 @@ run_swift_test AudioRecorderSessionTests -O -swift-version 6 \
   "$APP_DIR/Tests/AudioRecorderSessionTests/main.swift"
 
 run_swift_test RecordingCueAuditTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/RecordingCue.swift" \
   "$APP_DIR/Sources/HewnApp/RecordingCueWave.swift" \
   "$APP_DIR/Sources/HewnApp/DictationGesture.swift" \
   "$APP_DIR/Tests/RecordingCueAuditTests/main.swift"
@@ -144,12 +145,23 @@ clang -O2 -fobjc-arc -fmodules -c \
   -I"$APP_DIR/Sources/HewnAudioShim/include" \
   -o "$OUT_DIR/HewnAudioShim.o"
 
+run_swift_test InputOnlyCaptureTests -O -swift-version 6 \
+  -import-objc-header "$APP_DIR/Sources/HewnAudioShim/include/HewnAudioShim.h" \
+  "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
+  "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
+  "$APP_DIR/Sources/HewnApp/PauseTracker.swift" \
+  "$APP_DIR/Sources/HewnApp/AudioRecorder.swift" \
+  "$APP_DIR/Sources/HewnApp/InputOnlyCapture.swift" \
+  "$APP_DIR/Tests/InputOnlyCaptureTests/main.swift" \
+  "$OUT_DIR/HewnAudioShim.o"
+
 run_swift_test RecordingSegmentsTests -O -swift-version 6 \
   -import-objc-header "$APP_DIR/Sources/HewnAudioShim/include/HewnAudioShim.h" \
   "$APP_DIR/Sources/HewnApp/AudioRecorderSession.swift" \
   "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
   "$APP_DIR/Sources/HewnApp/PauseTracker.swift" \
   "$APP_DIR/Sources/HewnApp/AudioRecorder.swift" \
+  "$APP_DIR/Sources/HewnApp/InputOnlyCapture.swift" \
   "$APP_DIR/Tests/RecordingSegmentsTests/main.swift" \
   "$OUT_DIR/HewnAudioShim.o"
 
@@ -159,6 +171,7 @@ run_swift_test LiveTranscriptionTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/RecordingSegments.swift" \
   "$APP_DIR/Sources/HewnApp/PauseTracker.swift" \
   "$APP_DIR/Sources/HewnApp/AudioRecorder.swift" \
+  "$APP_DIR/Sources/HewnApp/InputOnlyCapture.swift" \
   "$APP_DIR/Sources/HewnApp/Models.swift" \
   "$APP_DIR/Sources/HewnApp/TranscriptPrefix.swift" \
   "$APP_DIR/Sources/HewnApp/LiveTranscription.swift" \

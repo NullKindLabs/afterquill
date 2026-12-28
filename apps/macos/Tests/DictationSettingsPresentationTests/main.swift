@@ -296,6 +296,13 @@ do {
         "Bluetooth default help does not claim a skip when the setting is off"
     )
 
+    for skip in [false, true] {
+        let text = DictationSettingsSummary.helpText(
+            preferredUID: "", devices: devices, devicesLoaded: true, bluetoothDefaultMic: true,
+            defaultLabel: "Headset", replacementLabel: "Mac mic", avoidsBluetoothMicrophone: skip
+        )
+        t.expect(text.contains("Headset") && text.contains("Mac mic") == skip, "Preview follows the skip setting")
+    }
     let skipOn = BluetoothMicrophoneToggle.resolve(isOn: true, preferredUID: "")
     let skipOff = BluetoothMicrophoneToggle.resolve(isOn: false, preferredUID: "")
     let pinned = BluetoothMicrophoneToggle.resolve(isOn: true, preferredUID: "buds")

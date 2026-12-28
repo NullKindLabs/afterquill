@@ -208,6 +208,7 @@ final class AppState: ObservableObject {
     var hasInterruptedPartialSpeech: Bool { !interruptedPartialSamples.isEmpty }
     private var gestureTraceEvents: [GestureTraceEvent] = []
     private var activeCaptureSummary: CaptureLatencySummary?
+    private var maxLevelQueueDelay: TimeInterval?
     /// A Review draft set aside while an Option press is still ambiguous or starting.
     private var setAsideDraft: SetAsideDraft?
 
@@ -330,6 +331,10 @@ final class AppState: ObservableObject {
                 guard !self.effectiveReduceMotion else {
                     if self.audioLevel != 0 { self.audioLevel = 0 }
                     return
+                }
+                if self.appSettings.latencyDiagnostics {
+                    let delay = ProcessInfo.processInfo.systemUptime - sampleTime
+                    self.maxLevelQueueDelay = max(self.maxLevelQueueDelay ?? 0, delay)
                 }
                 let smoothed = self.indicatorSampler.ingest(level: Double(level), at: sampleTime)
                 self.audioLevel = smoothed
@@ -691,7 +696,7 @@ final class AppState: ObservableObject {
             fallbackErrorDomain: errorDomain,
             fallbackErrorCode: errorCode
         )
-        summary.firstNonZeroAt = diagnostics.firstNonZeroAt
+        summary.maxLevelQueueDelay = maxLevelQueueDelay
         var trace = LatencyTrace(trigger: trigger, releaseAt: diagnostics.stoppedAt ?? diagnostics.startRequestedAt)
         trace.applyCapture(summary)
         trace.confirmationAt = ProcessInfo.processInfo.systemUptime
@@ -1037,6 +1042,7 @@ final class AppState: ObservableObject {
         lastFailureSuggestsBuiltInMic = false
         interruptedPartialSamples = []
         activeCaptureSummary = nil
+        maxLevelQueueDelay = nil
         if let gestureId {
             gestureTraceEvents.removeAll { $0.gestureId != gestureId }
         } else {
@@ -1212,7 +1218,6 @@ final class AppState: ObservableObject {
                     diagnostics: result.diagnostics,
                     outcome: "finished"
                 )
-                activeCaptureSummary?.firstNonZeroAt = result.diagnostics.firstNonZeroAt
             }
             guard result.hasUsableAudio, result.hasNonZeroAudio else {
                 live?.cancel()
@@ -1398,6 +1403,7 @@ final class AppState: ObservableObject {
             guard let self, self.currentSessionId == sessionId else { return }
             if self.activeSession?.stage == .cancelled { return }
 
+            self.activeCaptureSummary?.maxLevelQueueDelay = self.maxLevelQueueDelay
             let captureSummary = self.activeCaptureSummary
             self.activeCaptureSummary = nil
             var trace: LatencyTrace? = latencyEnabled
@@ -1728,7 +1734,6 @@ final class AppState: ObservableObject {
                     diagnostics: result.diagnostics,
                     outcome: "finished"
                 )
-                activeCaptureSummary?.firstNonZeroAt = result.diagnostics.firstNonZeroAt
             }
             if result.hasUsableAudio, result.hasNonZeroAudio {
                 runTranscriptionPipeline(

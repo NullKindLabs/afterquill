@@ -232,6 +232,8 @@ struct AudioCaptureDiagnostics: Codable, Equatable, Sendable {
     var stoppedAt: TimeInterval?
     var frameCount: Int
     var retryCount: Int
+    var lastRouteIssue: String? = nil
+    var maxBufferGap: TimeInterval? = nil
     var formatChanges: [AudioFormatChangeRecord]
     var retries: [AudioRetryRecord]
     var events: [AudioDiagnosticEntry]
@@ -515,12 +517,23 @@ extension AudioCaptureBackend {
 final class AudioCaptureSessionController: @unchecked Sendable {
     typealias EventDispatcher = @Sendable (@escaping @Sendable () -> Void) -> Void
 
+    // A stop may undo the headset profile switch. Distinguish that cycle from
+    // a connecting device making progress through different input formats.
+    private struct RouteMismatch: Equatable {
+        let installed: AudioStreamSpec?
+        let observed: AudioStreamSpec?
+        let deviceID: UInt32?
+        let running: Bool
+    }
+
     private final class EngineRecord: @unchecked Sendable {
         let engine: any AudioCaptureEngine
-        let expectedDeviceID: UInt32?
+        var expectedDeviceID: UInt32?
         var observerAttached = false
         var tapInstalled = false
         var activeFormat: AudioStreamSpec?
+        var lastMismatch: RouteMismatch?
+        var identicalMismatches = 0
         var actualTransport: AudioInputTransport = .unknown
         /// Last known transport of the system default. Used only without `expectedDeviceID`.
         var defaultTransport: AudioInputTransport
@@ -548,6 +561,8 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         /// share it, so a route that keeps dropping still ends. Steady audio clears both.
         var recoveryDeadlineAt: TimeInterval?
         var recoveryCount = 0
+        // A brief burst of audio between aggregate resets is not a stable route.
+        var deviceResets = 0
         /// Whether a Bluetooth system default may be replaced by another microphone.
         var avoidsBluetoothDefault: Bool
         /// Recording from a replacement that the user did not choose.
@@ -1939,11 +1954,18 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         }
         record = existing
         requestedTransport = session.diagnostics.requestedTransport
+        let avoidNewBluetoothDefault = session.avoidsBluetoothDefault && record.expectedDeviceID == nil
         engineInFlight = true
         engineGroup.enter()
         lock.unlock()
 
         // Inspect engine & CoreAudio state outside the lock.
+        // The default can become a headset while recording. Reuse the start
+        // policy on this route change only, without scanning on a normal press.
+        if avoidNewBluetoothDefault, backend.defaultInputDevice()?.transport == .bluetooth,
+           let mic = AudioStandInClass.pick(from: backend.availableDevices(), lidClosed: backend.isLidClosed()) {
+            record.expectedDeviceID = mic.deviceID
+        }
         let isRunning = record.engine.isRunning()
         let hwFormat = record.engine.inputFormat()
         let effectiveID = record.engine.effectiveInputDeviceID()
@@ -1967,6 +1989,8 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                !session.finalized {
                 session.routeChangedAt = nil
                 session.diagnostics.actualTransport = actualTransport
+                record.lastMismatch = nil
+                record.identicalMismatches = 0
                 session.diagnostics.appendEvent(at: clock.now(), kind: "configNoOp", generation: generation)
             }
             lock.unlock()
@@ -2000,7 +2024,21 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                 session.recoveryDeadlineAt = now + config.recoveryDeadlineSeconds
             }
         }
-        if !hasRebuildBudget(session, at: now) {
+        // A stopped engine alone can still recover while Bluetooth connects.
+        // Count device resets until steady audio. Count identical format changes only during startup.
+        let mismatch = RouteMismatch(installed: record.activeFormat, observed: hwFormat,
+                                     deviceID: effectiveID, running: isRunning)
+        if !deviceOK { session.deviceResets += 1 }
+        if !session.hasReceivedBuffer && !formatOK {
+            record.identicalMismatches = record.lastMismatch == mismatch ? record.identicalMismatches + 1 : 1
+            record.lastMismatch = mismatch
+        } else {
+            record.lastMismatch = nil
+            record.identicalMismatches = 0
+        }
+        session.diagnostics.lastRouteIssue = !deviceOK ? "deviceMismatch" : !formatOK ? "formatMismatch" : "engineStopped"
+        let routeLoop = session.deviceResets > config.maxRetries || record.identicalMismatches > config.maxRetries
+        if routeLoop || !hasRebuildBudget(session, at: now) {
             exhausted = true
         } else {
             session.retryCount += 1
@@ -2033,10 +2071,13 @@ final class AudioCaptureSessionController: @unchecked Sendable {
             Self.tearDownEngine(record)
             finishEngineOperationAndKickPending()
             let failureReason: AudioCaptureFailureReason = !deviceOK ? .deviceMismatch : .retriesExhausted
-            failAttempt(
-                sessionID: sessionID,
-                generation: generation,
-                failure: AudioCaptureFailure(
+            // A loop can affect both the stand-in and the Bluetooth default.
+            // Retrying on the default would start the same cycle a second time.
+            let finish = routeLoop ? failOrInterrupt : failAttempt
+            finish(
+                sessionID,
+                generation,
+                AudioCaptureFailure(
                     reason: failureReason,
                     message: failureReason == .deviceMismatch
                         ? "Microphone route changed away from the selected device."
@@ -2142,6 +2183,9 @@ final class AudioCaptureSessionController: @unchecked Sendable {
         }
 
         session.lastBufferUptime = now
+        if let previous = session.diagnostics.lastBufferAt {
+            session.diagnostics.maxBufferGap = max(session.diagnostics.maxBufferGap ?? 0, now - previous)
+        }
         session.diagnostics.lastBufferAt = now
         if let prevFormat = session.lastBufferFormat {
             if !prevFormat.matches(format) {
@@ -2196,6 +2240,7 @@ final class AudioCaptureSessionController: @unchecked Sendable {
                     session.routeChangedAt = nil
                     session.recoveryDeadlineAt = nil
                     session.recoveryCount = 0
+                    session.deviceResets = 0
                     session.diagnostics.appendEvent(at: now, kind: "retryBudgetReset", generation: generation)
                 }
             } else {

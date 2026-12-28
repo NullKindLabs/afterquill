@@ -1524,6 +1524,83 @@ do {
     h.assertCleanTeardown()
 }
 
+// A headset switches profiles on start and reverts on stop. Each rebuild
+// therefore installs exactly the same stale format and never sees a buffer.
+do {
+    let h = Harness()
+    h.backend.enqueueBehavior(.init(
+        format: widebandFormat,
+        startHook: { engine in
+            engine.setFormat(AudioStreamSpec(sampleRate: 16_000, channelCount: 1))
+            engine.emitConfigChange()
+        },
+        stopHook: { engine in
+            engine.setFormat(AudioStreamSpec(sampleRate: 48_000, channelCount: 1))
+        }
+    ))
+    _ = h.controller.startSession(gestureID: "profile-loop", requestedUID: nil)
+    h.scheduler.runReady()
+    let engine = h.backend.createdEngines[0]
+    h.scheduler.advance(by: 5.1)
+    expect(engine.metrics.startCalls == 3, "Stop a repeated no-audio profile loop after two retries, got \(engine.metrics.startCalls) starts")
+    if case .failed(_, let failure, _)? = h.events.withLock({ $0.last }) {
+        expect(failure.reason == .retriesExhausted, "Report a repeated route failure")
+    } else {
+        expect(false, "Expected profile-loop failure")
+    }
+    h.assertCleanTeardown()
+}
+
+// The default aggregate takes over after the pin. Running state can change
+// between resets and a few buffers may get through before the next reset.
+for receivedAudio in [false, true] {
+    let h = Harness()
+    _ = h.controller.startSession(gestureID: "aggregate-reset", requestedUID: nil, avoidBluetoothDefault: true)
+    h.scheduler.runReady()
+    let engine = h.backend.createdEngines[0]
+    for index in 0..<3 {
+        if receivedAudio { engine.emitBuffer([0.5], format: stdFormat) }
+        engine.running = index != 1
+        engine.setEffectiveDevice(id: 999, transport: .aggregate)
+        engine.emitConfigChange()
+        h.scheduler.advance(by: 0.2)
+    }
+    expect(h.backend.createdEngines.count == 1, "Repeated resets must not open the Bluetooth default")
+    expect(engine.metrics.startCalls == 3, "Stop re-pinning after two unsuccessful recoveries")
+    switch h.events.withLock({ $0.last }) {
+    case .interrupted(_, let f, let count, _, let d) where receivedAudio:
+        expect(f.reason == .deviceMismatch && count == 3 && d.lastRouteIssue == "deviceMismatch", "Keep partial samples after input drift")
+    case .failed(_, let f, let d) where !receivedAudio:
+        expect(f.reason == .deviceMismatch && d.lastRouteIssue == "deviceMismatch", "Report route drift before audio")
+    default:
+        expect(false, "Expected a terminal event for repeated aggregate resets")
+    }
+    h.assertCleanTeardown()
+}
+
+// Connecting a headset can change the default input while recording.
+for skip in [true, false] {
+    let h = Harness()
+    h.backend.configureDevices([("builtin", builtInMic)], defaultUID: "builtin")
+    _ = h.controller.startSession(gestureID: "connect", requestedUID: nil, avoidBluetoothDefault: skip)
+    h.scheduler.runReady()
+    let engine = h.backend.createdEngines[0]
+    engine.emitBuffer([0.4], format: stdFormat)
+    h.backend.configureDevices([("builtin", builtInMic), ("buds", budsMic)], defaultUID: "buds")
+    engine.setEffectiveDevice(id: budsMic.deviceID, transport: .bluetooth)
+    engine.emitConfigChange()
+    h.scheduler.advance(by: 0.2)
+    expect(engine.effectiveInputDeviceID() == (skip ? builtInMic.deviceID : budsMic.deviceID),
+           "Respect Bluetooth preference when default changes during capture")
+    engine.emitBuffer([0.6], format: stdFormat)
+    if case .finished(let result)? = h.controller.stopSession(waitForTeardown: true) {
+        expect(result.samples == [0.4, 0.6], "Retain audio across the default change")
+    } else {
+        expect(false, "Expected a complete recording after the default changed")
+    }
+    h.assertCleanTeardown()
+}
+
 // 23b. A Bluetooth link that fails to start for 1.5 s is retried until it connects.
 do {
     let h = Harness()

@@ -59,6 +59,9 @@ struct CaptureLatencySummary: Equatable, Sendable {
     var stoppedAt: TimeInterval? = nil
     var frameCount: Int? = nil
     var retryCount: Int? = nil
+    var lastRouteIssue: String? = nil
+    var maxBufferGap: TimeInterval? = nil
+    var maxLevelQueueDelay: TimeInterval? = nil
     var formatChangeCount: Int? = nil
     var requestedTransport: String? = nil
     var actualTransport: String? = nil
@@ -117,6 +120,9 @@ struct LatencyRecord: Codable, Equatable, Sendable {
     var captureDurationMs: UInt64? = nil
     var captureFrameCount: Int? = nil
     var captureRetryCount: Int? = nil
+    var captureLastRouteIssue: String? = nil
+    var maxBufferGapMs: UInt64? = nil
+    var maxLevelQueueDelayMs: UInt64? = nil
     var captureFormatChangeCount: Int? = nil
     var requestedTransport: String? = nil
     var actualTransport: String? = nil
@@ -251,6 +257,11 @@ struct LatencyTrace: Equatable, Sendable {
             captureDurationMs: milliseconds(from: cap?.startRequestedAt, to: cap?.stoppedAt),
             captureFrameCount: cap?.frameCount,
             captureRetryCount: cap?.retryCount,
+            captureLastRouteIssue: cap?.lastRouteIssue.flatMap {
+                ["deviceMismatch", "formatMismatch", "engineStopped"].contains($0) ? $0 : nil
+            },
+            maxBufferGapMs: milliseconds(from: 0, to: cap?.maxBufferGap),
+            maxLevelQueueDelayMs: milliseconds(from: 0, to: cap?.maxLevelQueueDelay),
             captureFormatChangeCount: cap?.formatChangeCount,
             requestedTransport: CaptureLatencySummary.sanitizeTransport(cap?.requestedTransport),
             actualTransport: CaptureLatencySummary.sanitizeTransport(cap?.actualTransport),

@@ -95,8 +95,11 @@ enum AudioInputDevices {
     }
 
     static func resolvedDevices() -> [AudioResolvedDevice] {
-        let defaultID = defaultInputDeviceID()
-        return available().map { device in
+        resolvedDevices(in: available(), defaultID: defaultInputDeviceID())
+    }
+
+    static func resolvedDevices(in devices: [AudioInputDevice], defaultID: AudioDeviceID?) -> [AudioResolvedDevice] {
+        devices.map { device in
             AudioResolvedDevice(
                 deviceID: device.deviceID,
                 transport: device.transport,
@@ -138,8 +141,22 @@ enum AudioInputDevices {
     }
 
     static func defaultInputDeviceID() -> AudioDeviceID? {
+        defaultDeviceID(kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    /// True when `AVAudioEngine` would touch a Bluetooth device while recording from `selected`
+    /// (`nil` means System default). Reads only a few cached properties.
+    static func routeNeedsInputOnlyCapture(selected: AudioDeviceID?) -> Bool {
+        CaptureRoutePolicy.needsInputOnly(
+            selectedInput: selected.map(transport(forDeviceID:)),
+            defaultInput: defaultInputDeviceID().map(transport(forDeviceID:)),
+            defaultOutput: defaultDeviceID(kAudioHardwarePropertyDefaultOutputDevice).map(transport(forDeviceID:))
+        )
+    }
+
+    private static func defaultDeviceID(_ selector: AudioObjectPropertySelector) -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -161,11 +178,6 @@ enum AudioInputDevices {
     static func resolve(preferredUID: String?, in devices: [AudioInputDevice]) -> AudioInputDevice? {
         guard let preferredUID, !preferredUID.isEmpty else { return nil }
         return devices.first { $0.uid == preferredUID }
-    }
-
-    static func isBluetoothDefault(in devices: [AudioInputDevice] = available()) -> Bool {
-        guard let defaultID = defaultInputDeviceID() else { return false }
-        return devices.first { $0.deviceID == defaultID }?.isBluetooth ?? false
     }
 
     static func transport(forDeviceID deviceID: AudioDeviceID) -> AudioInputTransport {
@@ -219,7 +231,11 @@ enum AudioInputDevices {
     /// Reads the live hardware input stream format directly from the AudioUnit because
     /// `AVAudioInputNode.outputFormat(forBus: 0)` can stay stale after switching devices.
     static func inputHardwareFormat(for inputNode: AVAudioInputNode) -> AVAudioFormat? {
-        guard let audioUnit = inputNode.audioUnit else { return nil }
+        guard let audioUnit = inputNode.audioUnit, var asbd = inputHardwareFormat(of: audioUnit) else { return nil }
+        return AVAudioFormat(streamDescription: &asbd)
+    }
+
+    static func inputHardwareFormat(of audioUnit: AudioUnit) -> AudioStreamBasicDescription? {
         var asbd = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         let status = AudioUnitGetProperty(
@@ -236,12 +252,15 @@ enum AudioInputDevices {
               asbd.mChannelsPerFrame > 0 else {
             return nil
         }
-        return AVAudioFormat(streamDescription: &asbd)
+        return asbd
     }
 
     /// Reads back the AudioDeviceID currently bound to the input AudioUnit.
     static func effectiveDeviceID(for inputNode: AVAudioInputNode) -> AudioDeviceID? {
-        guard let audioUnit = inputNode.audioUnit else { return nil }
+        inputNode.audioUnit.flatMap(effectiveDeviceID(of:))
+    }
+
+    static func effectiveDeviceID(of audioUnit: AudioUnit) -> AudioDeviceID? {
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         let status = AudioUnitGetProperty(
@@ -259,6 +278,10 @@ enum AudioInputDevices {
     @discardableResult
     static func apply(deviceID: AudioDeviceID, to inputNode: AVAudioInputNode) -> OSStatus {
         guard let audioUnit = inputNode.audioUnit else { return kAudioUnitErr_NoConnection }
+        return apply(deviceID: deviceID, to: audioUnit)
+    }
+
+    static func apply(deviceID: AudioDeviceID, to audioUnit: AudioUnit) -> OSStatus {
         var id = deviceID
         return AudioUnitSetProperty(
             audioUnit,
@@ -347,14 +370,21 @@ enum AudioInputDevices {
 /// Read-only CoreAudio enumeration snapshot. Run `discover()` off the main actor.
 struct AudioInputDeviceSnapshot: Equatable, Sendable {
     let devices: [AudioInputDevice]
-    let bluetoothDefaultMic: Bool
+    let defaultInput: AudioInputDevice?
+    let standIn: AudioInputDevice?
+    var bluetoothDefaultMic: Bool { defaultInput?.isBluetooth == true }
 
     static func discover() -> AudioInputDeviceSnapshot {
         let devices = AudioInputDevices.available()
-        return AudioInputDeviceSnapshot(
-            devices: devices,
-            bluetoothDefaultMic: AudioInputDevices.isBluetoothDefault(in: devices)
-        )
+        let defaultID = AudioInputDevices.defaultInputDeviceID()
+        let current = devices.first { $0.deviceID == defaultID }
+        var replacement: AudioInputDevice?
+        if current?.isBluetooth == true {
+            let inputs = AudioInputDevices.resolvedDevices(in: devices, defaultID: defaultID)
+            let choice = AudioStandInClass.pick(from: inputs, lidClosed: LaptopLid.isClosed())
+            replacement = devices.first { $0.deviceID == choice?.deviceID }
+        }
+        return AudioInputDeviceSnapshot(devices: devices, defaultInput: current, standIn: replacement)
     }
 }
 
@@ -386,7 +416,8 @@ enum LaptopLid {
     }
 }
 
-/// AVAudioEngine-backed engine adapter for `AudioCaptureSessionController`.
+/// AVAudioEngine-backed engine adapter for `AudioCaptureSessionController`. Used while no Bluetooth
+/// device is in the route; otherwise see `InputOnlyCaptureEngine`.
 private final class AVAudioCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let targetFormat: AVAudioFormat
@@ -567,7 +598,7 @@ private final class AVAudioCaptureEngine: AudioCaptureEngine, @unchecked Sendabl
     }
 }
 
-private struct AVAudioEngineCaptureBackend: AudioCaptureBackend {
+private struct SystemCaptureBackend: AudioCaptureBackend {
     let targetSampleRate: Double
 
     func availableDevices() -> [AudioResolvedDevice] {
@@ -587,7 +618,11 @@ private struct AVAudioEngineCaptureBackend: AudioCaptureBackend {
     }
 
     func makeEngine() -> any AudioCaptureEngine {
-        AVAudioCaptureEngine(targetSampleRate: targetSampleRate)
+        RoutedCaptureEngine(
+            makeStandard: { [targetSampleRate] in AVAudioCaptureEngine(targetSampleRate: targetSampleRate) },
+            makeInputOnly: { [targetSampleRate] in InputOnlyCaptureEngine(targetSampleRate: targetSampleRate) },
+            needsInputOnly: { AudioInputDevices.routeNeedsInputOnlyCapture(selected: $0) }
+        )
     }
 }
 
@@ -642,7 +677,7 @@ final class AudioRecorder: AudioSessionRecording, @unchecked Sendable {
         ),
         eventDispatcher: AudioCaptureSessionController.EventDispatcher? = nil
     ) {
-        let resolvedBackend = backend ?? AVAudioEngineCaptureBackend(targetSampleRate: config.targetSampleRate)
+        let resolvedBackend = backend ?? SystemCaptureBackend(targetSampleRate: config.targetSampleRate)
         self.sessionController = AudioCaptureSessionController(
             backend: resolvedBackend,
             config: config,
