@@ -26,6 +26,8 @@ Both metadata files are included in `SHA256SUMS.txt` and verified before upload.
 
 ### `appcast.xml` details
 
+Signing and verification require Python 3 on the release runner. Both steps read the main app’s Info.plist inside the ZIP and require its SUPublicEDKey and CFBundleVersion to match the configured Sparkle key and release version.
+
 - `sparkle:version` and `sparkle:shortVersionString` use the full packaged SemVer version from the tag (without leading `v`), including prereleases such as `0.1.0-alpha.15`.
 - `sparkle:minimumSystemVersion` is `13.0`.
 - The enclosure URL is exactly the trusted release asset:

@@ -299,6 +299,45 @@ function parseSparkleAttributes(output) {
   return { signature: match[1], length: Number(match[2]) };
 }
 
+// Read only the main bundle's plist. Nested Sparkle helpers have their own
+// Info.plists. Python's standard library handles both XML and binary plists.
+function verifySparkleBundle(zipPath, publicKey, version, env) {
+  const inspect = `
+import json, plistlib, stat, sys, zipfile
+
+class UniqueDict(dict):
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError("duplicate plist key")
+        super().__setitem__(key, value)
+
+path = "Afterquill.app/Contents/Info.plist"
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    entries = [e for e in archive.infolist() if e.filename.casefold() == path.casefold()]
+    if len(entries) != 1 or entries[0].orig_filename != path:
+        raise ValueError("missing or ambiguous bundle plist")
+    entry = entries[0]
+    if stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG) or entry.file_size > 1024 * 1024:
+        raise ValueError("invalid bundle plist entry")
+    info = plistlib.loads(archive.read(entry), dict_type=UniqueDict)
+    print(json.dumps([info.get("SUPublicEDKey"), info.get("CFBundleVersion")]))
+`;
+  let embeddedKey, embeddedVersion;
+  try {
+    const result = runTool("python3", ["-I", "-c", inspect, zipPath], { env: cleanChildEnv(env) });
+    [embeddedKey, embeddedVersion] = JSON.parse(result.stdout);
+  } catch (error) {
+    if (error.message.startsWith("could not run python3")) throw error;
+    throw new Error("Sparkle ZIP must contain one valid Afterquill.app/Contents/Info.plist");
+  }
+  if (embeddedKey !== publicKey.base64) {
+    throw new Error("Sparkle ZIP SUPublicEDKey is missing or does not match the configured public key");
+  }
+  if (embeddedVersion !== version) {
+    throw new Error("Sparkle ZIP CFBundleVersion is missing or does not match the release version");
+  }
+}
+
 function sparkleSign(toolPath, privateKey, targetPath, env, secrets, expectAttributes) {
   try {
     const result = runTool(
@@ -704,6 +743,7 @@ export function generateUpdateMetadata(options = {}) {
     const zipPath = join(dir, assets.zip.file);
     requireNonEmptyFile(zipPath, assets.zip.file);
     const zipBytes = readFileSync(zipPath);
+    verifySparkleBundle(zipPath, config.sparkle.publicKey, version, env);
     const attributes = sparkleSign(
       sparkleTool,
       config.sparkle.privateKey.base64,
@@ -850,6 +890,7 @@ export function verifyUpdateMetadata(options = {}) {
         zipFile: assets.zip.file,
         zipBytes,
       });
+      verifySparkleBundle(zipPath, publicKey, version, env);
       verified.sparkle = true;
     } catch (error) {
       errors.push(`appcast.xml: ${error.message}`);

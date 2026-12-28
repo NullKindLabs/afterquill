@@ -187,6 +187,21 @@ function fixtureRelease(root, version = VERSION) {
   return dir;
 }
 
+function writeAppZip(dir, info, mode = "xml") {
+  const zip = expectedAssets(VERSION).find((asset) => asset.kind === "app-zip");
+  const result = spawnSync("python3", ["-I", "-c", `
+import json, plistlib, sys, zipfile
+path, info, mode = sys.argv[1:]
+fmt = plistlib.FMT_BINARY if mode == "binary" else plistlib.FMT_XML
+data = plistlib.dumps(json.loads(info), fmt=fmt)
+with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+    archive.writestr("Afterquill.app/Contents/Frameworks/Sparkle.framework/Resources/Info.plist", data)
+    for _ in range({"missing": 0, "duplicate": 2}.get(mode, 1)):
+        archive.writestr("Afterquill.app/Contents/Info.plist", b"invalid" if mode == "invalid" else data)
+`, join(dir, zip.file), JSON.stringify(info), mode], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+}
+
 function setupToolStubs(root) {
   const tools = join(root, "tools");
   mkdirSync(tools, { recursive: true });
@@ -380,12 +395,44 @@ test("partial key configuration fails closed before invoking any signing tool", 
   }
 });
 
+test("Sparkle rejects mismatched or unreadable packaged metadata before signing", { skip: process.platform === "win32" }, () => {
+  const root = makeTempDir("bundle");
+  try {
+    const dir = fixtureRelease(root);
+    const sparkle = sparkleKeyPair();
+    const env = baseTestEnv({
+      [ENV.sparklePublicKey]: sparkle.publicEnv,
+      [ENV.sparklePrivateKey]: sparkle.privateEnv,
+      SPARKLE_SIGN_UPDATE: "/nonexistent/sign_update",
+    });
+    const valid = { SUPublicEDKey: sparkle.publicEnv, CFBundleVersion: VERSION };
+    for (const [info, mode, expected] of [
+      [null, "not a ZIP", /Info\.plist/],
+      [valid, "missing", /Info\.plist/],
+      [valid, "duplicate", /Info\.plist/],
+      [valid, "invalid", /Info\.plist/],
+      [{ CFBundleVersion: VERSION }, "xml", /SUPublicEDKey/],
+      [{ ...valid, SUPublicEDKey: sparkleKeyPair().publicEnv }, "binary", /SUPublicEDKey/],
+      [{ SUPublicEDKey: sparkle.publicEnv }, "xml", /CFBundleVersion/],
+      [{ ...valid, CFBundleVersion: "0.1.0" }, "binary", /CFBundleVersion/],
+    ]) {
+      if (info) writeAppZip(dir, info, mode);
+      writeFileSync(join(dir, "appcast.xml"), "stale");
+      assert.throws(() => generateUpdateMetadata({ dir, version: VERSION, tag: TAG, env }), expected);
+      assert.deepEqual(updateMetadataFilesInDir(dir), []);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("signed Sparkle appcast and Tauri latest.json generation, verification, and checksums", { skip: process.platform === "win32" }, async () => {
   const root = makeTempDir("signed");
   try {
     const dir = fixtureRelease(root);
     const tools = setupToolStubs(root);
     const sparkle = sparkleKeyPair();
+    writeAppZip(dir, { SUPublicEDKey: sparkle.publicEnv, CFBundleVersion: VERSION });
     const tauri = tauriKeyPair();
     const password = "test-updater-password-not-for-release";
     const env = baseTestEnv({
@@ -501,6 +548,7 @@ test("configured signing failures redact secrets and leave no metadata or signat
     const dir = fixtureRelease(root);
     const tools = setupToolStubs(root);
     const sparkle = sparkleKeyPair();
+    writeAppZip(dir, { SUPublicEDKey: sparkle.publicEnv, CFBundleVersion: VERSION });
     const tauri = tauriKeyPair();
     const otherTauri = tauriKeyPair("1112131415161718");
     const password = "super-secret-password-value";
