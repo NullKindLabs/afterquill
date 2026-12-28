@@ -244,7 +244,7 @@ test("no-key configuration is a successful disabled/manual-fallback path", () =>
     assert.equal(verify.status, 0, verify.stderr);
     assert.match(verify.stdout, /manual\/unsigned/);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -313,7 +313,7 @@ test("half-configured, mismatched, and malformed signing keys fail safely", () =
     assert.ok(!cli.stdout.includes(sparkleA.privateEnv));
     assert.deepEqual(updateMetadataFilesInDir(dir), []);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -376,7 +376,7 @@ test("partial key configuration fails closed before invoking any signing tool", 
       assert.deepEqual(updateMetadataFilesInDir(dir), []);
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -491,7 +491,7 @@ test("signed Sparkle appcast and Tauri latest.json generation, verification, and
     assert.equal(badSignature.ok, false);
     assert.ok(badSignature.errors.some((e) => e.includes("appcast.xml")));
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -577,7 +577,7 @@ test("configured signing failures redact secrets and leave no metadata or signat
 
     assert.equal(redactSecrets("a secret-b b", ["secret-b"]), "a [redacted] b");
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

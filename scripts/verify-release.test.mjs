@@ -41,7 +41,7 @@ test("valid aggregate directory passes with matching SHA256SUMS.txt", async () =
     assert.equal(parsed.errors.length, 0);
     assert.equal(parsed.entries.size, 5);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -54,7 +54,7 @@ test("missing asset blocks the release", async () => {
     assert.equal(result.ok, false);
     assert.ok(result.errors.some((e) => e.includes("missing expected asset") && e.includes("x64-setup.exe")));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -79,7 +79,7 @@ test("tampered asset, extra file, and incomplete checksum list are rejected", as
     assert.equal(second.ok, false);
     assert.ok(second.errors.some((e) => e.includes("not listed") && e.includes(assets[4].file)));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -94,7 +94,7 @@ test("malformed checksum lines and empty assets are rejected", async () => {
     assert.ok(result.errors.some((e) => e.includes("malformed checksum line")));
     assert.ok(result.errors.some((e) => e.includes("expected asset is empty")));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
