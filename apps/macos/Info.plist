@@ -19,7 +19,7 @@
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0-alpha.3</string>
+  <string>0.1.0-alpha.15</string>
   <key>CFBundleIconFile</key>
   <string>icon.icns</string>
   <key>LSMinimumSystemVersion</key>
@@ -32,5 +32,25 @@
   <string>Afterquill captures your voice locally while you hold Option or double-tap for hands-free to transcribe it on this Mac. Audio never leaves your device.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>SUFeedURL</key>
+  <string>https://nullkindlabs.nullkindlabs-team.workers.dev/api/afterquill/appcast.xml</string>
+  <key>SUEnableAutomaticChecks</key>
+  <false/>
+  <key>SUAllowsAutomaticUpdates</key>
+  <false/>
+  <key>SUAutomaticallyUpdate</key>
+  <false/>
+  <key>SUVerifyUpdateBeforeExtraction</key>
+  <true/>
+  <key>SURequireSignedFeed</key>
+  <true/>
+  <key>SUEnableSystemProfiling</key>
+  <false/>
+  <key>SUSendProfileInfo</key>
+  <false/>
+  <key>SUScheduledCheckInterval</key>
+  <integer>300</integer>
+  <key>SUEnableJavaScript</key>
+  <false/>
 </dict>
 </plist>

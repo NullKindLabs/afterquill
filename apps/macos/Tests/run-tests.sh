@@ -118,8 +118,12 @@ run_swift_test DictationSettingsPresentationTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/DictationSettingsPresentation.swift" \
   "$APP_DIR/Tests/DictationSettingsPresentationTests/main.swift"
 
+run_swift_test UpdatePolicyTests -O -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/UpdateCore.swift" \
+  "$APP_DIR/Tests/UpdatePolicyTests/main.swift"
+
 if [[ "$MODE" == "portable" ]]; then
-  echo "Portable suites complete (11 suites)."
+  echo "Portable suites complete (12 suites)."
   exit 0
 fi
 

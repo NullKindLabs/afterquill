@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct SettingsView: View {
@@ -9,6 +10,7 @@ struct SettingsView: View {
     @State private var newOverrideLang: SpokenLanguage? = nil
     @State private var newOverrideOutputMode: OutputMode? = nil
     @AppStorage("afterquill.reviewBeforeInsert") private var reviewBeforeInsert = false
+    @AppStorage(UpdatePreferences.backgroundChecksKey) private var backgroundUpdateChecks = true
     @State private var showAppOverrides = false
     @State private var newGlossaryTerm = ""
     @State private var newGlossaryNote = ""
@@ -415,6 +417,40 @@ struct SettingsView: View {
                         .font(.system(size: 11, design: .monospaced))
                         .quietInk()
                         .textSelection(.enabled)
+                }
+            }
+
+            GlassCard {
+                let updaterConfigured = UpdateKeyValidation.isValidSparklePublicKey(
+                    Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
+                )
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(isOn: Binding(
+                        get: { backgroundUpdateChecks },
+                        set: { enabled in
+                            backgroundUpdateChecks = enabled
+                            NotificationCenter.default.post(
+                                name: UpdatePreferences.preferenceChangedNotification,
+                                object: nil
+                            )
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Check for updates in the background")
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text("Silently checks official release metadata at launch, every five minutes while awake, and after an overdue wake. Downloads happen only after you choose Update and restart only when you choose Restart. Only the app version is sent; there is no telemetry and no dictation content is included.")
+                                .font(.system(size: 12))
+                                .quietInk()
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .disabled(!updaterConfigured)
+                    Text(updaterConfigured
+                         ? "Turn this off to check manually from the sidebar only. Manual fallback to the official GitHub release page always remains available."
+                         : "This build doesn’t include an update key, so checking for updates always opens the official GitHub release page manually.")
+                        .font(.system(size: 11.5))
+                        .quietInk()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

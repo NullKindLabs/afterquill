@@ -11,7 +11,7 @@ struct HewnMacApp: App {
         // Keep WindowGroup so SwiftUI does not apply single-instance Window scene termination on
         // close/orderOut; AppDelegate reuses the single main window and opts out of last-window quit.
         WindowGroup("Afterquill", id: Self.mainWindowID) {
-            RootView(state: delegate.state)
+            RootView(state: delegate.state, updates: delegate.updates)
                 .frame(minWidth: 820, minHeight: 580)
         }
         .windowStyle(.hiddenTitleBar)
@@ -105,6 +105,17 @@ private final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let state = AppState()
+    lazy var updates = UpdateController(
+        isAppBusy: { [weak self] in
+            self?.state.hasActiveWorkForUpdate ?? true
+        },
+        engageInstallInterlock: { [weak self] in
+            self?.state.engageInstallRestartInterlock() ?? false
+        },
+        releaseInstallInterlock: { [weak self] in
+            self?.state.releaseInstallRestartInterlock()
+        }
+    )
     private var overlayController: OverlayPanelController?
     private var statusItem: NSStatusItem?
     private var dictateMenuItem: NSMenuItem?
@@ -142,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateRecordingPresentation(recording: state.isRecording)
         applyAppearance(state.effectiveNSAppearance)
         state.refreshIndicatorVisibility()
+        updates.start()
 
         DispatchQueue.main.async { [weak self] in
             self?.configureMainWindow()
@@ -165,6 +177,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        updates.prepareForTermination()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         lifecycle.markTerminating()
         NotificationCenter.default.removeObserver(
@@ -172,6 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.didBecomeMainNotification,
             object: nil
         )
+        updates.stop()
         state.shutdown()
     }
 
@@ -425,6 +442,7 @@ struct RootView: View {
     }
 
     @ObservedObject var state: AppState
+    @ObservedObject var updates: UpdateController
 
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var focusedDestination: SidebarDestination?
@@ -539,6 +557,12 @@ struct RootView: View {
                 Text(state.speechModelInstalled != nil ? "Offline ready" : "Model needed")
                     .font(.system(size: 11.5))
                     .quietInk()
+                    .lineLimit(1)
+                UpdateStatusButton(
+                    updates: updates,
+                    isAppWorkBusy: state.hasActiveWorkForUpdate
+                )
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
             .padding(.top, 6)
