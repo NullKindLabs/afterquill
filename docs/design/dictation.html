@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Afterquill · Dictation study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--foreground,#8e9bb0)}button,input{font:inherit;color:inherit}button{cursor:pointer;background:none;border:none;border-radius:8px;padding:7px 10px}button:disabled{opacity:.57;cursor:default}button:enabled:hover{background:#8abaff19}button:focus-visible,input:focus-visible{outline:2px solid #88c8ff;outline-offset:2px}
+#aq{--sky:#96ceff;--pale:#acbed5;--edge:#a8c9ed29;--ink:#ecf4ff;--mint:#85dfbd;--panel:#14263f;--wash:#85bfff14;margin:auto;max-width:1240px}
+#tools{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;gap:6px;flex-wrap:wrap}#tools button{font-size:12px;border:1px solid var(--border,#8391a550)}#tools [aria-pressed=true]{background:#609be225;color:var(--foreground,#6297cc);font-weight:600}#tools span{font-size:12px}
+#window{container-type:inline-size;max-width:100%;margin:auto;background:radial-gradient(ellipse at 37% 30%,#162e4c 0%,#0b1a30 53%,#09162a);border:1px solid #5b77945e;border-radius:16px;overflow:hidden;color:var(--ink)}
+#window.small{max-width:420px}header,.flex,.right,nav,aside button,.row,footer,.tag{display:flex;align-items:center;gap:9px}header{padding:15px 18px;border-bottom:1px solid var(--edge)}header strong{font:19px Georgia;letter-spacing:-.6px}#dots{width:9px;height:9px;border-radius:100%;background:#fa716a;box-shadow:15px 0 #eec05e,30px 0 #61c38d;margin-right:38px}header button{font-size:12px}#health{color:var(--mint);margin-left:auto}.s{width:17px;height:17px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}main{display:grid;grid-template-columns:1fr minmax(288px,44%);align-items:center;min-height:430px;max-width:1040px;margin:auto;padding:30px 4%;gap:3%}section{text-align:center;min-width:0}h1{font:normal clamp(30px,4.7cqw,48px)/1.1 Georgia;letter-spacing:-1.6px;margin:0 0 22px}#quill{width:83%;max-width:370px;color:var(--sky);margin-bottom:10px}#start{color:#08192d;background:var(--sky);padding:12px 22px;font-weight:650;box-shadow:0 4px 28px #499de21f;border-radius:12px;min-width:170px}#start .s{margin-right:5px}.hint{color:var(--pale);margin-top:19px;font-size:12px;line-height:2}kbd{font:500 11px -apple-system,sans-serif;border:1px solid var(--edge);background:#acdaff10;padding:3px 6px;border-radius:5px;color:var(--ink)}
+aside{min-width:0}aside #options{display:grid;grid-template-columns:1fr 1fr;gap:9px}aside .tile{align-items:start;flex-direction:column;gap:4px;min-width:0;text-align:left;padding:14px;background:linear-gradient(135deg,#91bfee15,#92b8e109);border:1px solid var(--edge);border-radius:14px}aside .tile:hover{border-color:var(--sky);background:#9ecfff16}.tile .s{color:var(--sky);width:21px;height:21px}.tile b{font-weight:550;margin-top:8px}.tile small{font-size:12px;color:var(--pale);line-height:1.4}.tile .flex{width:100%;justify-content:space-between}.tile .flex i{font-style:normal;color:var(--pale);font-size:17px}#detail{background:var(--panel);border:1px solid var(--edge);border-radius:15px;padding:13px 16px;min-height:310px}.row{justify-content:space-between;padding:13px 0;border-bottom:1px solid var(--edge);text-align:left;width:100%;border-radius:0}.row:last-child{border:0}.row span{color:var(--pale);font-size:12px}.row[aria-pressed=true],.row[aria-pressed=true] span{color:var(--sky)}.row input{width:30px;height:18px;appearance:none;border-radius:10px;background:#51647e;position:relative;flex:none;cursor:pointer}.row input:after{content:'';position:absolute;background:#fff;top:2px;left:2px;border-radius:50%;width:14px;height:14px}.row input:checked{background:#3089e7}.row input:checked:after{left:14px}#detail h2{font-size:16px;font-weight:600;margin:0}#detail p{font-size:12px;color:var(--pale);line-height:1.5;margin:12px 0}.back{color:var(--sky);padding:6px 7px;font-size:20px}.sample{padding:12px;background:#08192c;border-radius:10px;margin:12px 0;line-height:1.65}.sample s{color:#eeabab}.sample small{display:block;color:var(--pale)}.tags{display:flex;flex-wrap:wrap;gap:4px}.tags button{background:#a5c6ed0f;padding:5px 8px;border:1px solid var(--edge);font-size:12px}.tags [aria-pressed=true]{color:var(--sky);background:#88bcff22;border-color:#87bdef88}
+footer{margin:0 4%;padding:15px 0 20px;border-top:1px solid var(--edge);color:var(--pale);font-size:12px}footer div{flex:1;min-width:0}footer b{color:var(--ink);font-weight:500;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}footer button{background:var(--wash);color:var(--sky)}.tags button{overflow-wrap:anywhere;max-width:100%}form{display:flex;gap:6px;margin-top:12px}form input{width:100%;min-width:0;background:#091a2d;border:1px solid var(--edge);border-radius:7px;padding:7px;color:var(--ink)}form button{background:var(--wash)}.hot{color:#ffca8a!important}#window.live #start{background:#ffb5ab}#window.live #quill{opacity:.55}
+@container(max-width:640px){main{display:block;padding:18px 5%;min-height:0}#quill{max-width:210px;margin:0}h1{margin:0 0 15px}aside{margin-top:22px}.tile b{margin-top:4px}aside .tile{padding:12px}.hint{margin-top:10px}header{padding:12px;gap:4px}#dots{display:none}#window.editing section{display:none}#window.editing aside{margin-top:0}#detail{min-height:380px}#health{padding:6px}footer{padding-bottom:13px}}
+@container(min-width:880px){main{min-height:535px}aside .tile{padding:21px}.tile b{font-size:15px}#detail{padding:20px 24px}}
+</style>
+<div id="aq">
+<div id="tools"><div><button id="wide" aria-pressed="true">Wide</button> <button id="compact" aria-pressed="false">Compact</button></div><span>Interactive concept · simulated audio</span></div>
+<div id="window"><header><i id="dots"></i><strong>Afterquill</strong><button id="health"></button><button id="prefs" aria-label="More settings"></button></header>
+<main><section><svg id="quill" viewBox="0 0 320 127" aria-hidden="true"></svg>
+<h1 id="title" aria-live="polite">Ready to dictate</h1>
+<button id="start"></button>
+<div class="hint">Hold <kbd>⌥ Option</kbd> · Double-tap for hands-free</div></section>
+<aside id="panel"></aside></main>
+<footer><div><span id="source">Last dictation · Notes</span><b id="last">Can you send the report tomorrow?</b></div><button id="read">Read</button></footer>
+</div></div>
+<script>
+const el=id=>document.getElementById(id), icon=name=>'<svg class="s" viewBox="0 0 24 24" aria-hidden="true"><path d="'+({
+mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18v4M9 22h6',
+wave:'M3 10v4M7 6v12M12 2v20M17 6v12M21 10v4',
+clean:'M3 15h4l8-11 4 3-8 10H8M3 15l-1 6h9l1-4M5 3v6M2 6h6M19 14v6M16 17h6',
+paste:'M8 5H5v16h14V5h-3M9 3h6v4H9zM9 12h6M9 16h4',
+settings:'M3 6h4m4 0h10M3 17h10m4 0h4M7 4h4v4H7zM13 15h4v4h-4z',
+stop:'M5 5h14v14H5Z',check:'M4 12l5 5L20 6',alert:'M12 4 2 20h20zM12 10v4m0 3v.1'
+})[name]+'"/></svg>';
+let feather='<path d="M8 112Q138 100 303 10" fill="none" stroke="currentColor" stroke-width="2.3"/><path d="M8 112l17-10 9 6-6 9z" fill="currentColor"/><circle cx="24" cy="110" r="2" fill="#0b1b31"/>';
+for(let i=0;i<119;i++){let t=.24+i*.0063,x=8+260*t+35*t*t,y=112-24*t-78*t*t,h=Math.pow(Math.sin(i/119*Math.PI),.88)*(1-i/260);feather+='<path stroke="currentColor" stroke-width="1.12" opacity="'+(.45+.55*h)+'" fill="none" d="M'+x+' '+y+'q'+(17*h)+' '+(-28*h)+' '+(57*h)+' '+(-49*h)+'M'+x+' '+(y+2)+'q'+(23*h)+' '+(12*h)+' '+(52*h)+' '+(-1*h)+'"/>'}
+el('quill').innerHTML=feather
+let tab='',model='Parakeet',mic='MacBook Pro',live=false,blocked=false,words=['ooh','oh','ah','er','hmm'],skip=new Set(),flags={Parakeet:true,Whisper:false,bluetooth:true,sound:true,prompt:true,clipboard:false,warm:true,review:false}
+function openTab(t){if(live&&t)return;tab=t;draw();if(t)el('panel').querySelector('button')?.focus({preventScroll:true})}
+const toggle=(k,label)=>'<label class="row">'+label+'<input type="checkbox" role="switch" data-key="'+k+'" '+(flags[k]?'checked':'')+'></label>'
+const choice=(k,v,current)=>'<button class="row" data-'+k+'="'+v+'" aria-pressed="'+(v===current)+'">'+v+'<span>'+(v===current?'✓ Selected':'')+'</span></button>'
+function draw(){
+el('window').classList.toggle('editing',!!tab);for(const id of ['prefs','read','health'])el(id).disabled=live;el('window').classList.toggle('live',live)
+el('health').innerHTML=icon(blocked?'alert':'check')+(blocked?' Allow mic':' Setup ready');el('health').classList.toggle('hot',blocked)
+el('prefs').innerHTML=icon('settings')
+el('title').textContent=blocked?'Mic access needed':live?'Listening…':'Ready to dictate'
+el('start').innerHTML=icon(live?'stop':'mic')+(blocked?' Allow microphone':live?' Finish dictation':' Start dictation')
+let rows=[['mic','Microphone',mic],['wave','Speech',model+' · English'],['clean','Cleanup',flags[model]?'Fillers removed':'Keep fillers'],['paste','Output',flags.review?'Review first':'Paste directly']]
+if(!tab){el('panel').innerHTML='<div id="options">'+rows.map(([i,n,d])=>'<button class="tile" '+(live?'disabled':'')+' data-open="'+n+'"><div class="flex">'+icon(i)+'<i>›</i></div><b>'+n+'</b><small>'+d+'</small></button>').join('')+'</div>';return}
+let body=''
+if(tab==='Microphone')body=['MacBook Pro','Studio Display','AirPods Pro'].map(v=>choice('mic',v,mic)).join('')+toggle('bluetooth','Avoid Bluetooth on Auto')+'<p>A pinned mic takes priority.</p>'+choice('mic','Auto',mic)
+if(tab==='Speech')body='<p>Installed models</p>'+['Parakeet','Whisper'].map(v=>choice('model',v,model)).join('')+'<div class="sample">'+(model==='Parakeet'?'English only':'English selected')+'</div><p>Cleanup is saved separately for each model.</p>'
+if(tab==='Cleanup')body=toggle(model,'Remove fillers')+'<div class="sample"><small>'+model+' · English</small>'+(flags[model]?'<s>Um,</s> send <s>uh</s> the report.<br>→ Send the report.':'Um, send uh the report.')+'</div>'+(flags[model]?'<p>Also remove</p><div class="tags">'+words.map(w=>'<button data-word="'+w+'" aria-pressed="'+skip.has(w)+'">'+(skip.has(w)?'✓ ':'')+w+'</button>').join('')+'</div><form><input required aria-label="Extra word" pattern="[A-Za-z]{2,32}" placeholder="Extra word"><button>Add</button></form>':'')
+if(tab==='Output')body=toggle('review','Review before paste')+toggle('prompt','Show Prompt after paste')+toggle('clipboard','Keep on clipboard')+'<p>'+(flags.clipboard?'Your dictation stays on the clipboard.':'Restore the previous clipboard after pasting.')+'</p>'
+if(tab==='Settings')body=toggle('sound','Recording sound')+toggle('warm','Keep model ready')+'<button class="row" data-open="Setup">Setup <span>›</span></button><button class="row" data-open="Shortcuts">Shortcuts <span>›</span></button>'
+if(tab==='Shortcuts')body='<div class="sample"><kbd>⌥</kbd> Hold to talk</div><div class="sample"><kbd>⌥</kbd> <kbd>⌥</kbd> Hands-free</div><div class="sample"><kbd>Esc</kbd> Cancel</div>'
+if(tab==='Setup')body=['Speech model','Microphone','Option shortcut','Direct paste'].map(n=>'<div class="row">'+n+'<span>'+(blocked&&n==='Microphone'?'Needs access':'✓ Ready')+'</span></div>').join('')+'<button class="row" data-block="y">'+(blocked?'Allow microphone':'Simulate missing mic access')+'</button>'
+if(tab==='Last dictation')body='<p>'+el('source').textContent+'</p><div class="sample">'+el('last').textContent+'</div>'
+el('panel').innerHTML='<div id="detail"><div class="flex"><button aria-label="Back" class="back" data-open="">‹</button><h2>'+tab+'</h2></div>'+body+'</div>'
+}
+el('panel').onclick=e=>{const b=e.target.closest('button');if(!b)return;let d=b.dataset;if('open'in d)return openTab(d.open);if(d.word){skip.has(d.word)?skip.delete(d.word):skip.add(d.word);draw();el('panel').querySelector('[data-word="'+d.word+'"]').focus();return}if(d.block)blocked=!blocked;if(d.model)model=d.model;if(d.mic)mic=d.mic;if(d.block||d.model||d.mic)openTab('')}
+el('panel').onchange=e=>{let k=e.target.dataset.key;if(k){flags[k]=e.target.checked;draw();el('panel').querySelector('[data-key="'+k+'"]').focus()}}
+el('panel').onsubmit=e=>{e.preventDefault();let w=e.target.querySelector('input').value.toLowerCase();if(/^[a-z]{2,32}$/.test(w)){if(!words.includes(w)&&words.length<55)words.push(w);skip.add(w);draw()}}
+el('health').onclick=()=>openTab(tab==='Setup'?'':'Setup');el('prefs').onclick=()=>openTab(tab==='Settings'?'':'Settings')
+el('read').onclick=()=>openTab('Last dictation')
+el('start').onclick=()=>{if(blocked){blocked=false;return openTab('')}live=!live;if(!live){el('last').textContent=flags[model]?'Send the report.':'Um, send uh the report.';el('source').textContent=flags.review?'Ready for review':'Sample dictation · Just now'}openTab(!live&&flags.review?'Last dictation':'')}
+for(const id of ['wide','compact'])el(id).onclick=()=>{el('window').classList.toggle('small',id==='compact');for(const k of ['wide','compact'])el(k).setAttribute('aria-pressed',k===id)}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')openTab('')});draw()
+</script></html>

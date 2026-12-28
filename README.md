@@ -6,7 +6,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-v0.1.0--alpha.13-89EFDA?style=flat-square&labelColor=0E171F)](https://github.com/NullKindLabs/afterquill/releases/tag/v0.1.0-alpha.13)
+[![Version](https://img.shields.io/badge/version-v0.1.0--beta.1-89EFDA?style=flat-square&labelColor=0E171F)](https://github.com/NullKindLabs/afterquill/releases/tag/v0.1.0-beta.1)
 [![Platforms](https://img.shields.io/badge/macOS%20·%20Windows%20·%20Linux-Native%20%2B%20Tauri-B4FBE3?style=flat-square&labelColor=0E171F)](#install)
 [![Privacy](https://img.shields.io/badge/offline-zero%20telemetry-41C5B6?style=flat-square&labelColor=0E171F)](#privacy-boundary)
 [![Languages](https://img.shields.io/badge/languages-22%20%2B%20Hinglish%2FKanglish-90DCD9?style=flat-square&labelColor=0E171F)](#languages--optional-models)
@@ -52,6 +52,7 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 - **Hold-to-speak** or **double-tap hands-free** from any app
 - **Warm speech helper** (on by default) keeps Whisper loaded off the audio/UI threads with automatic CLI fallback
 - On **macOS English** with the warm helper enabled, pause segments transcribe while you speak — then paste **once** on release
+- **Remove hesitation sounds** (Dictation → **Cleanup** on macOS) skips standalone “uh”, “um” and “erm” in English speech. It defaults to on for Parakeet and off for Whisper. Each model remembers its own switch and both share your word list. Add optional sounds such as “ooh” or your own words. Glossary terms take priority. Auto, Hinglish, translation and typed text skip cleanup.
 - Long recordings in Indic scripts automatically split at quiet points so words are not dropped
 
 </td>
@@ -60,7 +61,7 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 ### Multi-Display Quill Indicator
 - Voice-responsive **Sea Glass capsule** appears across **every connected Mac display**, even when Afterquill is minimized
 - Pulsing recording dot, writing quill animation, and **click-through** window that never steals focus
-- Subtle **cassette-recorder start cue** (toggleable in Settings › Dictation)
+- Subtle **cassette-recorder start cue** (toggleable in Dictation › Microphone)
 - Respects **Reduce Motion**; no noisy result popups or auto-toasts during dictation
 
 </td>
@@ -91,17 +92,17 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 
 ## Install
 
-> **Unsigned preview notice:** Alpha releases are ad-hoc signed (not Developer ID notarized yet). Model weights are **never** bundled in installers — download them explicitly inside **Setup › Local models** from the Ed25519-signed catalog.
+> **Unsigned preview notice:** Beta releases are ad-hoc signed (not Developer ID notarized yet). Model weights are **never** bundled in installers — download them explicitly inside **Setup › Local models** from the Ed25519-signed catalog.
 
-| Platform | Package (`v0.1.0-alpha.13`) | Notes |
+| Platform | Package (`v0.1.0-beta.1`) | Notes |
 | --- | --- | --- |
-| **macOS** (Apple silicon) | `Afterquill_0.1.0-alpha.13_aarch64.dmg` / `.app.zip` | Native SwiftUI + AppKit · macOS 13+ |
-| **Windows** (x64) | `Afterquill_0.1.0-alpha.13_x64-setup.exe` | Unsigned NSIS per-user installer · Tauri 2 + React |
-| **Linux** (amd64) | `Afterquill_0.1.0-alpha.13_amd64.deb` / `.AppImage` | Requires `bubblewrap` (`.deb` `Depends`); `wl-clipboard` or `xclip` recommended |
+| **macOS** (Apple silicon) | `Afterquill_0.1.0-beta.1_aarch64.dmg` / `.app.zip` | Native SwiftUI + AppKit · macOS 13+ |
+| **Windows** (x64) | `Afterquill_0.1.0-beta.1_x64-setup.exe` | Unsigned NSIS per-user installer · Tauri 2 + React |
+| **Linux** (amd64) | `Afterquill_0.1.0-beta.1_amd64.deb` / `.AppImage` | Requires `bubblewrap` (`.deb` `Depends`); `wl-clipboard` or `xclip` recommended |
 
 ### First-run on macOS
 
-1. Download **`Afterquill_0.1.0-alpha.13_aarch64.dmg`** (and `SHA256SUMS.txt`) from [Releases](https://github.com/NullKindLabs/afterquill/releases).
+1. Download **`Afterquill_0.1.0-beta.1_aarch64.dmg`** (and `SHA256SUMS.txt`) from [Releases](https://github.com/NullKindLabs/afterquill/releases).
 2. Drag **Afterquill** into **Applications**.
 3. If macOS Gatekeeper blocks the unsigned preview, open **System Settings → Privacy & Security → Open Anyway**, or run:
    ```sh
@@ -236,7 +237,7 @@ python3 scripts/benchmark-dictation-latency.py \
 - Optional **local rewrites** remain off by default and always open in **Review** with per-hunk diff accept/reject and protected-span checks (URLs, emails, numbers, dates/times, names, glossary terms).
 
 ### Warm speech helper & latency diagnostics
-- **Afterquill Whisper Helper** (`hewn-whisper-helper` on Windows and Linux, enabled by default) runs as a separate OS-network-denied child built from the same pinned `whisper.cpp` source, using private pipes (no listening port), fresh per-request `whisper_state`, no idle expiry by default on macOS (90 s on Windows/Linux), release on memory pressure, model change or quit, and a one-time fallback to `whisper-cli` within the original timeout budget. On macOS, Settings › Dictation also offers 30-second, 90-second and 5-minute idle timers that pause during recording. Cancellation and isolation refusals never fall back or retry.
+- **Afterquill Whisper Helper** (`hewn-whisper-helper` on Windows and Linux, enabled by default) runs as a separate OS-network-denied child built from the same pinned `whisper.cpp` source, using private pipes (no listening port), fresh per-request `whisper_state`, no idle expiry by default on macOS (90 s on Windows/Linux), release on memory pressure, model change or quit, and a one-time fallback to `whisper-cli` within the original timeout budget. On macOS, Dictation › More also offers 30-second, 90-second and 5-minute idle timers that pause during recording. Cancellation and isolation refusals never fall back or retry.
 - **Parakeet** runs only in this helper, because `whisper-cli` cannot read it. With the warm helper turned off, the helper starts for each Parakeet dictation and stops right after it. If a Parakeet run fails, an installed Whisper model does that dictation, except after a cancel, a sandbox refusal or a recording without speech. If the helper is missing or the Parakeet files are damaged, an installed Whisper model does it from the start, still in English; without one, the dictation stops with an error.
 - **Save local latency diagnostics** (Settings › Privacy, off by default) writes numeric-only JSON lines to `logs/latency.jsonl`: release-to-WAV, worker call, model load, inference, render, dispatch, confirmation, and fixed outcome labels — never audio, transcripts, app names, or paths.
 
@@ -256,7 +257,6 @@ python3 scripts/benchmark-dictation-latency.py \
 - **Not yet tested:** real speakers (synthetic voices only so far), optional large, Parakeet and translation models on Windows/Linux, 8 GB Macs, clean-install testing of Windows/Linux packages on physical hardware, and a full warm-helper benchmark sweep.
 - **Linux Wayland:** Afterquill copies the transcript to the clipboard for manual paste.
 - **Light/Dark on macOS:** The Appearance mode toggle was removed from Settings › Appearance; existing users keep their saved mode and new installs default to dark.
-- **macOS `v0.1.0-alpha.12` note:** Windows and Linux packages carry forward the unchanged `v0.1.0-alpha.10` binaries (only macOS code changed in `alpha.11` and `alpha.12`).
 
 ### Catalog details (SHA-256 prefixes)
 - `whisper-small-q5_1` — `ggml-small-q5_1.bin` (`190,085,487` B, `ae85e4a9…0411bb`)

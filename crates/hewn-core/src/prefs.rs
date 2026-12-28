@@ -125,6 +125,27 @@ pub struct AppOverride {
 /// Persisted map of stable destination app identifiers to overrides.
 pub type AppOverrideMap = BTreeMap<String, AppOverride>;
 
+/// Keep the optional dictionary bounded and literal, including for imported settings.
+fn deserialize_hesitation_words<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut words = Vec::new();
+    for word in Vec::<String>::deserialize(deserializer)? {
+        let word = word.trim();
+        if (2..=32).contains(&word.len()) && word.bytes().all(|c| c.is_ascii_alphabetic()) {
+            let word = word.to_ascii_lowercase();
+            if !words.contains(&word) {
+                words.push(word);
+                if words.len() == 50 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(words)
+}
+
 /// Preferences resolved once at shortcut press for the destination app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +163,10 @@ pub struct ResolvedPreferences {
     pub kn_script_overridden: bool,
     #[serde(default)]
     pub output_mode_overridden: bool,
+    #[serde(default)]
+    pub remove_hesitations: bool,
+    #[serde(default, deserialize_with = "deserialize_hesitation_words")]
+    pub hesitation_words: Vec<String>,
 }
 
 impl Default for ResolvedPreferences {
@@ -151,6 +176,13 @@ impl Default for ResolvedPreferences {
 }
 
 impl ResolvedPreferences {
+    /// Apply only to speech. Typed previews and translations bypass this in the caller.
+    pub fn cleans_english_speech(&self) -> bool {
+        self.remove_hesitations
+            && self.spoken_language == SpokenLanguage::En
+            && crate::insertion::effective_output_mode(self.output_mode, self.hi_script) == OutputMode::Plain
+    }
+
     pub fn global(prefs: &GlobalPreferences) -> Self {
         let mut resolved = Self {
             schema_version: prefs.schema_version,
@@ -163,6 +195,8 @@ impl ResolvedPreferences {
             hi_script_overridden: false,
             kn_script_overridden: false,
             output_mode_overridden: false,
+            remove_hesitations: false,
+            hesitation_words: Vec::new(),
         };
         if let Some(mode) = resolved.output_mode {
             let (hi, kn) = mode.scripts();
@@ -275,6 +309,13 @@ pub struct AppSettings {
     pub onboarding_complete: bool,
     /// Optional local rewrite before insertion. Off until a rewrite model is installed and chosen.
     pub rewrite_enabled: bool,
+    /// Missing on older profiles. Inherit true from AppSettings::default.
+    pub remove_parakeet_hesitations: bool,
+    /// Whisper retains the original opt-in setting.
+    #[serde(default)]
+    pub remove_hesitations: bool,
+    #[serde(default, deserialize_with = "deserialize_hesitation_words")]
+    pub hesitation_words: Vec<String>,
     /// Local dictation history (transcript text and source app, never audio).
     /// Defaults to seven-day retention on macOS when enabled. All platforms default
     /// off. Missing keys in existing persisted files decode as `false` to preserve legacy privacy.
@@ -342,6 +383,9 @@ impl AppSettings {
             accent: AccentPreference::Graphite,
             onboarding_complete: false,
             rewrite_enabled: false,
+            remove_parakeet_hesitations: true,
+            remove_hesitations: false,
+            hesitation_words: Vec::new(),
             save_history: DEFAULT_SAVE_HISTORY,
             history_retention: if is_macos {
                 Some(HistoryRetention::SevenDays)
@@ -435,6 +479,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.accent, AccentPreference::Graphite);
+        assert!(legacy.remove_parakeet_hesitations);
+        assert!(!legacy.remove_hesitations);
+        let changed: AppSettings = serde_json::from_str(
+            r#"{"removeParakeetHesitations":false,"removeHesitations":true}"#,
+        ).unwrap();
+        assert!(!changed.remove_parakeet_hesitations);
+        assert!(changed.remove_hesitations);
         assert_eq!(legacy.theme, ThemePreference::Light);
         assert!(legacy.onboarding_complete);
     }

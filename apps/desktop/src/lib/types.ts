@@ -34,6 +34,9 @@ export interface AppOverride extends PreferenceOverride {
 }
 
 export interface AppSettings {
+  removeParakeetHesitations: boolean;
+  removeHesitations: boolean;
+  hesitationWords: string[];
   schemaVersion: number;
   theme: ThemePreference;
   accent: AccentPreference;
@@ -49,6 +52,8 @@ export interface AppSettings {
 }
 
 export interface ResolvedPreferences {
+  removeHesitations: boolean;
+  hesitationWords: string[];
   schemaVersion: number;
   spokenLanguage: SpokenLanguage;
   hiScript: ScriptPreference;
@@ -200,6 +205,7 @@ export interface SessionView {
   targetCaptured: boolean;
   preferences?: ResolvedPreferences | null;
   originalAsr?: string | null;
+  onlyHesitations?: boolean;
   render?: RenderResult | null;
   rewrite?: RewriteReview | null;
   rewriteJobId?: string | null;

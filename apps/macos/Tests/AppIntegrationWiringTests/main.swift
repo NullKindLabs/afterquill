@@ -566,6 +566,37 @@ do {
     )
     expect(DraftCopyText.bestCopyableText(for: editedFailedReview) == "approved rewrite draft", "failed Review Copy uses finalText instead of stale renderedText")
 
+    var empty = editedFailedReview
+    empty.preferences.removeHesitations = true
+    empty.preferences.hesitationWords = ["ah"]
+    empty.rawTranscript = "Um, ah."
+    empty.renderResult?.rendered = " "
+    empty.rewriteError = "old error"
+    empty.rewriteRunning = true
+    empty.stage = .transcribing
+    var partial = empty
+    partial.renderResult?.warnings = [RenderWarning(code: "incompleteTranscript", message: "Missing words")]
+    expect(!partial.finishIfOnlyHesitations(), "incomplete speech still opens Review")
+    var rerender = empty
+    expect(empty.finishIfOnlyHesitations(), "empty speech stops before automatic delivery or rewrite")
+    expect(empty.stage == .idle && empty.rawTranscript == "Um, ah.", "original remains available in quiet session")
+    expect(DraftCopyText.bestCopyableText(for: empty) == nil, "empty speech never falls back to a copyable draft")
+    rerender.stage = .review
+    rerender.preferences.hiScript = .romanized
+    let snapshot = try JSONDecoder().decode(ResolvedPreferences.self, from: JSONEncoder().encode(rerender.preferences))
+    expect(snapshot.removeHesitations && snapshot.hesitationWords == ["ah"], "script rerender retains the speech snapshot")
+    expect(rerender.finishIfOnlyHesitations(), "empty rerender also stops quietly")
+    expect(rerender.receipt == nil && rerender.finalText == nil && rerender.errorMessage == nil &&
+           !rerender.rewriteRunning && rerender.rewriteError == nil, "empty rerender clears stale delivery and rewrite state")
+    empty.triggerMode = "typed"
+    expect(!empty.finishIfOnlyHesitations(), "typed preview bypasses cleanup")
+    empty.triggerMode = "hold"
+    empty.preferences.outputMode = .translateToEnglish
+    expect(!empty.finishIfOnlyHesitations(), "translation bypasses cleanup")
+    empty.preferences.outputMode = .plain
+    empty.renderResult?.rendered = "Hello."
+    expect(!empty.finishIfOnlyHesitations(), "nonempty renders continue to delivery")
+
     var errorNoReceipt = editedFailedReview
     errorNoReceipt.receipt = nil
     errorNoReceipt.finalText = nil

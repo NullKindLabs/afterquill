@@ -7,6 +7,7 @@
 pub mod diff;
 pub mod gesture;
 pub mod glossary;
+pub mod hesitations;
 pub mod insertion;
 pub mod lang;
 pub mod packs;

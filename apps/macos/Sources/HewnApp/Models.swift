@@ -261,6 +261,27 @@ struct ResolvedPreferences: Codable, Equatable, Sendable {
     var knScriptOverridden: Bool
     var outputMode: OutputMode? = nil
     var outputModeOverridden: Bool? = nil
+    var removeHesitations = false
+    var hesitationWords: [String] = []
+}
+
+// Older session snapshots predate hesitation cleanup. Keep their original delivery behavior.
+extension ResolvedPreferences {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
+        spokenLanguage = try values.decode(SpokenLanguage.self, forKey: .spokenLanguage)
+        hiScript = try values.decode(ScriptPreference.self, forKey: .hiScript)
+        knScript = try values.decode(ScriptPreference.self, forKey: .knScript)
+        resolvedFromApp = try values.decodeIfPresent(String.self, forKey: .resolvedFromApp)
+        spokenLanguageOverridden = try values.decode(Bool.self, forKey: .spokenLanguageOverridden)
+        hiScriptOverridden = try values.decode(Bool.self, forKey: .hiScriptOverridden)
+        knScriptOverridden = try values.decode(Bool.self, forKey: .knScriptOverridden)
+        outputMode = try values.decodeIfPresent(OutputMode.self, forKey: .outputMode)
+        outputModeOverridden = try values.decodeIfPresent(Bool.self, forKey: .outputModeOverridden)
+        removeHesitations = try values.decodeIfPresent(Bool.self, forKey: .removeHesitations) ?? false
+        hesitationWords = try values.decodeIfPresent([String].self, forKey: .hesitationWords) ?? []
+    }
 }
 
 struct AppOverride: Codable, Equatable, Identifiable, Sendable {
@@ -370,6 +391,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     /// On System default, record from another real microphone when the default is Bluetooth.
     /// A Bluetooth microphone that the user pinned, or that is the only one, is still used.
     var avoidBluetoothMicrophone: Bool = true
+    var removeParakeetHesitations = true
+    var removeHesitations = false
+    var hesitationWords: [String] = []
 
     static let `default` = AppSettings(
         schemaVersion: 1,
@@ -411,7 +435,9 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmHelperIdleSecs: Int? = nil,
         latencyDiagnostics: Bool = false,
         useParakeet: Bool = false,
-        avoidBluetoothMicrophone: Bool = true
+        avoidBluetoothMicrophone: Bool = true,
+        removeHesitations: Bool = false,
+        hesitationWords: [String] = []
     ) {
         self.schemaVersion = schemaVersion
         self.theme = theme
@@ -427,12 +453,14 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.latencyDiagnostics = latencyDiagnostics
         self.useParakeet = useParakeet
         self.avoidBluetoothMicrophone = avoidBluetoothMicrophone
+        self.removeHesitations = removeHesitations
+        self.hesitationWords = hesitationWords
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, theme, onboardingComplete, rewriteEnabled, saveHistory, shortcut, accent, historyRetention
         case copyDictationToClipboard, warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
-        case avoidBluetoothMicrophone
+        case avoidBluetoothMicrophone, removeHesitations, removeParakeetHesitations, hesitationWords
     }
 
     init(from decoder: Decoder) throws {
@@ -459,7 +487,24 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmHelperIdleSecs = try container.decodeIfPresent(Int.self, forKey: .warmHelperIdleSecs)
         latencyDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .latencyDiagnostics) ?? false
         useParakeet = try container.decodeIfPresent(Bool.self, forKey: .useParakeet) ?? false
+        removeParakeetHesitations = try container.decodeIfPresent(Bool.self, forKey: .removeParakeetHesitations) ?? true
+        removeHesitations = try container.decodeIfPresent(Bool.self, forKey: .removeHesitations) ?? false
+        hesitationWords = try container.decodeIfPresent([String].self, forKey: .hesitationWords) ?? []
         avoidBluetoothMicrophone = try container.decodeIfPresent(Bool.self, forKey: .avoidBluetoothMicrophone) ?? true
+    }
+}
+
+enum HesitationWords {
+    static let suggestions = ["ooh", "oh", "ah", "er", "hmm"]
+    static let limit = 50
+
+    static func addition(_ input: String, to words: [String]) -> String? {
+        let word = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard words.count < limit, (2...32).contains(word.utf8.count),
+              word.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        let normalized = word.lowercased()
+        guard !["uh", "um", "erm"].contains(normalized), !words.contains(normalized) else { return nil }
+        return normalized
     }
 }
 
@@ -912,6 +957,25 @@ struct ActiveSession: Equatable, Sendable {
     var task: SpeechTask? = nil
     /// Speech model that wrote the transcript.
     var modelId: String? = nil
+
+    /// Keep the original available for inspection without treating it as a fallback draft.
+    mutating func finishIfOnlyHesitations() -> Bool {
+        guard triggerMode != "typed", preferences.removeHesitations,
+              preferences.spokenLanguage == .en, (preferences.outputMode ?? .plain) == .plain,
+              (task ?? .transcribe) == .transcribe,
+              let result = renderResult, result.status != "failed", result.errors.isEmpty,
+              !result.warnings.contains(where: { $0.code == "incompleteTranscript" || $0.code == "translationFailed" }),
+              result.renderedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        stage = .idle
+        receipt = nil
+        finalText = nil
+        errorMessage = nil
+        rewriteReview = nil
+        rewriteRunning = false
+        rewriteError = nil
+        acceptedHunkIds = []
+        return true
+    }
 }
 
 // MARK: - Output mode resolution

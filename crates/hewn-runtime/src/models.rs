@@ -280,9 +280,21 @@ pub fn dictation_model(
 pub fn dictation_preferences(
     paths: &HewnPaths,
     settings: &AppSettings,
-    resolved: ResolvedPreferences,
+    mut resolved: ResolvedPreferences,
 ) -> ResolvedPreferences {
-    if parakeet_in_use(paths, settings).is_some() {
+    // Snapshot once at shortcut press. Rendering and Review never reread settings.
+    let parakeet = parakeet_in_use(paths, settings).is_some();
+    resolved.remove_hesitations = if parakeet {
+        settings.remove_parakeet_hesitations
+    } else {
+        settings.remove_hesitations
+    };
+    if resolved.remove_hesitations {
+        resolved.hesitation_words.clone_from(&settings.hesitation_words);
+    } else {
+        resolved.hesitation_words.clear();
+    }
+    if parakeet {
         resolved.english_only()
     } else {
         resolved
@@ -1043,11 +1055,25 @@ mod tests {
         assert_eq!(model(&default, SpokenLanguage::En, SpeechTask::Transcribe), whisper.id);
 
         let hindi = ResolvedPreferences { spoken_language: SpokenLanguage::Hi, ..ResolvedPreferences::default() };
-        assert_eq!(dictation_preferences(&paths, &chosen, hindi.clone()), hindi.clone().english_only());
+        let mut english = hindi.clone().english_only();
+        english.remove_hesitations = true;
+        assert_eq!(dictation_preferences(&paths, &chosen, hindi.clone()), english);
+        let mut switched = chosen.clone();
+        switched.remove_parakeet_hesitations = false;
+        switched.remove_hesitations = true;
+        switched.hesitation_words = vec!["ooh".into()];
+        let resolve = |settings: &AppSettings| dictation_preferences(&paths, settings, hindi.clone());
+        assert_eq!(resolve(&switched), hindi.clone().english_only());
+        switched.use_parakeet = false;
+        assert!(resolve(&switched).remove_hesitations);
+        assert_eq!(resolve(&switched).hesitation_words, ["ooh"]);
+        switched.use_parakeet = true;
+        assert!(!resolve(&switched).remove_hesitations);
         assert_eq!(dictation_preferences(&paths, &default, hindi.clone()), hindi);
 
         // Without Whisper, another language has no model at all.
         remove_model(&paths, &whisper.id).unwrap();
+        assert!(dictation_preferences(&paths, &default, ResolvedPreferences::default()).remove_hesitations);
         assert_eq!(dictation_model(&paths, &default, SpokenLanguage::En, SpeechTask::Transcribe).unwrap().id, parakeet.id);
         assert_eq!(dictation_model(&paths, &default, SpokenLanguage::Hi, SpeechTask::Transcribe), None);
         let _ = std::fs::remove_dir_all(&paths.root);

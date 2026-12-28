@@ -4,7 +4,7 @@
 // talks to Rust through Tauri `invoke` instead of this module.
 
 import fixturesJson from "../preview/fixtures.json";
-import { isParakeet } from "./format";
+import { isParakeet, parakeetInUse } from "./format";
 import type {
   AppOverride,
   AppSettings,
@@ -64,6 +64,9 @@ function defaultState(): PreviewState {
       accent: "graphite",
       onboardingComplete: false,
       rewriteEnabled: false,
+      removeHesitations: false,
+      removeParakeetHesitations: true,
+      hesitationWords: [],
       saveHistory: false,
       historyRetention: null,
       shortcut: "Option",
@@ -159,10 +162,14 @@ function persist() {
 
 function resolvePrefs(over?: RenderOverrides | null): ResolvedPreferences {
   const p = state.prefs;
+  const removeHesitations = parakeetInUse(fixtures.installed, state.settings)
+    ? state.settings.removeParakeetHesitations : state.settings.removeHesitations;
   const appId = over?.appId ?? null;
   const effective = appId ? state.overrides.find((o) => o.appId === appId) : undefined;
   return {
     schemaVersion: 1,
+    removeHesitations,
+    hesitationWords: removeHesitations ? [...state.settings.hesitationWords] : [],
     spokenLanguage: over?.spokenLanguage ?? effective?.spokenLanguage ?? p.spokenLanguage,
     hiScript: over?.hiScript ?? effective?.hiScript ?? p.hiScript,
     knScript: over?.knScript ?? effective?.knScript ?? p.knScript,

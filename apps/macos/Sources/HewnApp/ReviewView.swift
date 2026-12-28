@@ -186,7 +186,9 @@ struct ReviewView: View {
 
     @ViewBuilder
     private func rewriteSection(_ session: ActiveSession) -> some View {
-        if session.rewriteRunning {
+        if session.stage == .idle {
+            Text("No text to rewrite.").quietInk()
+        } else if session.rewriteRunning {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text("Running local rewrite model…")

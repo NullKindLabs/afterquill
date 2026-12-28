@@ -191,4 +191,12 @@ run_swift_test WindowVisibilityTests -O -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/WindowVisibility.swift" \
   "$APP_DIR/Tests/WindowVisibilityTests/main.swift"
 
-echo "Full macOS suites complete (16 suites)."
+run_swift_test HistoryTranscriptTests -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/HistoryTranscript.swift" \
+  "$APP_DIR/Tests/HistoryTranscriptTests/main.swift"
+
+run_swift_test SettingsWaterTests -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/SettingsWater.swift" \
+  "$APP_DIR/Tests/SettingsWaterTests/main.swift"
+
+echo "Full macOS suites complete (18 suites)."

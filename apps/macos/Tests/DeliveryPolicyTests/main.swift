@@ -400,6 +400,8 @@ do {
         ResolvedPreferences.self,
         from: Data(#"{"schemaVersion":1,"spokenLanguage":"auto","hiScript":"native","knScript":"native","resolvedFromApp":null,"spokenLanguageOverridden":false,"hiScriptOverridden":false,"knScriptOverridden":false}"#.utf8)
     )
+    expect(!legacyResolved.removeHesitations && legacyResolved.hesitationWords.isEmpty,
+           "legacy resolved preferences keep hesitation removal off")
     expect(legacyResolved.outputMode == nil && legacyResolved.outputModeOverridden == nil, "legacy ResolvedPreferences decodes new fields as nil")
 
     let newResolved = try decoder.decode(
