@@ -34,6 +34,7 @@ export interface AppOverride extends PreferenceOverride {
 }
 
 export interface AppSettings {
+  removeParakeetHesitations: boolean;
   removeHesitations: boolean;
   hesitationWords: string[];
   schemaVersion: number;

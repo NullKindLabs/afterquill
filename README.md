@@ -52,7 +52,7 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 - **Hold-to-speak** or **double-tap hands-free** from any app
 - **Warm speech helper** (on by default) keeps Whisper loaded off the audio/UI threads with automatic CLI fallback
 - On **macOS English** with the warm helper enabled, pause segments transcribe while you speak — then paste **once** on release
-- **Remove hesitation sounds** in Settings → Dictation skips standalone “uh”, “um” and “erm” in English speech. It starts off. Add optional sounds such as “ooh” or your own words. Glossary terms take priority. Auto, Hinglish, translation and typed text skip cleanup.
+- **Remove hesitation sounds** in Settings → Dictation skips standalone “uh”, “um” and “erm” in English speech. It defaults to on for Parakeet and off for Whisper. Each model remembers its own switch and both share your word list. Add optional sounds such as “ooh” or your own words. Glossary terms take priority. Auto, Hinglish, translation and typed text skip cleanup.
 - Long recordings in Indic scripts automatically split at quiet points so words are not dropped
 
 </td>

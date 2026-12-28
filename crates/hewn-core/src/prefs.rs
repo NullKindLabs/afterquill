@@ -309,6 +309,9 @@ pub struct AppSettings {
     pub onboarding_complete: bool,
     /// Optional local rewrite before insertion. Off until a rewrite model is installed and chosen.
     pub rewrite_enabled: bool,
+    /// Missing on older profiles. Inherit true from AppSettings::default.
+    pub remove_parakeet_hesitations: bool,
+    /// Whisper retains the original opt-in setting.
     #[serde(default)]
     pub remove_hesitations: bool,
     #[serde(default, deserialize_with = "deserialize_hesitation_words")]
@@ -380,6 +383,7 @@ impl AppSettings {
             accent: AccentPreference::Graphite,
             onboarding_complete: false,
             rewrite_enabled: false,
+            remove_parakeet_hesitations: true,
             remove_hesitations: false,
             hesitation_words: Vec::new(),
             save_history: DEFAULT_SAVE_HISTORY,
@@ -475,6 +479,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.accent, AccentPreference::Graphite);
+        assert!(legacy.remove_parakeet_hesitations);
+        assert!(!legacy.remove_hesitations);
+        let changed: AppSettings = serde_json::from_str(
+            r#"{"removeParakeetHesitations":false,"removeHesitations":true}"#,
+        ).unwrap();
+        assert!(!changed.remove_parakeet_hesitations);
+        assert!(changed.remove_hesitations);
         assert_eq!(legacy.theme, ThemePreference::Light);
         assert!(legacy.onboarding_complete);
     }

@@ -19,9 +19,10 @@ let encoder = JSONEncoder()
 
 do {
     let legacy = try decoder.decode(AppSettings.self, from: Data("{}".utf8))
-    expect(!legacy.removeHesitations && legacy.hesitationWords.isEmpty, "legacy settings keep hesitation cleanup off")
+    expect(legacy.removeParakeetHesitations && !legacy.removeHesitations && legacy.hesitationWords.isEmpty, "legacy profiles default to cleanup for Parakeet only")
     var settings = AppSettings.default
-    expect(!settings.removeHesitations && settings.hesitationWords.isEmpty, "fresh profile leaves speech unchanged")
+    expect(settings.removeParakeetHesitations && !settings.removeHesitations && settings.hesitationWords.isEmpty, "fresh profiles default to cleanup for Parakeet only")
+    settings.removeParakeetHesitations = false
     settings.removeHesitations = true
     settings.hesitationWords = ["ah", "like"]
     let encoded = try encoder.encode(settings)

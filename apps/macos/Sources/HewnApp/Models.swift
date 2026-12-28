@@ -391,6 +391,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     /// On System default, record from another real microphone when the default is Bluetooth.
     /// A Bluetooth microphone that the user pinned, or that is the only one, is still used.
     var avoidBluetoothMicrophone: Bool = true
+    var removeParakeetHesitations = true
     var removeHesitations = false
     var hesitationWords: [String] = []
 
@@ -459,7 +460,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case schemaVersion, theme, onboardingComplete, rewriteEnabled, saveHistory, shortcut, accent, historyRetention
         case copyDictationToClipboard, warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
-        case avoidBluetoothMicrophone, removeHesitations, hesitationWords
+        case avoidBluetoothMicrophone, removeHesitations, removeParakeetHesitations, hesitationWords
     }
 
     init(from decoder: Decoder) throws {
@@ -486,6 +487,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmHelperIdleSecs = try container.decodeIfPresent(Int.self, forKey: .warmHelperIdleSecs)
         latencyDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .latencyDiagnostics) ?? false
         useParakeet = try container.decodeIfPresent(Bool.self, forKey: .useParakeet) ?? false
+        removeParakeetHesitations = try container.decodeIfPresent(Bool.self, forKey: .removeParakeetHesitations) ?? true
         removeHesitations = try container.decodeIfPresent(Bool.self, forKey: .removeHesitations) ?? false
         hesitationWords = try container.decodeIfPresent([String].self, forKey: .hesitationWords) ?? []
         avoidBluetoothMicrophone = try container.decodeIfPresent(Bool.self, forKey: .avoidBluetoothMicrophone) ?? true

@@ -479,6 +479,8 @@ pub struct SettingsPatch {
     #[serde(default)]
     pub remove_hesitations: Option<bool>,
     #[serde(default)]
+    pub remove_parakeet_hesitations: Option<bool>,
+    #[serde(default)]
     pub hesitation_words: Option<Vec<String>>,
 }
 
@@ -1078,6 +1080,9 @@ fn update_app_settings(
         }
         if let Some(v) = patch.remove_hesitations {
             settings.remove_hesitations = v;
+        }
+        if let Some(v) = patch.remove_parakeet_hesitations {
+            settings.remove_parakeet_hesitations = v;
         }
         if let Some(words) = patch.hesitation_words {
             settings.hesitation_words = validate_hesitation_words(words)?;
@@ -5175,9 +5180,10 @@ mod tests {
     #[test]
     fn hesitation_patch_limits_and_normalizes_plain_words() {
         let patch: SettingsPatch = serde_json::from_str(
-            r#"{"removeHesitations":true,"hesitationWords":[" Ooh ","hmm","ooh"]}"#,
+            r#"{"removeHesitations":true,"removeParakeetHesitations":false,"hesitationWords":[" Ooh ","hmm","ooh"]}"#,
         ).unwrap();
         assert_eq!(patch.remove_hesitations, Some(true));
+        assert_eq!(patch.remove_parakeet_hesitations, Some(false));
         assert_eq!(validate_hesitation_words(patch.hesitation_words.unwrap()).unwrap(), ["ooh", "hmm"]);
         for invalid in ["a", "two words", "uh-oh", "áh", "a*", &"x".repeat(33)] {
             assert!(validate_hesitation_words(vec![invalid.into()]).is_err());

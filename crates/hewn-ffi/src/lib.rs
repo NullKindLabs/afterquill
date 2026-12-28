@@ -1462,6 +1462,11 @@ mod tests {
         let settings = AppSettings { use_parakeet: true, ..AppSettings::default() };
         save_app_settings(&handle.paths, &settings).unwrap();
         assert_eq!(language(), "en");
+        let prefs = dispatch(&handle, "resolve_prefs", json!({})).unwrap();
+        let cleaned = dispatch(&handle, "render", json!({
+            "preferences": prefs, "speech": true, "text": "Um, send it."
+        })).unwrap();
+        assert_eq!(cleaned["rendered"], "Send it.");
         let model = |language, task| dictation_model(&handle.paths, &settings, language, task).unwrap().id;
         assert_eq!(model(SpokenLanguage::En, SpeechTask::Transcribe), parakeet.id);
         for language in SpokenLanguage::ALL {

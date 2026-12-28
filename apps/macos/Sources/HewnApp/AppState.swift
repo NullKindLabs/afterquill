@@ -137,6 +137,10 @@ final class AppState: ObservableObject {
     /// return to Whisper.
     var isEnglishOnly: Bool { speechModelInstalled?.isParakeet == true }
 
+    var removesHesitations: Bool {
+        isEnglishOnly ? appSettings.removeParakeetHesitations : appSettings.removeHesitations
+    }
+
     /// The language and output that dictation really uses.
     var activePreferences: GlobalPreferences {
         isEnglishOnly ? preferences.selectingLanguage(.en) : preferences
@@ -1131,7 +1135,7 @@ final class AppState: ObservableObject {
             knScriptOverridden: false,
             outputMode: activePreferences.outputMode,
             outputModeOverridden: false,
-            removeHesitations: appSettings.removeHesitations,
+            removeHesitations: removesHesitations,
             hesitationWords: appSettings.hesitationWords
         )
         // Capture one immutable preference snapshot and derived speech task for the whole

@@ -115,7 +115,10 @@ function Toggle({
 const optionalSounds = ["ooh", "oh", "ah", "er", "hmm"];
 
 function HesitationSettings({ boot, onBootChange, onToast }: Pick<SettingsProps, "boot" | "onBootChange" | "onToast">) {
-  const { removeHesitations, hesitationWords } = boot.settings;
+  const { hesitationWords } = boot.settings;
+  const parakeet = Boolean(parakeetInUse(boot.models.installed, boot.settings));
+  const setting = parakeet ? "removeParakeetHesitations" : "removeHesitations";
+  const removeHesitations = boot.settings[setting];
   const savedWords = hesitationWords.filter((word) => !optionalSounds.includes(word)).join(", ");
   const [draft, setDraft] = useState(savedWords);
   const [saving, setSaving] = useState(false);
@@ -144,11 +147,12 @@ function HesitationSettings({ boot, onBootChange, onToast }: Pick<SettingsProps,
       <div className="setting-row-head">
         <div>
           <h2 id="hesitations-heading">Remove hesitation sounds</h2>
-          <p>Remove “uh”, “um”, “erm” and stretched versions like “ummm” from English dictation.
-            Skips Auto, translations and typed text. Review keeps the original transcript.</p>
+          <p>{parakeet
+              ? "Parakeet removes “uh”, “um”, “erm” and longer sounds like “ummm” by default."
+              : "For Whisper, select English instead of Auto to remove “uh”, “um”, “erm” and longer sounds like “ummm”."} Review keeps the original transcript.</p>
         </div>
         <Toggle id="toggle-hesitations" checked={removeHesitations} disabled={saving}
-          onChange={(next) => void save({ removeHesitations: next })}
+          onChange={(next) => void save({ [setting]: next })}
           label={removeHesitations ? "On — remove hesitations" : "Off — keep hesitations"} />
       </div>
       {removeHesitations && (

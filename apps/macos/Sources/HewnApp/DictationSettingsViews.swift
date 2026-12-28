@@ -193,23 +193,29 @@ struct HesitationSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: Binding(
-                get: { state.appSettings.removeHesitations },
+                get: { state.removesHesitations },
                 set: { enabled in
                     var next = state.appSettings
-                    next.removeHesitations = enabled
+                    if state.isEnglishOnly {
+                        next.removeParakeetHesitations = enabled
+                    } else {
+                        next.removeHesitations = enabled
+                    }
                     state.saveAppSettings(next)
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Remove hesitation sounds")
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text("Remove “uh”, “um”, “erm” and longer sounds like “ummm”. Parakeet uses English automatically. With Whisper, select English instead of Auto.")
+                    Text(state.isEnglishOnly
+                        ? "Parakeet removes “uh”, “um”, “erm” and longer sounds like “ummm” by default."
+                        : "For Whisper, select English instead of Auto to remove “uh”, “um”, “erm” and longer sounds like “ummm”.")
                         .font(.system(size: 12))
                         .quietInk()
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if state.appSettings.removeHesitations {
+            if state.removesHesitations {
                 HStack {
                     Text("Also skip")
                     ForEach(HesitationWords.suggestions, id: \.self) { word in
