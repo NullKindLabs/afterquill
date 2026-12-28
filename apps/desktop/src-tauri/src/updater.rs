@@ -841,6 +841,19 @@ fn is_missing_target(error: &UpdaterError) -> bool {
     )
 }
 
+/// A Linux shortcut can launch the app and start recording. Never replay that one-shot
+/// request on restart. Keep argv[0], unrelated arguments and AppImage metadata intact.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub(crate) fn restart_env(mut env: tauri::Env) -> tauri::Env {
+    let mut args = env.args_os.into_iter();
+    env.args_os = args
+        .next()
+        .into_iter()
+        .chain(args.filter(|arg| arg != "--toggle"))
+        .collect();
+    env
+}
+
 async fn check_manifest_url(
     app: &AppHandle,
     pubkey: &str,
@@ -848,6 +861,10 @@ async fn check_manifest_url(
 ) -> Result<Option<Update>, UpdaterError> {
     let updater = app
         .updater_builder()
+        // On Windows the default hook hides windows and drops the tray BEFORE ShellExecuteW
+        // can fail. Keep the UI alive for retry. On success the plugin exits immediately.
+        // The plugin ignores this hook on other platforms.
+        .on_before_exit(|| {})
         .pubkey(pubkey.to_owned())
         .endpoints(vec![endpoint])?
         .timeout(CHECK_TIMEOUT)
@@ -1674,6 +1691,33 @@ mod tests {
         b64(&format!(
             "untrusted comment: signature from tauri secret key\nRUTestSignatureLine\ntrusted comment: timestamp:1\tfile:Afterquill.exe\tversion:{version}\nGlobalSignatureLine"
         ))
+    }
+
+    #[test]
+    fn restart_does_not_replay_one_shot_dictation() {
+        let mut env = tauri::Env::default();
+        env.args_os = ["afterquill", "--toggle", "--other", "--toggle", "--toggle-extra"]
+            .map(std::ffi::OsString::from)
+            .into();
+        let saved = restart_env(env);
+        assert_eq!(
+            saved.args_os,
+            ["afterquill", "--other", "--toggle-extra"].map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn windows_installer_launch_cannot_run_default_ui_cleanup() {
+        // The plugin exposes no hook getter, and running a successful installer exits the
+        // test process. Guard the builder wiring used by both manifest sources directly.
+        let builder = include_str!("updater.rs")
+            .split_once("async fn check_manifest_url(")
+            .unwrap()
+            .1
+            .split_once(".build()?")
+            .unwrap()
+            .0;
+        assert!(builder.contains(".on_before_exit(|| {})"));
     }
 
     #[test]

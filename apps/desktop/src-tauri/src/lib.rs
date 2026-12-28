@@ -614,7 +614,7 @@ impl AppState {
         }
         let gesture_active = {
             let gesture = self.gesture.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            gesture.is_capturing() || gesture.is_pending_double_tap()
+            gesture.is_capturing() || gesture.is_pending_double_tap_at(self.now_ms())
         };
         if gesture_active {
             return Some("shortcut");
@@ -4445,7 +4445,11 @@ pub fn run() {
         None => tauri_plugin_updater::Builder::new().build(),
     };
 
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Tauri 2.13 keeps the first managed Env and replays its arguments on request_restart.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let builder = builder.manage(updater::restart_env(tauri::Env::default()));
+    let builder = builder
         .plugin(updater_plugin)
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -5117,6 +5121,19 @@ mod tests {
         let ids: Vec<usize> = review.hunks.iter().map(|h| h.id).collect();
         assert_eq!(review_text_from_session(&session, "rewrite", &ids).unwrap().0, "Rendered text with 10.30.");
         assert!(review_text_from_session(&session, "unknown", &[]).is_err());
+    }
+
+    #[test]
+    fn updater_idle_gate_reopens_after_a_single_tap_without_more_input() {
+        let mut state = speech_state("updater-expired-tap");
+        Arc::get_mut(&mut state).unwrap().shortcut_epoch = Instant::now() - Duration::from_secs(1);
+        {
+            let mut gesture = state.gesture.lock().unwrap();
+            gesture.handle(DictationGestureEvent::ShortcutDown { at_ms: 0 });
+            gesture.handle(DictationGestureEvent::ShortcutUp { at_ms: 80 });
+            assert!(gesture.is_pending_double_tap());
+        }
+        assert_eq!(state.update_block_reason(), None);
     }
 
     #[test]
