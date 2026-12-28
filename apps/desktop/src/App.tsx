@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage, invoke, isTauriRuntime, listen } from "./lib/bridge";
 import { applyAccent, applyReduceMotion, applyTheme, getReduceMotionPref, watchSystemTheme } from "./lib/theme";
 import { deviceLabel } from "./lib/platform";
-import type { AppearanceEvent, Bootstrap, DownloadView, HistoryStateResponse, SessionView, SettingsSection, ViewName } from "./lib/types";
+import type { AppearanceEvent, Bootstrap, DownloadView, HistoryStateResponse, SessionView, SettingsSection, UpdaterView, ViewName } from "./lib/types";
 import { BrandMark } from "./components/Artwork";
 import History from "./components/History";
 import Home from "./components/Home";
@@ -10,6 +10,7 @@ import Overlay from "./components/Overlay";
 import Review from "./components/Review";
 import Settings from "./components/Settings";
 import Setup from "./components/Setup";
+import UpdaterControl from "./components/UpdaterControl";
 
 export interface ToastMessage {
   headline: string;
@@ -23,6 +24,24 @@ export function needsReview(session: SessionView, settings: Bootstrap["settings"
   const renderNeeds = session.render ? session.render.status !== "rendered" : false;
   const rewriteInvolved = settings.rewriteEnabled || session.rewriteState !== "idle" || Boolean(session.rewrite);
   return renderNeeds || rewriteInvolved;
+}
+
+/** Keep the footer update action's busy state live from session/download events (the backend
+ * independently enforces the same gate for shortcut holds and every updater command). */
+function liveUpdaterBusyReason(boot: Bootstrap): string | null {
+  const session = boot.session;
+  if (session) {
+    if (session.stage === "recording") return "recording";
+    if (session.stage === "transcribing" || session.stage === "rendering" || session.stage === "inserting") {
+      return "transcribing";
+    }
+    if (session.stage === "review" && (!session.committed || session.rewriteState === "running")) return "review";
+  }
+  const download = boot.download;
+  if (download && download.phase !== "installed" && download.phase !== "failed" && download.phase !== "cancelled") {
+    return "download";
+  }
+  return null;
 }
 
 function AppChrome({
@@ -84,6 +103,9 @@ function Sidebar({
   onOpenSettings,
   onOpenSetup,
   version,
+  updater,
+  onUpdaterChange,
+  onToast,
 }: {
   view: ViewName;
   section: SettingsSection;
@@ -92,6 +114,9 @@ function Sidebar({
   onOpenSettings: (section: SettingsSection) => void;
   onOpenSetup: () => void;
   version: string;
+  updater: UpdaterView;
+  onUpdaterChange: (view: UpdaterView) => void;
+  onToast: (message: ToastMessage) => void;
 }) {
   const activeId = view === "home"
     ? "dictation"
@@ -155,7 +180,17 @@ function Sidebar({
         <button type="button" className="side-item side-setup" onClick={onOpenSetup}>
           Setup
         </button>
-        <span className="side-version">v{version} · local</span>
+        <div className="side-status-row">
+          <span
+            className="side-offline"
+            title="Speech, script rendering and optional rewrites run on this device. No telemetry."
+          >
+            <span className="side-offline-dot" aria-hidden="true" />
+            Offline ready
+          </span>
+          <UpdaterControl updater={updater} onChange={onUpdaterChange} onToast={onToast} />
+        </div>
+        <span className="side-version">v{version}</span>
       </div>
     </aside>
   );
@@ -187,6 +222,14 @@ function MainApp() {
 
   const mergeBoot = useCallback((patch: Partial<Bootstrap>) => {
     setBoot((prev) => (prev ? { ...prev, ...patch } : prev));
+  }, []);
+
+  const applyUpdater = useCallback((view: UpdaterView) => {
+    setBoot((prev) => {
+      if (!prev) return prev;
+      if (prev.updater && view.revision < prev.updater.revision) return prev;
+      return { ...prev, updater: view };
+    });
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
@@ -302,6 +345,13 @@ function MainApp() {
         });
         if (disposed) unNav();
         else unlisteners.push(unNav);
+
+        const unUpdater = await listen<UpdaterView>("hewn://updater", (updater) => {
+          if (disposed) return;
+          applyUpdater(updater);
+        });
+        if (disposed) unUpdater();
+        else unlisteners.push(unUpdater);
       } catch {
         // Preview adapter never fails to register listeners; Tauri runtime logs no remote data.
       }
@@ -310,7 +360,7 @@ function MainApp() {
       disposed = true;
       unlisteners.forEach((un) => un());
     };
-  }, [refreshBootstrap, refreshModels, showToast]);
+  }, [applyUpdater, refreshBootstrap, refreshModels, showToast]);
 
   useEffect(() => {
     let stopped = false;
@@ -476,6 +526,9 @@ function MainApp() {
               onOpenSettings={openSettings}
               onOpenSetup={() => setView("setup")}
               version={boot.app.version}
+              updater={{ ...boot.updater, busyReason: liveUpdaterBusyReason(boot) }}
+              onUpdaterChange={applyUpdater}
+              onToast={showToast}
             />
             <div className="app-main">
               {view === "home" && (

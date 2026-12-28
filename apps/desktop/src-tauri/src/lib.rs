@@ -3,6 +3,7 @@
 //! helper, quiet 64x26 indicator, and per-platform input/clipboard adapters.
 
 mod capture;
+mod updater;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -405,6 +406,7 @@ pub struct Bootstrap {
     pub history: Vec<HistoryEntry>,
     pub download: Option<DownloadView>,
     pub session: Option<SessionView>,
+    pub updater: updater::UpdaterView,
     pub events: EventNames,
 }
 
@@ -415,6 +417,7 @@ pub struct EventNames {
     pub download: String,
     pub appearance: String,
     pub history: String,
+    pub updater: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +518,7 @@ struct Inner {
 struct AppState {
     paths: HewnPaths,
     inner: Mutex<Inner>,
+    updater: updater::UpdaterManager,
     recording: RecordingController,
     speech_helper: WarmSpeechManager,
     /// Set on quit, so that quitting does not wait for a model that is still loading.
@@ -525,6 +529,10 @@ struct AppState {
     history_revision: AtomicU64,
     recorded_history_session: Mutex<Option<String>>,
     pipeline_busy: AtomicBool,
+    /// Short-lived admission lock serializing capture startup and pipeline handoff against
+    /// update-restart admission. The restart reservation itself lives in UpdaterManager and is
+    /// kept set until process exit on success (or cleared only by the owner after a failed install).
+    dictation_admission: Mutex<()>,
     shortcut_epoch: Instant,
     indicator_visible: AtomicBool,
     tray_dictate_item: Mutex<Option<MenuItem<tauri::Wry>>>,
@@ -550,13 +558,91 @@ impl AppState {
     }
 
     fn is_pipeline_busy(&self) -> bool {
-        if self.pipeline_busy.load(Ordering::SeqCst) {
+        if self.updater.restart_reserved() || self.pipeline_busy.load(Ordering::SeqCst) {
             return true;
         }
         matches!(
             self.lock().session.as_ref().map(|s| s.view.stage),
             Some(SessionStage::Transcribing | SessionStage::Rendering | SessionStage::Inserting)
         )
+    }
+
+    /// Short-lived admission lock for capture/pipeline handoff and update restart. Callers must
+    /// never hold it across an await or wait for another long-running operation while holding it.
+    pub(crate) fn dictation_admission(&self) -> MutexGuard<'_, ()> {
+        self.dictation_admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Serialize capture startup (hotkey hold/hands-free, click, tray, --toggle, socket) against
+    /// update-restart admission and the transcribe pipeline. The returned guard keeps the
+    /// admission while `begin_dictation` installs the Recording session/recorder state, so a
+    /// restart cannot observe an idle moment between the busy check and the actual capture.
+    pub(crate) fn acquire_capture_admission(&self) -> Result<MutexGuard<'_, ()>, ()> {
+        let guard = self.dictation_admission();
+        if self.updater.restart_reserved()
+            || !can_begin_capture(self.recording.is_recording(), self.is_pipeline_busy())
+        {
+            return Err(());
+        }
+        Ok(guard)
+    }
+
+    /// Idle gate for update checks, downloads and restarts. Covers the native global shortcut
+    /// (physical key-down and pending double-tap/gesture capture), microphone capture, the
+    /// transcribe/render/insert pipeline, an uncommitted review draft, an in-progress model
+    /// download, and an already-reserved update restart. Background updates skip busy ticks;
+    /// manual actions report a clear busy message.
+    pub(crate) fn update_block_reason(&self) -> Option<&'static str> {
+        if self.updater.restart_reserved() {
+            return Some("updating");
+        }
+        if self.recording.is_recording() {
+            return Some("recording");
+        }
+        if self.hotkey_down.load(Ordering::SeqCst) {
+            return Some("shortcut");
+        }
+        if self.pipeline_busy.load(Ordering::SeqCst)
+            || matches!(
+                self.lock().session.as_ref().map(|s| s.view.stage),
+                Some(SessionStage::Transcribing | SessionStage::Rendering | SessionStage::Inserting)
+            )
+        {
+            return Some("transcribing");
+        }
+        let gesture_active = {
+            let gesture = self.gesture.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            gesture.is_capturing() || gesture.is_pending_double_tap()
+        };
+        if gesture_active {
+            return Some("shortcut");
+        }
+        let inner = self.lock();
+        if let Some(session) = inner.session.as_ref() {
+            match session.view.stage {
+                SessionStage::Recording => return Some("recording"),
+                SessionStage::Transcribing | SessionStage::Rendering | SessionStage::Inserting => {
+                    return Some("transcribing")
+                }
+                SessionStage::Review
+                    if !session.view.committed
+                        || session.view.rewrite_state == RewriteState::Running =>
+                {
+                    return Some("review")
+                }
+                _ => {}
+            }
+        }
+        if inner
+            .download
+            .as_ref()
+            .is_some_and(|download| !download.phase.is_final())
+        {
+            return Some("download");
+        }
+        None
     }
 }
 
@@ -1132,7 +1218,7 @@ fn export_glossary(state: State<'_, Arc<AppState>>) -> String {
 // Models and catalog
 // ---------------------------------------------------------------------------------------------
 
-fn models_view(state: &AppState) -> ModelsView {
+fn models_view(state: &AppState, app_version: &str) -> ModelsView {
     let (catalog, catalog_error) = match embedded_catalog() {
         Ok(mut c) => {
             // Do not offer a model that is only for another system, such as one without a build for this one.
@@ -1162,20 +1248,25 @@ fn models_view(state: &AppState) -> ModelsView {
         previous_model_ids,
         workers: desktop_worker_status(),
         data_root: state.paths.root_display(),
-        app_version: hewn_core::APP_VERSION.to_string(),
+        app_version: app_version.to_string(),
     }
 }
 
 #[tauri::command]
-fn list_models(state: State<'_, Arc<AppState>>) -> ModelsView {
-    models_view(&state)
+fn list_models(app: AppHandle, state: State<'_, Arc<AppState>>) -> ModelsView {
+    models_view(&state, &app.package_info().version.to_string())
 }
 
 #[tauri::command]
-async fn remove_model_cmd(state: State<'_, Arc<AppState>>, model_id: String) -> Result<ModelsView, String> {
+async fn remove_model_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model_id: String,
+) -> Result<ModelsView, String> {
     // Removing waits on the cross-process model-store lock and garbage-collects blobs, so run it
     // on a blocking worker thread rather than the UI thread.
     let s = state.inner().clone();
+    let app_version = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         // Block removing a model while the app's serialized download slot is held.
         if s.lock().download_cancel.is_some() {
@@ -1190,31 +1281,41 @@ async fn remove_model_cmd(state: State<'_, Arc<AppState>>, model_id: String) -> 
             let _ = save_app_settings(&s.paths, &inner.settings);
         }
         drop(inner);
-        Ok(models_view(&s))
+        Ok(models_view(&s, &app_version))
     })
     .await
     .map_err(|e| format!("remove task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn verify_model_cmd(state: State<'_, Arc<AppState>>, model_id: String) -> Result<ModelsView, String> {
+async fn verify_model_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model_id: String,
+) -> Result<ModelsView, String> {
     // Hashing a multi-hundred-MB weight file must never run on the UI thread.
     let s = state.inner().clone();
+    let app_version = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         verify_model(&s.paths, &model_id).map_err(|e| e.to_string())?;
-        Ok(models_view(&s))
+        Ok(models_view(&s, &app_version))
     })
     .await
     .map_err(|e| format!("verification task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn rollback_model_cmd(state: State<'_, Arc<AppState>>, model_id: String) -> Result<ModelsView, String> {
+async fn rollback_model_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model_id: String,
+) -> Result<ModelsView, String> {
     let s = state.inner().clone();
+    let app_version = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         rollback_model(&s.paths, &model_id).map_err(|e| e.to_string())?;
         s.speech_helper.release();
-        Ok(models_view(&s))
+        Ok(models_view(&s, &app_version))
     })
     .await
     .map_err(|e| format!("rollback task failed: {e}"))?
@@ -1222,12 +1323,14 @@ async fn rollback_model_cmd(state: State<'_, Arc<AppState>>, model_id: String) -
 
 #[tauri::command]
 async fn import_model_cmd(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     path: String,
     kind: ModelKind,
     name: Option<String>,
 ) -> Result<ModelsView, String> {
     let s = state.inner().clone();
+    let app_version = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let before = list_installed(&s.paths);
         let model = import_model(&s.paths, std::path::Path::new(&path), kind, name.as_deref())
@@ -1238,7 +1341,7 @@ async fn import_model_cmd(
         let finished = finish_install(&s, &model.id, is_new);
         s.speech_helper.release();
         finished.map_err(|e| e.to_string())?;
-        Ok(models_view(&s))
+        Ok(models_view(&s, &app_version))
     })
     .await
     .map_err(|e| format!("import task failed: {e}"))?
@@ -1317,6 +1420,9 @@ async fn start_download(
     model_id: String,
 ) -> Result<DownloadView, String> {
     let s = state.inner().clone();
+    if s.updater.restart_reserved() {
+        return Err("Afterquill is restarting to install an update. Try again after it reopens.".into());
+    }
     if s.lock().download_cancel.is_some() {
         return Err("A local model download is already in progress.".into());
     }
@@ -2551,15 +2657,21 @@ fn prepare_speech_helper_if_enabled(state: &Arc<AppState>, model: &InstalledMode
 }
 
 fn begin_dictation(app: &AppHandle, state: &Arc<AppState>, mode: TriggerMode) -> SessionView {
-    if !can_begin_capture(state.recording.is_recording(), state.is_pipeline_busy()) {
-        return current_view(state).unwrap_or_else(|| {
-            empty_view(
-                format!("busy-{}", state.generation.load(Ordering::SeqCst)),
-                state.generation.load(Ordering::SeqCst),
-                SessionSource::Microphone,
-            )
-        });
-    }
+    // Hold admission from the idle/busy check through recorder/session installation. Every
+    // capture startup path (hotkey hold/hands-free, click, tray, --toggle, socket) goes through
+    // here, so an update restart cannot reserve while a capture is starting or already active.
+    let _admission = match state.acquire_capture_admission() {
+        Ok(guard) => guard,
+        Err(()) => {
+            return current_view(state).unwrap_or_else(|| {
+                empty_view(
+                    format!("busy-{}", state.generation.load(Ordering::SeqCst)),
+                    state.generation.load(Ordering::SeqCst),
+                    SessionSource::Microphone,
+                )
+            });
+        }
+    };
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let id = format!("mic-{generation}-{}", now_unix());
     cancel_previous_session(state);
@@ -2741,6 +2853,16 @@ fn stop_recording_and_transcribe(app: AppHandle, state: Arc<AppState>) {
 }
 
 fn stop_recording_and_transcribe_at(app: AppHandle, state: Arc<AppState>, release_at: Instant) {
+    // Serialize the recording -> transcribing pipeline handoff against restart admission. The
+    // restart can only reserve while idle, so a reserved restart must never get a new pipeline
+    // started underneath it; in that impossible state fail closed by cancelling capture.
+    let _admission = state.dictation_admission();
+    if state.updater.restart_reserved() {
+        state.recording.cancel();
+        schedule_escape_reconcile(&app, &state);
+        refresh_indicator_and_tray(&app, &state);
+        return;
+    }
     // Hide the 64x26 indicator synchronously before WAV finalization or worker launch.
     refresh_indicator_and_tray(&app, &state);
     let session_info = {
@@ -3600,6 +3722,9 @@ fn render_text(
 /// model. Clearly a test/text-entry path, not dictation: no automatic insertion occurs.
 #[tauri::command]
 fn start_typed_review(app: AppHandle, state: State<'_, Arc<AppState>>, text: String) -> Result<SessionView, String> {
+    if state.inner().updater.restart_reserved() {
+        return Err("Afterquill is restarting to install an update. Try again after it reopens.".into());
+    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Type or paste some text to render.".into());
@@ -4010,12 +4135,15 @@ fn open_data_folder(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 
 #[tauri::command]
-fn bootstrap(state: State<'_, Arc<AppState>>) -> Bootstrap {
+fn bootstrap(app: AppHandle, state: State<'_, Arc<AppState>>) -> Bootstrap {
+    let app_version = app.package_info().version.to_string();
+    let updater = updater::view(&app, state.inner());
+    let models = models_view(&state, &app_version);
     let inner = state.lock();
     Bootstrap {
         app: AppInfo {
             name: "Afterquill".into(),
-            version: hewn_core::APP_VERSION.into(),
+            version: app_version,
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
             bundle_id: hewn_runtime::paths::BUNDLE_ID.into(),
@@ -4026,7 +4154,7 @@ fn bootstrap(state: State<'_, Arc<AppState>>) -> Bootstrap {
         settings: inner.settings.clone(),
         glossary: inner.glossary.clone(),
         permissions: permission_status(),
-        models: models_view(&state),
+        models,
         shortcut: ShortcutInfo {
             accelerator: MAIN_SHORTCUT_ACCELERATOR.into(),
             display: MAIN_SHORTCUT_DISPLAY.into(),
@@ -4037,11 +4165,13 @@ fn bootstrap(state: State<'_, Arc<AppState>>) -> Bootstrap {
         history: if inner.settings.save_history { inner.history.clone() } else { Vec::new() },
         download: inner.download.clone(),
         session: inner.session.as_ref().map(|s| s.view.clone()),
+        updater,
         events: EventNames {
             session: EVENT_SESSION.into(),
             download: EVENT_DOWNLOAD.into(),
             appearance: EVENT_APPEARANCE.into(),
             history: EVENT_HISTORY.into(),
+            updater: updater::EVENT_UPDATER.into(),
         },
     }
 }
@@ -4210,6 +4340,7 @@ fn build_state(paths: HewnPaths) -> Result<Arc<AppState>, String> {
         Vec::new()
     };
     let tmp_dir = paths.tmp_dir();
+    let updater = updater::UpdaterManager::new(paths.settings_dir().join("updater.json"));
     Ok(Arc::new(AppState {
         paths,
         inner: Mutex::new(Inner {
@@ -4222,6 +4353,7 @@ fn build_state(paths: HewnPaths) -> Result<Arc<AppState>, String> {
             download_cancel: None,
             history,
         }),
+        updater,
         recording: RecordingController::new(),
         speech_helper: WarmSpeechManager::with_temp_dir(HELPER_IDLE_TIMEOUT, tmp_dir),
         helper_prepare_cancel: AtomicBool::new(false),
@@ -4231,6 +4363,7 @@ fn build_state(paths: HewnPaths) -> Result<Arc<AppState>, String> {
         history_revision: AtomicU64::new(0),
         recorded_history_session: Mutex::new(None),
         pipeline_busy: AtomicBool::new(false),
+        dictation_admission: Mutex::new(()),
         shortcut_epoch: Instant::now(),
         indicator_visible: AtomicBool::new(false),
         tray_dictate_item: Mutex::new(None),
@@ -4299,14 +4432,21 @@ async fn enable_option_shortcut(app: AppHandle) -> Result<bool, String> {
 pub fn run() {
     let paths = HewnPaths::default_paths();
     let app_state = build_state(paths).expect("initialise Afterquill local state");
-    #[cfg(not(target_os = "macos"))]
     let state_for_setup = app_state.clone();
 
     #[cfg(not(target_os = "macos"))]
     let main_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
     let escape_shortcut = Shortcut::new(None, Code::Escape);
 
+    // The public key is embedded at build time from the release build environment via
+    // option_env! in updater.rs. An empty/missing key leaves the updater in manual fallback.
+    let updater_plugin = match updater::compiled_pubkey() {
+        Some(pubkey) => tauri_plugin_updater::Builder::new().pubkey(pubkey).build(),
+        None => tauri_plugin_updater::Builder::new().build(),
+    };
+
     let builder = tauri::Builder::default()
+        .plugin(updater_plugin)
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -4375,6 +4515,13 @@ pub fn run() {
             copy_session,
             copy_text,
             open_data_folder,
+            updater::updater_status,
+            updater::updater_check,
+            updater::updater_download,
+            updater::updater_restart,
+            updater::updater_dismiss,
+            updater::updater_set_background_checks,
+            updater::open_update_release_page,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -4430,6 +4577,9 @@ pub fn run() {
                     let _ = begin_dictation(&start_app, &s, TriggerMode::Toggle);
                 });
             }
+            // Launch check runs after any --toggle startup capture has been scheduled; the
+            // scheduler itself also skips busy ticks (native shortcut, recording, pipeline).
+            updater::spawn_scheduler(handle.clone(), state_for_setup.clone());
 
             // Quiet 64x26 bottom-centered, click-through, non-activating indicator capsule.
             if app.get_webview_window("overlay").is_none() {
@@ -4967,5 +5117,91 @@ mod tests {
         let ids: Vec<usize> = review.hunks.iter().map(|h| h.id).collect();
         assert_eq!(review_text_from_session(&session, "rewrite", &ids).unwrap().0, "Rendered text with 10.30.");
         assert!(review_text_from_session(&session, "unknown", &[]).is_err());
+    }
+
+    #[test]
+    fn updater_idle_gate_covers_native_shortcut_recording_pipeline_review_and_downloads() {
+        use hewn_core::gesture::DictationGestureEvent;
+        let state = speech_state("updater-idle-gate");
+        assert_eq!(state.update_block_reason(), None, "idle app allows update work");
+
+        // Physical shortcut press (native global shortcut) blocks every update action.
+        state.hotkey_down.store(true, Ordering::SeqCst);
+        assert_eq!(state.update_block_reason(), Some("shortcut"));
+        state.hotkey_down.store(false, Ordering::SeqCst);
+
+        // Gesture capture (holding) and the pending double-tap gap block update work too.
+        {
+            let mut gesture = state.gesture.lock().unwrap();
+            let _ = gesture.handle(DictationGestureEvent::ShortcutDown { at_ms: 0 });
+        }
+        assert!(state.gesture.lock().unwrap().is_capturing());
+        assert_eq!(state.update_block_reason(), Some("shortcut"));
+        {
+            let mut gesture = state.gesture.lock().unwrap();
+            let _ = gesture.handle(DictationGestureEvent::ShortcutUp { at_ms: 80 });
+        }
+        assert!(state.gesture.lock().unwrap().is_pending_double_tap());
+        assert_eq!(state.update_block_reason(), Some("shortcut"));
+        state.gesture.lock().unwrap().handle(DictationGestureEvent::Reset);
+        assert_eq!(state.update_block_reason(), None);
+
+        // Active pipeline flag.
+        state.pipeline_busy.store(true, Ordering::SeqCst);
+        assert_eq!(state.update_block_reason(), Some("transcribing"));
+        assert!(state.is_pipeline_busy());
+        state.pipeline_busy.store(false, Ordering::SeqCst);
+        assert!(!state.is_pipeline_busy());
+
+        // Session stages: recording, transcribing and an uncommitted review draft.
+        {
+            let mut session = test_session();
+            session.view.stage = SessionStage::Recording;
+            state.lock().session = Some(session);
+        }
+        assert_eq!(state.update_block_reason(), Some("recording"));
+        {
+            let mut session = test_session();
+            session.view.stage = SessionStage::Transcribing;
+            state.lock().session = Some(session);
+        }
+        assert_eq!(state.update_block_reason(), Some("transcribing"));
+        {
+            let mut session = test_session();
+            session.view.stage = SessionStage::Review;
+            session.view.committed = false;
+            state.lock().session = Some(session);
+        }
+        assert_eq!(state.update_block_reason(), Some("review"));
+        state.lock().session.as_mut().unwrap().view.committed = true;
+        assert_eq!(state.update_block_reason(), None);
+        state.lock().session.as_mut().unwrap().view.rewrite_state = RewriteState::Running;
+        assert_eq!(state.update_block_reason(), Some("review"));
+        state.lock().session = None;
+
+        // An in-progress model download is active work; final downloads are not.
+        {
+            let inner = state.lock();
+            let mut download = DownloadView {
+                job_id: "job".into(),
+                model_id: "model".into(),
+                phase: DownloadPhase::Downloading,
+                file_name: "file".into(),
+                file_index: 0,
+                file_count: 1,
+                bytes_done: 0,
+                bytes_total: 10,
+                overall_done: 0,
+                overall_total: 10,
+                message: None,
+            };
+            drop(inner);
+            state.lock().download = Some(download.clone());
+            assert_eq!(state.update_block_reason(), Some("download"));
+            download.phase = DownloadPhase::Installed;
+            state.lock().download = Some(download);
+            assert_eq!(state.update_block_reason(), None);
+        }
+        let _ = std::fs::remove_dir_all(&state.paths.root);
     }
 }

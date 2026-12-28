@@ -1588,6 +1588,25 @@ function PrivacySection({
     }
   };
 
+  const setUpdaterBackground = async (next: boolean) => {
+    setSaving(true);
+    try {
+      const view = await invoke<Bootstrap["updater"]>("updater_set_background_checks", { enabled: next });
+      onBootChange({ updater: view });
+      onToast({
+        headline: next ? "Background update checks on" : "Background update checks off",
+        detail: next
+          ? "Afterquill will silently check for signed releases at launch, every 5 minutes while idle, and after waking."
+          : "No automatic release checks will run. You can still check manually from the sidebar.",
+        tone: "info",
+      });
+    } catch (err) {
+      onToast({ headline: "Could not change update check setting", detail: errorMessage(err), tone: "error" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const refreshPerms = async () => {
     try {
       const permissions = await invoke<Bootstrap["permissions"]>("refresh_permissions");
@@ -1601,7 +1620,7 @@ function PrivacySection({
     <div className="settings-section">
       <header className="section-head">
         <p className="eyebrow">Privacy</p>
-        <h1>The network is for weights you ask for. Nothing else.</h1>
+        <h1>The network is for weights you ask for and signed updates. Nothing else.</h1>
         <p className="lede narrow">
           All speech recognition, script rendering, transliteration and rewriting run on {dev}. Afterquill has no hosted model
           option, API keys, proxy setting, remote logging, telemetry or crash uploader.
@@ -1617,10 +1636,15 @@ function PrivacySection({
             {sandboxDescription(boot.permissions)}. If OS isolation is unavailable, workers fail closed and will not start.
           </li>
           <li>
-            <strong>Only explicit downloads use the network.</strong> Pressing Download in Local models or Setup sends an HTTPS
-            request to an allowlisted static asset host: <code>huggingface.co</code>, <code>*.hf.co</code> or{" "}
-            <code>*.huggingface.co</code>. Requests carry only a generic Afterquill user agent and the asset path — no cookies,
-            transcript, audio, clipboard, glossary, account or device identifier.
+            <strong>Only explicit model downloads and update checks use the network.</strong> Pressing Download in Local models
+            or Setup sends an HTTPS request to an allowlisted static asset host: <code>huggingface.co</code>,{" "}
+            <code>*.hf.co</code> or <code>*.huggingface.co</code>. Signed update checks request release metadata from the
+            official Afterquill release worker, with a fallback to the public GitHub releases API for{" "}
+            <code>NullKindLabs/afterquill</code>; downloads come only from official GitHub release assets and are signature
+            checked before anything can be installed. Requests carry only a generic user agent and asset/manifest path — no
+            cookies, transcript, audio, clipboard, glossary, account or device identifier. Update checks never run while
+            dictating, transcribing or reviewing, and background checks can be turned off below without affecting manual
+            checks or model downloads.
           </li>
           <li>
             <strong>Audio and transcripts live in memory.</strong> A bounded microphone buffer is kept only while dictating.
@@ -1638,6 +1662,31 @@ function PrivacySection({
             syncs text is controlled by that app and your system settings, not by Afterquill.
           </li>
         </ul>
+      </section>
+
+      <section className="setting-block" aria-labelledby="updates-heading">
+        <div className="setting-row-head">
+          <div>
+            <h2 id="updates-heading">Signed updates</h2>
+            <p>
+              Windows NSIS and Linux AppImage builds update in-app with signed packages verified against the embedded Afterquill
+              update key. Linux .deb packages, unconfigured builds and old releases without a signed manifest fall back to you
+              opening the official GitHub releases page manually. Nothing downloads or installs without your Update and Restart
+              clicks, and updates never interrupt recording, transcribing, an active shortcut or a review draft.
+            </p>
+          </div>
+          <Toggle
+            id="toggle-updater-background"
+            checked={boot.updater.backgroundEnabled}
+            disabled={saving}
+            onChange={(next) => void setUpdaterBackground(next)}
+            label={boot.updater.backgroundEnabled ? "On — silent checks while idle" : "Off — manual checks only"}
+          />
+        </div>
+        <p className="field-hint">
+          Background checks run at launch, every 5 minutes while idle, and after an overdue wake. They back off on network
+          errors, skip active dictation, and never open a popup. No telemetry or device identifier is sent.
+        </p>
       </section>
 
       <section className="setting-block" aria-labelledby="diagnostics-heading">
