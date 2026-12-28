@@ -6,6 +6,9 @@ import { join } from "node:path";
 
 export const CHECKSUM_FILE = "SHA256SUMS.txt";
 
+/** Optional signed update metadata generated only in the trusted tag publish job. */
+export const UPDATE_METADATA_FILES = ["appcast.xml", "latest.json"];
+
 /** Alpha asset families per PLAN.md. Stable gates (universal macOS, installer EXE, etc.) are separate. */
 export function expectedAssets(version) {
   const v = String(version).replace(/^v/, "");
@@ -57,13 +60,21 @@ export async function buildChecksumFile(dir, files) {
   return `${lines.join("\n")}\n`;
 }
 
+export function updateMetadataFilesInDir(dir) {
+  if (!existsSync(dir)) return [];
+  return UPDATE_METADATA_FILES.filter((file) => existsSync(join(dir, file)));
+}
+
 export async function verifyReleaseDir(dir, version) {
   const errors = [];
   const assets = [];
+  const metadata = [];
   const expected = expectedAssets(version);
   const expectedNames = new Set(expected.map((a) => a.file));
+  const metadataNames = new Set(UPDATE_METADATA_FILES);
+  const allowedNames = new Set([...expectedNames, ...metadataNames]);
   if (!existsSync(dir)) {
-    return { ok: false, errors: [`release directory does not exist: ${dir}`], assets: [] };
+    return { ok: false, errors: [`release directory does not exist: ${dir}`], assets: [], metadata: [] };
   }
   const present = readdirSync(dir);
   const checksumPath = join(dir, CHECKSUM_FILE);
@@ -76,7 +87,7 @@ export async function verifyReleaseDir(dir, version) {
     errors.push(...parsed.errors);
     checksums = parsed.entries;
     for (const listed of checksums.keys()) {
-      if (!expectedNames.has(listed)) errors.push(`checksum file lists unexpected asset: ${listed}`);
+      if (!allowedNames.has(listed)) errors.push(`checksum file lists unexpected asset: ${listed}`);
     }
   }
   for (const asset of expected) {
@@ -98,10 +109,29 @@ export async function verifyReleaseDir(dir, version) {
     }
     assets.push({ ...asset, size, sha256: digest });
   }
+  for (const file of UPDATE_METADATA_FILES) {
+    const path = join(dir, file);
+    if (!existsSync(path)) {
+      if (checksums.has(file)) errors.push(`missing listed update metadata: ${file}`);
+      continue;
+    }
+    const size = statSync(path).size;
+    if (size <= 0) {
+      errors.push(`update metadata is empty: ${file}`);
+      continue;
+    }
+    const digest = await sha256File(path);
+    if (!checksums.has(file)) {
+      errors.push(`update metadata is not listed in ${CHECKSUM_FILE}: ${file}`);
+    } else if (checksums.get(file) !== digest) {
+      errors.push(`checksum mismatch for ${file}: ${CHECKSUM_FILE} has ${checksums.get(file)}, actual ${digest}`);
+    }
+    metadata.push({ file, size, sha256: digest });
+  }
   for (const file of present) {
-    if (file !== CHECKSUM_FILE && !expectedNames.has(file)) {
+    if (file !== CHECKSUM_FILE && !allowedNames.has(file)) {
       errors.push(`unexpected asset in release directory: ${file}`);
     }
   }
-  return { ok: errors.length === 0, errors, assets };
+  return { ok: errors.length === 0, errors, assets, metadata };
 }

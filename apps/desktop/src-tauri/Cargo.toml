@@ -21,8 +21,18 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2"
+# Tauri's signed updater plugin. zip is disabled because release assets are the raw signed NSIS
+# .exe and AppImage files, never .zip/.tar.gz updater archives. TLS uses rustls with ring.
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
+base64 = "0.23"
+url = "2"
+time = { version = "0.3", features = ["parsing"] }
+# Used for the GitHub releases fallback (conditional requests) when the worker is not deployed.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 hewn-core = { path = "../../../crates/hewn-core" }
 hewn-runtime = { path = "../../../crates/hewn-runtime" }
 cpal = "0.15"

@@ -112,6 +112,11 @@ impl DictationGesture {
         matches!(self.phase, GesturePhase::PendingDoubleTap { .. })
     }
 
+    /// Check the inclusive gap without consuming a second press queued with an earlier timestamp.
+    pub fn is_pending_double_tap_at(&self, at_ms: u64) -> bool {
+        matches!(self.phase, GesturePhase::PendingDoubleTap { deadline_ms } if at_ms <= deadline_ms)
+    }
+
     pub fn is_capturing(&self) -> bool {
         self.is_capturing_shortcut() || self.is_hands_free()
     }
@@ -631,6 +636,23 @@ mod tests {
             DictationGestureEffect::FinishCapture
         );
         assert!(!g.is_capturing());
+    }
+
+    #[test]
+    fn pending_window_expires_without_input_or_a_timer() {
+        let mut g = DictationGesture::default();
+        g.handle(DictationGestureEvent::ShortcutDown { at_ms: 0 });
+        g.handle(DictationGestureEvent::ShortcutUp { at_ms: 80 });
+        let deadline = 80 + g.config.double_tap_gap_ms;
+        assert!(g.is_pending_double_tap_at(deadline));
+        assert!(!g.is_pending_double_tap_at(deadline + 1));
+
+        // An observation must not invalidate a press timestamped before it acquired the lock.
+        g.handle(DictationGestureEvent::ShortcutDown { at_ms: deadline });
+        assert_eq!(
+            g.handle(DictationGestureEvent::ShortcutUp { at_ms: deadline + 40 }),
+            DictationGestureEffect::LatchHandsFree
+        );
     }
 
     #[test]

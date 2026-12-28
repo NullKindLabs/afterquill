@@ -18,6 +18,7 @@ import type {
   ResolvedPreferences,
   SessionView,
   SpokenLanguage,
+  UpdaterView,
 } from "./types";
 
 const fixtures: any = fixturesJson;
@@ -51,6 +52,7 @@ interface PreviewState {
   permissions: Bootstrap["permissions"];
   session: SessionView | null;
   generation: number;
+  updaterBackground: boolean;
 }
 
 function defaultState(): PreviewState {
@@ -88,7 +90,37 @@ function defaultState(): PreviewState {
     },
     session: null,
     generation: 0,
+    updaterBackground: true,
   };
+}
+
+const PREVIEW_APP_VERSION = "0.1.0-alpha.15";
+const PREVIEW_RELEASES_URL = "https://github.com/NullKindLabs/afterquill/releases";
+
+let previewUpdater: UpdaterView = {
+  revision: 1,
+  currentVersion: PREVIEW_APP_VERSION,
+  phase: "idle",
+  checkingManual: false,
+  manualReason: null,
+  update: null,
+  progress: null,
+  error: null,
+  retry: null,
+  releaseUrl: PREVIEW_RELEASES_URL,
+  backgroundEnabled: true,
+  busyReason: null,
+  platform: "browser-preview",
+  installKind: "preview",
+  canCheck: true,
+  canDownload: false,
+  canRestart: false,
+};
+
+function nextPreviewUpdater(patch: Partial<UpdaterView>): UpdaterView {
+  previewUpdater = { ...previewUpdater, ...patch, revision: previewUpdater.revision + 1 };
+  emit("hewn://updater", previewUpdater);
+  return previewUpdater;
 }
 
 function loadState(): PreviewState {
@@ -104,6 +136,7 @@ function loadState(): PreviewState {
         settings: { ...base.settings, ...parsed.settings },
         permissions: base.permissions,
         session: null,
+        updaterBackground: parsed.updaterBackground !== false,
       };
     }
   } catch {
@@ -113,6 +146,7 @@ function loadState(): PreviewState {
 }
 
 let state: PreviewState = loadState();
+previewUpdater = { ...previewUpdater, backgroundEnabled: state.updaterBackground };
 
 function persist() {
   try {
@@ -260,7 +294,7 @@ function modelsView() {
     previousModelIds: [],
     workers: fixtures.workers,
     dataRoot: fixtures.dataRoot,
-    appVersion: fixtures.appVersion,
+    appVersion: fixtures.appVersion ?? PREVIEW_APP_VERSION,
   };
 }
 
@@ -268,7 +302,7 @@ function bootstrap(): Bootstrap {
   return {
     app: {
       name: "Afterquill",
-      version: fixtures.appVersion,
+      version: fixtures.appVersion ?? PREVIEW_APP_VERSION,
       os: "browser-preview",
       arch: "synthetic",
       bundleId: "dev.nullkind.hewn.preview",
@@ -290,11 +324,13 @@ function bootstrap(): Bootstrap {
     history: state.settings.saveHistory ? state.history : [],
     download: null,
     session: state.session,
+    updater: previewUpdater,
     events: {
       session: "hewn://session",
       download: "hewn://download",
       appearance: "hewn://appearance",
       history: "hewn://history",
+      updater: "hewn://updater",
     },
   };
 }
@@ -325,6 +361,47 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
     case "open_privacy_for_app":
     case "open_data_folder":
       result = null;
+      break;
+    case "updater_status":
+      result = previewUpdater;
+      break;
+    case "updater_check":
+      result = nextPreviewUpdater({
+        phase: "upToDate",
+        checkingManual: false,
+        manualReason: null,
+        update: null,
+        progress: null,
+        error: null,
+        retry: null,
+        canCheck: true,
+        canDownload: false,
+        canRestart: false,
+      });
+      break;
+    case "updater_download":
+      reportPreviewAction("downloading app updates");
+      break;
+    case "updater_restart":
+      reportPreviewAction("installing app updates");
+      break;
+    case "updater_dismiss":
+      result = nextPreviewUpdater({
+        phase: previewUpdater.phase === "upToDate" ? "idle" : previewUpdater.phase,
+        error: null,
+        retry: null,
+        progress: null,
+        canCheck: true,
+      });
+      break;
+    case "updater_set_background_checks": {
+      state.updaterBackground = Boolean(a.enabled);
+      persist();
+      result = nextPreviewUpdater({ backgroundEnabled: state.updaterBackground });
+      break;
+    }
+    case "open_update_release_page":
+      reportPreviewAction("opening the GitHub release page");
       break;
     case "set_preferences": {
       state.prefs = { ...(a.preferences as GlobalPreferences), schemaVersion: 1 };

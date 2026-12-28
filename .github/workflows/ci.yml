@@ -29,7 +29,7 @@ jobs:
           node-version: 20
 
       - name: Brand, icon, and contract checks
-        run: node --test scripts/brand-assets.test.mjs scripts/verify-release.test.mjs scripts/worker-helper.test.mjs
+        run: node --test scripts/brand-assets.test.mjs scripts/verify-release.test.mjs scripts/update-release.test.mjs scripts/worker-helper.test.mjs
 
       - name: Core, runtime, CLI, and FFI tests
         run: cargo test --workspace
@@ -150,7 +150,7 @@ jobs:
       # No glob: Node 20 does not expand it and neither does cmd, which npm uses on Windows.
       # brand-assets.test.mjs compares bytes, so it cannot pass on a checkout with CRLF.
       - name: Contract and language checks
-        run: node --test scripts/verify-release.test.mjs scripts/language-parity.test.mjs scripts/worker-helper.test.mjs
+        run: node --test scripts/verify-release.test.mjs scripts/update-release.test.mjs scripts/language-parity.test.mjs scripts/worker-helper.test.mjs
 
       - name: Contrast checks
         run: node scripts/check-contrast.mjs

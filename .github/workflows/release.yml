@@ -88,6 +88,8 @@ jobs:
         run: ./scripts/bundle-workers.sh
 
       - name: Build ad-hoc signed Afterquill.app, DMG, ZIP, and SHA-256 checksums
+        env:
+          AFTERQUILL_SPARKLE_PUBLIC_KEY: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY }}
         run: ./apps/macos/scripts/build-dmg.sh
 
       - name: Upload macOS release artifacts
@@ -158,6 +160,8 @@ jobs:
 
       - name: Package Linux AppImage and .deb
         working-directory: apps/desktop
+        env:
+          AFTERQUILL_TAURI_PUBLIC_KEY: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY }}
         run: npx tauri build --config src-tauri/tauri.linux.conf.json --bundles appimage,deb
 
       - name: Verify .deb contents, Depends, and stage contract filenames
@@ -248,6 +252,8 @@ jobs:
 
       - name: Package Windows NSIS installer
         working-directory: apps/desktop
+        env:
+          AFTERQUILL_TAURI_PUBLIC_KEY: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY }}
         run: npx tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis
 
       - name: Stage contract filename
@@ -270,11 +276,13 @@ jobs:
     name: Publish GitHub Release
     needs: [meta, build-macos, build-linux, build-windows]
     if: ${{ needs.meta.outputs.publish == 'true' }}
-    runs-on: ubuntu-latest
+    # Sparkle's sign_update is macOS-only, so use ubuntu-latest unless Sparkle
+    # metadata is configured. Release secrets are exposed only to the tag-only
+    # signing step below, never to build or PR jobs.
+    runs-on: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY != '' && 'macos-26' || 'ubuntu-latest' }}
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       VERSION: ${{ needs.meta.outputs.version }}
       TAG: ${{ needs.meta.outputs.tag }}
       PRERELEASE: ${{ needs.meta.outputs.prerelease }}
@@ -284,6 +292,27 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY != '' && 'npm' || '' }}
+
+      - name: Install pinned Tauri signing CLI
+        if: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY != '' }}
+        run: npm ci --ignore-scripts
+
+      - name: Install pinned Sparkle sign_update
+        if: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY != '' }}
+        run: |
+          set -euo pipefail
+          version="2.11.1"
+          sha256="d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98"
+          tools_dir="$RUNNER_TEMP/sparkle-${version}"
+          archive="$RUNNER_TEMP/Sparkle-${version}.tar.xz"
+          mkdir -p "$tools_dir"
+          curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/${version}/Sparkle-${version}.tar.xz" -o "$archive"
+          echo "${sha256}  ${archive}" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$tools_dir" ./bin/sign_update
+          test -f "$tools_dir/bin/sign_update"
+          chmod +x "$tools_dir/bin/sign_update"
+          test -x "$tools_dir/bin/sign_update"
 
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
@@ -303,7 +332,7 @@ jobs:
           name: windows-x64-assets
           path: staging/windows
 
-      - name: Stage contract names, write and verify SHA256SUMS.txt
+      - name: Stage contract names
         run: |
           set -euo pipefail
           mkdir -p release
@@ -312,19 +341,11 @@ jobs:
           cp "staging/linux/Afterquill_${VERSION}_amd64.AppImage" "release/"
           cp "staging/linux/Afterquill_${VERSION}_amd64.deb" "release/"
           cp "staging/windows/Afterquill_${VERSION}_x64-setup.exe" "release/"
-          node scripts/verify-release.mjs --dir release --version "$VERSION" --write-checksums
-          node scripts/verify-release.mjs --dir release --version "$VERSION"
-          ls -lh release
 
-      - name: Create or update GitHub Release
+      - name: Write release notes body
         shell: bash
         run: |
-          set -euo pipefail
-          prerelease_flag=""
-          if [ "$PRERELEASE" = "true" ]; then
-            prerelease_flag="--prerelease"
-          fi
-          cat > notes.md <<EOF
+          cat > notes-body.md <<EOF
           ## Afterquill v${VERSION}
 
           Offline, local-first desktop dictation by NullKind Labs for macOS (Apple silicon), Windows (x64), and Linux (amd64).
@@ -350,15 +371,51 @@ jobs:
           - **Windows:** unsigned NSIS per-user installer (\`Afterquill_${VERSION}_x64-setup.exe\`).
           - **Linux:** \`Afterquill_${VERSION}_amd64.AppImage\` or \`Afterquill_${VERSION}_amd64.deb\`. \`bubblewrap\` is required for isolated local inference (declared in \`.deb\` Depends; install it from your distro package manager when using AppImage). Recommended clipboard packages: \`wl-clipboard\` (Wayland) or \`xclip\` (X11).
           - Model weights are **not** bundled in installers; download them in-app from **Setup → Local models**.
-
-          ### Checksums
-          \`\`\`
-          $(cat release/SHA256SUMS.txt)
-          \`\`\`
           EOF
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Afterquill v${VERSION}" --notes-file notes.md $prerelease_flag
-          else
-            gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --title "Afterquill v${VERSION}" --notes-file notes.md $prerelease_flag
+
+      - name: Generate signed update metadata
+        env:
+          AFTERQUILL_SPARKLE_PUBLIC_KEY: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY }}
+          AFTERQUILL_TAURI_PUBLIC_KEY: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY }}
+          AFTERQUILL_SPARKLE_PRIVATE_KEY: ${{ secrets.AFTERQUILL_SPARKLE_PRIVATE_KEY }}
+          AFTERQUILL_TAURI_PRIVATE_KEY: ${{ secrets.AFTERQUILL_TAURI_PRIVATE_KEY }}
+          AFTERQUILL_TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.AFTERQUILL_TAURI_PRIVATE_KEY_PASSWORD }}
+          SPARKLE_SIGN_UPDATE: ${{ runner.temp }}/sparkle-2.11.1/bin/sign_update
+          TAURI_CLI: ${{ github.workspace }}/node_modules/.bin/tauri
+        run: node scripts/generate-update-metadata.mjs --dir release --version "$VERSION" --tag "$TAG" --notes-file notes-body.md
+
+      - name: Write and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          node scripts/verify-release.mjs --dir release --version "$VERSION" --write-checksums
+          node scripts/verify-release.mjs --dir release --version "$VERSION"
+          ls -lh release
+
+      - name: Verify signed update metadata
+        env:
+          AFTERQUILL_SPARKLE_PUBLIC_KEY: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY }}
+          AFTERQUILL_TAURI_PUBLIC_KEY: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY }}
+        run: node scripts/verify-update-metadata.mjs --dir release --version "$VERSION" --tag "$TAG"
+
+      - name: Create GitHub Release once per tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          prerelease_flag=""
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_flag="--prerelease"
           fi
+          {
+            cat notes-body.md
+            printf '\n### Checksums\n```\n'
+            cat release/SHA256SUMS.txt
+            printf '```\n'
+          } > notes.md
+          # Never replace binaries under an existing signed feed, even on a keyless rerun.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Publish a new version instead."
+            exit 1
+          fi
+          gh release create "$TAG" release/* --verify-tag --repo "$GITHUB_REPOSITORY" --title "Afterquill v${VERSION}" --notes-file notes.md $prerelease_flag

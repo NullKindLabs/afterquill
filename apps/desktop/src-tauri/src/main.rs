@@ -3,7 +3,7 @@
 
 fn main() {
     #[cfg(all(unix, not(target_os = "macos")))]
-    if std::env::args().any(|a| a == "--toggle") {
+    if std::env::args_os().skip(1).any(|a| a == "--toggle") {
         if hewn_desktop_lib::linux_send_toggle() {
             return;
         }

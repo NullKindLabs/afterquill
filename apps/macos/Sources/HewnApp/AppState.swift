@@ -236,6 +236,60 @@ final class AppState: ObservableObject {
         isRecording && sessionGate.isHandsFree
     }
 
+    /// True while recording, transcribing, rendering, inserting, or another active task
+    /// owns the app. The updater never starts a download/install or restarts while this is true.
+    var hasActiveWorkForUpdate: Bool {
+        !UpdateSafetyPolicy.isSafeForUpdate(updateWorkSnapshot)
+    }
+
+    @Published private(set) var isInstallRestartInterlocked = false
+    private let installInterlock = OSAllocatedUnfairLock(initialState: InstallInterlockState())
+
+    private var updateWorkSnapshot: UpdateWorkState {
+        let stage = activeSession?.stage
+        return UpdateWorkState(
+            isRecording: isRecording || stage == .recording || recorder.isRecording(),
+            isCaptureStarting: isCaptureStarting,
+            isTranscribing: stage == .transcribing,
+            isRendering: stage == .rendering,
+            isInserting: stage == .inserting,
+            isPipelineBusy: processingActive.withLock { $0 },
+            isRewriteRunning: activeSession?.rewriteRunning == true,
+            isReviewActive: stage == .review,
+            isInterruptedRecoveryPending: !interruptedPartialSamples.isEmpty,
+            isModelOperationActive: isBusyModelOp || !activeDownloads.isEmpty,
+            isPromptWorkActive: promptPanel.hasActiveWork
+        )
+    }
+
+    private var isInstallRestartInterlockedNow: Bool {
+        installInterlock.withLock { $0.isEngaged }
+    }
+
+    /// Engage only from an idle snapshot; this never cancels or clears existing processing
+    /// locks or interrupted partial speech. New capture/work paths check this lock.
+    @discardableResult
+    func engageInstallRestartInterlock() -> Bool {
+        let current = installInterlock.withLock { $0 }
+        guard InstallInterlockPolicy.canEngage(current, work: updateWorkSnapshot) else {
+            return false
+        }
+        let engaged = installInterlock.withLock { $0.engage() }
+        guard engaged else { return false }
+        isInstallRestartInterlocked = true
+        // A visible Prompt chip could start local rewrite work; dismiss only the offer,
+        // never an in-flight prompt task (which would have blocked engagement above).
+        promptPanel.dismiss()
+        return true
+    }
+
+    func releaseInstallRestartInterlock() {
+        let released = installInterlock.withLock { $0.release() }
+        if released {
+            isInstallRestartInterlocked = false
+        }
+    }
+
     init() {
         let workerDir = Self.resolvePackagedWorkerDir()
         var initBridge: HewnBridge?
@@ -351,8 +405,11 @@ final class AppState: ObservableObject {
 
         let recorderRef = self.recorder
         let processingRef = self.processingActive
+        let interlockRef = self.installInterlock
         hotkey.canAcceptNewGesture = {
-            canBeginCapture(
+            let interlock = interlockRef.withLock { $0 }
+            return InstallInterlockPolicy.allowsNewCapture(
+                interlock,
                 recorderRecording: recorderRef.isRecording(),
                 pipelineBusy: processingRef.withLock { $0 }
             )
@@ -813,7 +870,7 @@ final class AppState: ObservableObject {
     // MARK: - Models
 
     func downloadModel(_ modelId: String, thenUseParakeet: Bool = false) {
-        guard let bridge, !isBusyModelOp else { return }
+        guard !isInstallRestartInterlockedNow, let bridge, !isBusyModelOp else { return }
         isBusyModelOp = true
         activeDownloads[modelId] = DownloadProgressEvent(
             jobId: nil,
@@ -869,6 +926,7 @@ final class AppState: ObservableObject {
     }
 
     func importModelPrompt(kind: String) {
+        guard !isInstallRestartInterlockedNow else { return }
         let panel = NSOpenPanel()
         panel.title = kind == "speech" ? "Import local speech model (.bin)" : "Import local rewrite model (.gguf)"
         panel.canChooseDirectories = false
@@ -905,7 +963,7 @@ final class AppState: ObservableObject {
     }
 
     func verifyModel(_ modelId: String) {
-        guard let bridge else { return }
+        guard !isInstallRestartInterlockedNow, let bridge else { return }
         isBusyModelOp = true
         Task { [weak self] in
             let result = await Task.detached { () -> Result<[InstalledModel], Error> in
@@ -925,7 +983,7 @@ final class AppState: ObservableObject {
     }
 
     func rollbackModel(_ modelId: String) {
-        guard let bridge else { return }
+        guard !isInstallRestartInterlockedNow, let bridge else { return }
         do {
             installedModels = try bridge.rollbackModel(modelId: modelId)
             bridge.releaseSpeechHelper()
@@ -936,7 +994,7 @@ final class AppState: ObservableObject {
     }
 
     func removeModel(_ modelId: String) {
-        guard let bridge else { return }
+        guard !isInstallRestartInterlockedNow, let bridge else { return }
         do {
             installedModels = try bridge.removeModel(modelId: modelId)
             bridge.releaseSpeechHelper()
@@ -951,6 +1009,7 @@ final class AppState: ObservableObject {
     /// Click/tray entry point. Hold and hands-free shortcut gestures go through
     /// `HotkeyMonitor.onGestureTransition`; click-started sessions remain controllable here.
     func startDictation(triggerMode: String) {
+        guard !isInstallRestartInterlockedNow else { return }
         if triggerMode == "hold" {
             guard canBeginCapture(
                 recorderRecording: recorder.isRecording() || sessionGate.activeRecorderSessionID != nil,
@@ -1008,7 +1067,8 @@ final class AppState: ObservableObject {
     }
 
     func recoverInterruptedSpeech() {
-        guard !interruptedPartialSamples.isEmpty,
+        guard !isInstallRestartInterlockedNow,
+              !interruptedPartialSamples.isEmpty,
               let session = activeSession,
               !isPipelineBusy,
               sessionGate.activeRecorderSessionID == nil else { return }
@@ -1027,6 +1087,7 @@ final class AppState: ObservableObject {
 
     private func beginCapture(triggerMode: String, gestureId: UInt64?) {
         guard let bridge,
+              !isInstallRestartInterlockedNow,
               canBeginCapture(
                 recorderRecording: recorder.isRecording() || sessionGate.activeRecorderSessionID != nil,
                 pipelineBusy: isPipelineBusy
@@ -1971,7 +2032,7 @@ final class AppState: ObservableObject {
     }
 
     func runTypedPreview() {
-        guard let bridge else { return }
+        guard !isInstallRestartInterlockedNow, let bridge else { return }
         guard !recorder.isRecording(), !isPipelineBusy else {
             showToast("Finish your dictation first", detail: "A typed test would replace it.", tone: .warn)
             return
@@ -2109,7 +2170,8 @@ final class AppState: ObservableObject {
     /// Review may deliver or copy only while its session is still the reviewed one. A live recording
     /// or running pipeline owns the session instead, and ending it here would leave the mic on.
     func canCommitReview(_ text: String) -> Bool {
-        reviewCommitAllowed(
+        guard !isInstallRestartInterlockedNow else { return false }
+        return reviewCommitAllowed(
             text: text,
             stage: activeSession?.stage,
             recorderRecording: recorder.isRecording(),

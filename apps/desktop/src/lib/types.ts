@@ -416,6 +416,51 @@ export interface AppInfo {
   dataRoot: string;
 }
 
+export type UpdaterPhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "upToDate"
+  | "error"
+  | "manual";
+
+export type ManualReason = "notConfigured" | "deb" | "missingManifest" | "unverifiedManifest" | "unsupported";
+export type UpdaterRetry = "check" | "download" | "restart";
+
+export interface UpdaterUpdate {
+  version: string;
+  notes?: string | null;
+  releaseUrl: string;
+}
+
+export interface UpdaterProgress {
+  downloaded: number;
+  total?: number | null;
+  percent?: number | null;
+}
+
+export interface UpdaterView {
+  revision: number;
+  currentVersion: string;
+  phase: UpdaterPhase;
+  checkingManual: boolean;
+  manualReason?: ManualReason | null;
+  update?: UpdaterUpdate | null;
+  progress?: UpdaterProgress | null;
+  error?: string | null;
+  retry?: UpdaterRetry | null;
+  releaseUrl: string;
+  backgroundEnabled: boolean;
+  busyReason?: string | null;
+  platform: string;
+  installKind: string;
+  canCheck: boolean;
+  canDownload: boolean;
+  canRestart: boolean;
+}
+
 export interface Bootstrap {
   app: AppInfo;
   preferences: GlobalPreferences;
@@ -428,7 +473,8 @@ export interface Bootstrap {
   history: HistoryEntry[];
   download?: DownloadView | null;
   session?: SessionView | null;
-  events: { session: string; download: string; appearance?: string; history?: string };
+  updater: UpdaterView;
+  events: { session: string; download: string; appearance?: string; history?: string; updater?: string };
 }
 
 export interface RenderOverrides {

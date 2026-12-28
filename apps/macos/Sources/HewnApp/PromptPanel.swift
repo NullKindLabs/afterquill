@@ -65,8 +65,11 @@ final class PromptPanel {
     private var outsideClick = false
     private var timer: Task<Void, Never>?
     private var work: Task<Void, Never>?
+    private var workActive = false
     private var position = CGPoint.zero
     private var generation = 0
+
+    var hasActiveWork: Bool { workActive }
 
     init(
         models: PromptModels,
@@ -87,6 +90,7 @@ final class PromptPanel {
         outsideClick = false
         work?.cancel()
         work = nil
+        workActive = false
         timer?.cancel()
         timer = nil
         panel?.orderOut(nil)
@@ -179,8 +183,12 @@ final class PromptPanel {
     private func improve(target: CapturedTarget, draft: DraftField, model: URL, clickClipboardCount: Int) {
         let original = draft.text
         let ticket = generation
+        workActive = true
         show("Improving draft…", symbol: "sparkles", seconds: nil)
         work = Task { [weak self] in
+            defer {
+                if self?.generation == ticket { self?.workActive = false }
+            }
             do {
                 let improved = try await PromptEngine.enhance(original, model: model)
                 guard let self, self.generation == ticket, !Task.isCancelled else { return }
