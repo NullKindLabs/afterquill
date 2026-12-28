@@ -199,16 +199,13 @@ struct HistoryView: View {
         }()
         let timestamp = Date(timeIntervalSince1970: TimeInterval(entry.createdAtUnix))
             .formatted(date: .omitted, time: .shortened)
-        let limit: Int? = expanded ? nil : 2
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(entry.text)
-                        .font(.system(size: 13.5))
-                        .lineLimit(limit)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    HistoryTranscript(text: entry.text, expanded: expanded) {
+                        expandedIds.insert(entry.id)
+                    }
                     HStack(spacing: 6) {
                         Text(appLabel)
                         Text("·")
@@ -243,6 +240,7 @@ struct HistoryView: View {
                     .help("Delete this saved transcript")
                     .accessibilityLabel(Text("Delete transcript from \(appLabel)"))
                 }
+                .fixedSize()
             }
         }
         .padding(.vertical, 9)
