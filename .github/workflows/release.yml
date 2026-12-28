@@ -351,9 +351,9 @@ jobs:
           Offline, local-first desktop dictation by NullKind Labs for macOS (Apple silicon), Windows (x64), and Linux (amd64).
 
           ### Highlights
-          - **Make your prompts ambitious on macOS.** Click Prompt after dictation to improve a draft in place with a local model. Undo is available briefly. Turn the feature on or off in Settings → Dictation.
-          - **Choose your prompt model.** Select an installed text model or add a trusted GGUF instruction model in Local models. Your speech model stays separate.
-          - **One listening indicator.** A compact waveform follows your voice on the target display. The Prompt button dismisses when you send or clear the draft.
+          - **A clearer Dictation home on macOS.** Four tiles show your microphone, speech model, cleanup and output. Each opens a short, visual page, and the glass ripples under your pointer and then settles.
+          - **Clean speech.** Afterquill removes "uh", "um" and "erm" from English dictation. This is on by default with Parakeet and off with Whisper. Add your own words in Cleanup.
+          - **History stays tidy.** Long transcripts expand in place and no longer cover other entries.
 
           ### Known limits
           - In-place editing requires Accessibility access and a compatible editor. Check suggestions before sending, especially with small models.

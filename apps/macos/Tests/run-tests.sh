@@ -195,4 +195,8 @@ run_swift_test HistoryTranscriptTests -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/HistoryTranscript.swift" \
   "$APP_DIR/Tests/HistoryTranscriptTests/main.swift"
 
-echo "Full macOS suites complete (17 suites)."
+run_swift_test SettingsWaterTests -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/SettingsWater.swift" \
+  "$APP_DIR/Tests/SettingsWaterTests/main.swift"
+
+echo "Full macOS suites complete (18 suites)."
