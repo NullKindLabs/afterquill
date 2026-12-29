@@ -183,7 +183,8 @@ enum TextInserter {
     /// Chromium web content fields return `.success` for `AXSelectedText` writes but never apply
     /// them. `ChromeAXNodeId` alone is also present on Chrome's native text fields (address bar and
     /// similar) whose AX write works; `AXStartTextMarker` is only exposed by web content nodes.
-    static func ignoresSelectedTextWrites(_ element: AXUIElement) -> Bool {
+    /// Either read can fail in a busy browser, so the field's ancestors decide when one is missing.
+    static func ignoresSelectedTextWrites(_ element: AXUIElement, isTextField: Bool = true) -> Bool {
         var nodeId: CFTypeRef?
         var startTextMarker: CFTypeRef?
         let hasNodeId = AXUIElementCopyAttributeValue(
@@ -196,9 +197,38 @@ enum TextInserter {
             "AXStartTextMarker" as CFString,
             &startTextMarker
         ) == .success
-        return DirectDeliveryEngine.isChromiumWebContent(
+        return DirectDeliveryEngine.ignoresSelectedTextWrites(
             hasChromeAXNodeId: hasNodeId,
-            hasStartTextMarker: hasStartTextMarker
+            hasStartTextMarker: hasStartTextMarker,
+            isTextField: isTextField,
+            isChromiumBrowser: {
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(element, &pid) == .success else { return false }
+                return DirectDeliveryEngine.isChromiumBrowser(
+                    NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                )
+            },
+            searchWebArea: { searchWebArea(from: element) }
+        )
+    }
+
+    /// Reads only roles and parents, never text. Stop starting new reads after `axTimeout`. An in-flight read can finish later.
+    private static func searchWebArea(from element: AXUIElement) -> DirectDeliveryEngine.WebAreaSearch {
+        let deadline = ProcessInfo.processInfo.systemUptime + TimeInterval(axTimeout)
+        func remaining() -> TimeInterval { deadline - ProcessInfo.processInfo.systemUptime }
+        return DirectDeliveryEngine.searchWebArea(
+            from: element,
+            isExpired: { remaining() <= 0 },
+            role: { readString($0, attribute: kAXRoleAttribute as CFString) },
+            parent: { node in
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &ref) == .success,
+                      let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+                let parent = unsafeDowncast(ref, to: AXUIElement.self)
+                // Zero would mean the system default of several seconds.
+                AXUIElementSetMessagingTimeout(parent, Float(max(remaining(), 0.01)))
+                return parent
+            }
         )
     }
 
@@ -253,6 +283,8 @@ enum TextInserter {
         isCancelled: @escaping @Sendable () -> Bool
     ) -> DirectDeliveryEnvironment {
         var verifiedElement: AXUIElement? = target?.element
+        /// Typing inspects the field many times, and a web field stays one.
+        var knownWebField: AXUIElement?
 
         return DirectDeliveryEnvironment(
             isCancelled: isCancelled,
@@ -341,6 +373,19 @@ enum TextInserter {
                 verifiedElement = !currentIsSecure && elementMatch == .same ? nowElement : nil
                 let baseline = rangeMatch == .same ? verifiedElement.flatMap { readValue($0) } : nil
 
+                var selectedTextSettable: DarwinBoolean = false
+                if role == "AXGroup", editable == nil, !currentIsSecure,
+                   elementMatch == .same, rangeMatch == .same,
+                   AXUIElementIsAttributeSettable(nowElement, kAXSelectedTextAttribute as CFString,
+                                                  &selectedTextSettable) != .success {
+                    selectedTextSettable = false
+                }
+                let isTextField = !currentIsSecure && (selectedTextSettable.boolValue ||
+                    DirectDeliveryEngine.isRoleEditable(role, isEditable: editable))
+                let isKnownWebField = isTextField && knownWebField.map { CFEqual($0, nowElement) } == true
+                let ignoresWrites = isKnownWebField || ignoresSelectedTextWrites(nowElement, isTextField: isTextField)
+                if isTextField, ignoresWrites { knownWebField = nowElement }
+
                 return LiveFieldCheck(
                     accessibilityTrusted: accessibilityTrusted,
                     frontmostPid: frontmostPid,
@@ -354,8 +399,9 @@ enum TextInserter {
                     rangeMatch: rangeMatch,
                     currentRange: currentRange,
                     baselineText: baseline,
-                    ignoresSelectedTextWrites: ignoresSelectedTextWrites(nowElement),
-                    windowMatch: windowMatch
+                    ignoresSelectedTextWrites: ignoresWrites,
+                    windowMatch: windowMatch,
+                    selectedTextSettable: selectedTextSettable.boolValue
                 )
             },
             expectedText: { baseline, selection, inserted in
