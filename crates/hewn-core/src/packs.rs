@@ -362,6 +362,7 @@ pub fn validate_catalog(catalog: &Catalog) -> Result<(), CatalogError> {
             )));
         }
     }
+    let mut tiny_languages = std::collections::BTreeSet::new();
     let mut ids = std::collections::BTreeSet::new();
     for m in &catalog.models {
         if m.id.trim().is_empty() || !ids.insert(m.id.clone()) {
@@ -432,9 +433,15 @@ pub fn validate_catalog(catalog: &Catalog) -> Result<(), CatalogError> {
         }
         match m.kind {
             ModelKind::Speech => {
-                if !matches!(m.runtime.as_str(), "whisper-cli" | PARAKEET_RUNTIME) {
+                if m.runtime == "tinyasr" && (!m.id.starts_with("tinyasr-")
+                    || m.files.len() != 2 || !m.files[0].name.ends_with(".tzf.gz")
+                    || m.files[1].name != "silero_vad.onnx.gz" || m.languages.is_empty()
+                    || m.languages.iter().any(|code| code == "auto" || !tiny_languages.insert(code))) {
+                    return Err(CatalogError::Invalid(format!("invalid TinyASR pack {}", m.id)));
+                }
+                if !matches!(m.runtime.as_str(), "whisper-cli" | PARAKEET_RUNTIME | "tinyasr") {
                     return Err(CatalogError::Invalid(format!(
-                        "speech model {} must use runtime whisper-cli or {PARAKEET_RUNTIME}",
+                        "speech model {} must use runtime whisper-cli or {PARAKEET_RUNTIME} or tinyasr",
                         m.id
                     )));
                 }

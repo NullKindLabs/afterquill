@@ -16,7 +16,7 @@ use hewn_runtime::catalog::{embedded_catalog, CATALOG_KEY_ID};
 use hewn_runtime::dictation::{transcribe_dictation, DictationWorkers};
 use hewn_runtime::download::{fetch_catalog_model, DownloadService};
 use hewn_runtime::models::{
-    active_model_for, import_model, is_parakeet, list_installed, load_installed, remove_model,
+    active_model_for, import_model, is_parakeet, is_tiny_asr, list_installed, load_installed, remove_model,
     rollback_model, verify_model, InstalledModel,
 };
 use hewn_runtime::paths::HewnPaths;
@@ -135,7 +135,7 @@ fn speech_workers(
     if use_helper && helper.is_none() {
         return Err("speech helper was not found; pass --helper-bin FILE or set HEWN_WHISPER_HELPER".into());
     }
-    if is_parakeet(model) {
+    if is_parakeet(model) || is_tiny_asr(model) {
         return Ok((None, helper));
     }
     if whisper.is_none() {
@@ -161,7 +161,7 @@ impl SpeechRun<'_> {
         wav: &Path,
         helper: Option<(&Path, &WarmSpeechManager)>,
     ) -> Result<TranscriptionOutput, WorkerError> {
-        if let (false, Some(whisper)) = (is_parakeet(self.model), self.whisper) {
+        if let (false, Some(whisper)) = (is_parakeet(self.model) || is_tiny_asr(self.model), self.whisper) {
             return transcribe_speech(
                 whisper,
                 helper.map(|(bin, _)| bin),
@@ -701,6 +701,7 @@ fn pick_installed(paths: &HewnPaths, id: Option<&str>, kind: ModelKind) -> Resul
         return load_installed(paths, id).map_err(|e| e.to_string());
     }
     active_model_for(paths, kind).ok_or_else(|| match list_installed(paths).iter().find(|m| m.kind == kind) {
+        Some(pack) if is_tiny_asr(pack) => format!("For TinyASR pass --model {} --helper --lang CODE", pack.id),
         Some(parakeet) => format!("no Whisper model is installed; to use Parakeet, pass --model {} --helper --lang en", parakeet.id),
         None => format!("no {kind:?} model is installed; download one from the catalog first"),
     })
@@ -708,11 +709,20 @@ fn pick_installed(paths: &HewnPaths, id: Option<&str>, kind: ModelKind) -> Resul
 
 /// whisper-cli cannot read a Parakeet model, and Parakeet writes only English.
 fn check_speech_model(model: &InstalledModel, lang: SpokenLanguage, only_helper: bool) -> Result<(), String> {
-    if !is_parakeet(model) {
+    if !is_parakeet(model) && !is_tiny_asr(model) {
         return Ok(());
     }
     if !only_helper {
         return Err(format!("{} runs only in the speech helper; pass --helper (or --mode helper for benchmark)", model.id));
+    }
+    if is_tiny_asr(model) {
+        let catalog = embedded_catalog().map_err(|e| e.to_string())?;
+        let pack = catalog.catalog.models.iter().find(|m| m.id == model.id && m.runtime == "tinyasr")
+            .ok_or_else(|| "unknown TinyASR pack".to_string())?;
+        if !pack.languages.iter().any(|code| code == lang.code()) {
+            return Err(format!("{} requires --lang from {}", pack.id, pack.languages.join(", ")));
+        }
+        return Ok(());
     }
     if lang != SpokenLanguage::En {
         return Err(format!("{} writes only English; pass --lang en", model.id));
@@ -1126,6 +1136,13 @@ mod tests {
         assert!(check_speech_model(&parakeet, SpokenLanguage::En, false).unwrap_err().contains("--helper"));
         assert!(check_speech_model(&parakeet, SpokenLanguage::Auto, true).unwrap_err().contains("--lang en"));
         assert!(check_speech_model(&whisper, SpokenLanguage::Auto, false).is_ok());
+
+        let mut pack = parakeet.clone();
+        pack.id = "tinyasr-hi-mr-ur".into();
+        pack.runtime = "tinyasr".into();
+        assert!(check_speech_model(&pack, SpokenLanguage::Hi, true).is_ok());
+        assert!(check_speech_model(&pack, SpokenLanguage::Hi, false).is_err());
+        assert!(check_speech_model(&pack, SpokenLanguage::Kn, true).is_err());
 
         // Parakeet needs only the helper, and reports a missing one without a try of whisper-cli.
         let helper = paths.root.join(helper_file_name());

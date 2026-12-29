@@ -61,6 +61,7 @@ fetch_source() {
   echo "Fetched and verified $name source ($actual)"
 }
 
+MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" bash "$ROOT/scripts/worker-helper/tinyasr/build.sh" "$SRC/tinyasr"
 fetch_source whisper "$WHISPER_COMMIT" "$WHISPER_TAR_SHA"
 fetch_source llama "$LLAMA_COMMIT" "$LLAMA_TAR_SHA"
 
@@ -79,6 +80,7 @@ cmake -S "$SRC/whisper" -B "$BUILD_ROOT/build-whisper" \
   -DBUILD_SHARED_LIBS=OFF \
   -DGGML_NATIVE=OFF \
   -DGGML_BACKEND_DL=OFF \
+  -DTINYASR_DIR="$SRC/tinyasr" \
   -DGGML_METAL=ON \
   -DGGML_METAL_EMBED_LIBRARY=ON \
   -DGGML_ACCELERATE=ON \
@@ -135,6 +137,8 @@ codesign --force --sign - "$OUT/llama-completion" >/dev/null 2>&1
   echo
   echo "whisper.cpp and llama.cpp are MIT licensed. See upstream LICENSE files."
   echo "Model weights are not bundled and are downloaded only after explicit user action."
+  echo "TinyASR (Apache-2.0), https://github.com/dkaraush/tinyasr"
+  cat "$SRC/tinyasr/LICENSE"
 } > "$OUT/LICENSES.txt"
 
 # Verify relocation: only system libraries/frameworks may be linked, and no LC_RPATH or

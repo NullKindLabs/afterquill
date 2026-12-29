@@ -344,6 +344,8 @@ pub struct AppSettings {
     pub latency_diagnostics: bool,
     /// Dictate with an installed Parakeet model instead of Whisper. It writes only English.
     pub use_parakeet: bool,
+    /// Prefer installed TinyASR packs for explicit transcription languages on macOS.
+    pub use_tiny_asr: bool,
     /// macOS: when the system default input is a Bluetooth microphone, record from another real
     /// microphone if there is one. On by default, also for records without this key.
     pub avoid_bluetooth_microphone: bool,
@@ -398,6 +400,7 @@ impl AppSettings {
             warm_helper_idle_secs: None,
             latency_diagnostics: false,
             use_parakeet: false,
+            use_tiny_asr: false,
             avoid_bluetooth_microphone: true,
         }
     }

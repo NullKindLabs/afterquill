@@ -426,7 +426,10 @@ struct SetupView: View {
     private var outputExplanation: String {
         if state.isEnglishOnly { return parakeetLanguageNote }
         let language = state.activePreferences.spokenLanguage
-        if outputMode != .hinglish, let guidance = languageGuidance(
+        if state.speechStatus.engine == .tinyASR && language.isExperimental {
+            return "TinyASR opens this language in Review before insertion."
+        }
+        if state.speechStatus.engine != .tinyASR, outputMode != .hinglish, let guidance = languageGuidance(
             spoken: language,
             mode: outputMode,
             hasLargeSpeech: state.hasLargeSpeechModel,

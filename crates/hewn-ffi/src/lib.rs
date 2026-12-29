@@ -30,7 +30,7 @@ use hewn_runtime::dictation::{speech_path, transcribe_dictation, translate_local
 use hewn_runtime::download::{fetch_catalog_model, DownloadProgress, DownloadService};
 use hewn_runtime::models::{
     active_model_for, check_entry_compatibility, dictation_model, dictation_preferences,
-    import_rewrite_model, import_speech_model, is_parakeet, list_installed, remove_model,
+    import_rewrite_model, import_speech_model, is_parakeet, is_tiny_asr, list_installed, remove_model,
     rollback_model, supports_english_translation, verify_model, InstalledModel, ENGLISH_TRANSLATION_MODEL_ID,
 };
 use hewn_runtime::paths::HewnPaths;
@@ -778,12 +778,12 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                 .speech_helper
                 .set_idle_timeout(idle_timeout_from_settings(&settings));
             let warm = settings.warm_speech_helper;
-            // Only the helper can run Parakeet, so it runs even when it must not stay loaded.
-            let parakeet = is_parakeet(&model);
+            // Helper-only engines still run when keeping models warm is disabled.
+            let helper_only = is_parakeet(&model) || is_tiny_asr(&model);
             let workers = DictationWorkers {
                 paths: &handle.paths,
                 whisper_cli: Some(whisper_cli),
-                helper: (warm || parakeet)
+                helper: (warm || helper_only)
                     .then(|| handle.find_worker(HELPER_BIN))
                     .flatten()
                     .map(|bin| (bin, &handle.speech_helper)),
@@ -793,7 +793,7 @@ fn dispatch(handle: &HewnHandle, method: &str, args: Value) -> Result<Value, Str
                 ahead: req.ahead,
             };
             let result = transcribe_dictation(&workers, model, Path::new(&req.wav_path), req.language, task);
-            if parakeet && !warm {
+            if helper_only && !warm {
                 handle.speech_helper.release_in_background();
             }
             let result = result.map_err(|e| e.to_string())?;

@@ -9,6 +9,19 @@ struct LocalModelsSections: View {
         catalogModels.first { $0.runtime == parakeetRuntime }
     }
 
+    private var tinyASREntries: [ModelEntry] {
+        catalogModels.filter { $0.kind == "speech" && $0.runtime == "tinyasr" }
+    }
+
+    /// The TinyASR packs run only on Apple silicon.
+    private var showTinyASR: Bool {
+        #if arch(arm64)
+        return !tinyASREntries.isEmpty || state.installedModels.contains { $0.isTinyASR }
+        #else
+        return false
+        #endif
+    }
+
     private var whisperSmallEntry: ModelEntry? {
         catalogModels.first { $0.id == defaultSpeechModelId }
     }
@@ -39,6 +52,15 @@ struct LocalModelsSections: View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 9) {
                 sectionHeading("Speech")
+                if showTinyASR {
+                    TinyASRModelCard(
+                        state: state,
+                        entries: tinyASREntries,
+                        hasWhisper: status.hasWhisper,
+                        isLit: status.engine == .tinyASR
+                    )
+                    .padding(.bottom, 3)
+                }
                 responsivePair(
                     showFirst: showParakeet,
                     first: {
@@ -152,6 +174,235 @@ struct SpeechSummaryText: View {
 }
 
 // MARK: - Speech cards
+
+private struct TinyASRModelCard: View {
+    @ObservedObject var state: AppState
+    let entries: [ModelEntry]
+    let hasWhisper: Bool
+    let isLit: Bool
+
+    /// A language picked here but not used yet. Nil follows the saved language.
+    @State private var picked: SpokenLanguage?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var languages: [SpokenLanguage] {
+        let codes = Set(entries.flatMap { $0.languages ?? [] })
+        return SpokenLanguage.allCases.filter { $0 != .auto && codes.contains($0.rawValue) }
+    }
+
+    private var language: SpokenLanguage? {
+        let available = languages
+        for candidate in [picked, state.preferences.spokenLanguage, .hi] {
+            if let candidate, available.contains(candidate) { return candidate }
+        }
+        return available.first
+    }
+
+    private var installedPacks: [InstalledModel] {
+        state.installedModels.filter { $0.isTinyASR }
+    }
+
+    /// Any pack in progress, so that the row stays visible after the card is closed and opened again.
+    private var downloading: (entry: ModelEntry, progress: DownloadProgressEvent)? {
+        for entry in entries {
+            if let progress = state.activeDownloads[entry.id] { return (entry, progress) }
+        }
+        return nil
+    }
+
+    private func entry(for language: SpokenLanguage) -> ModelEntry? {
+        entries.first { $0.languages?.contains(language.rawValue) == true }
+    }
+
+    private func packName(_ entry: ModelEntry) -> String {
+        SpokenLanguage.allCases
+            .filter { entry.languages?.contains($0.rawValue) == true }
+            .map(\.displayName)
+            .joined(separator: ", ")
+    }
+
+    private func menuName(_ model: InstalledModel) -> String {
+        guard let entry = entries.first(where: { $0.id == model.id }) else { return model.displayName }
+        return packName(entry)
+    }
+
+    var body: some View {
+        let palette = ModelCardPalette(isLit: isLit, isDark: colorScheme == .dark, increasedContrast: contrast == .increased)
+        let installedPacks = installedPacks
+        SpeechCardShell(isLit: isLit, isExtra: false) {
+            ZStack(alignment: .topTrailing) {
+                VStack(alignment: .leading, spacing: 8) {
+                    FlowTitleRow(trailingClearance: installedPacks.isEmpty ? 0 : 32) {
+                        Text("TinyASR")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.primary)
+                        if state.workerStatus.speechHelperAvailable == false {
+                            StatusBadge(text: "Worker missing", tone: .warn)
+                        } else {
+                            StatusBadge(text: "Recommended for fast dictation", tone: .warn)
+                        }
+                    }
+
+                    Text("Choose this over Whisper for fast dictation in the languages listed here. Each download is small and works offline.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let language, let entry = entry(for: language) {
+                        if language.isExperimental {
+                            Text("Experimental · Check the text in Review before insertion.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(palette.secondary)
+                        }
+                        packRow(language: language, entry: entry, palette: palette)
+                            .padding(.top, 2)
+                    }
+
+                    actionRow(palette: palette)
+                        .padding(.top, 2)
+
+                    Text(hasWhisper
+                        ? "Auto and translation to English still use Whisper."
+                        : "Auto and translation to English need Whisper. You can add it below.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                if !installedPacks.isEmpty {
+                    ModelOverflowMenu(
+                        accessibilityName: "TinyASR",
+                        primaryColor: palette.primary
+                    ) {
+                        if installedPacks.count == 1 {
+                            singleModelMenuItems(installedPacks[0], state: state)
+                        } else {
+                            ForEach(installedPacks) { pack in
+                                Menu(menuName(pack)) {
+                                    singleModelMenuItems(pack, state: state)
+                                }
+                            }
+                        }
+                    }
+                    .offset(x: 6, y: -4)
+                }
+            }
+        }
+        .onChange(of: state.preferences.spokenLanguage) { _ in picked = nil }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(isLit ? .isSelected : [])
+    }
+
+    private func packRow(language: SpokenLanguage, entry: ModelEntry, palette: ModelCardPalette) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                languageMenu(language, palette: palette)
+                packInfo(entry, palette: palette)
+                    .fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                languageMenu(language, palette: palette)
+                packInfo(entry, palette: palette)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// A native menu, because a popover would inherit the inverted colors of the lit card.
+    private func languageMenu(_ language: SpokenLanguage, palette: ModelCardPalette) -> some View {
+        Menu {
+            Picker("Language", selection: Binding(
+                get: { language },
+                set: { picked = $0 }
+            )) {
+                ForEach(languages) { Text($0.displayName).tag($0) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            HStack(spacing: 6) {
+                Text(language.displayName)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+        }
+        .menuStyle(.button)
+        .buttonStyle(LitCardButtonStyle(primaryColor: palette.primary))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(downloading != nil)
+        .help("Choose a TinyASR language")
+        .accessibilityLabel("TinyASR language")
+        .accessibilityValue(language.displayName)
+    }
+
+    private func packInfo(_ entry: ModelEntry, palette: ModelCardPalette) -> some View {
+        let shared = (entry.languages?.count ?? 0) > 1
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(shared ? "One pack: \(packName(entry))" : "\(packName(entry)) pack")
+                .font(.system(size: 12.5))
+            Text(formatBytes(entry.downloadSizeBytes))
+                .font(.system(size: 12.5).monospacedDigit())
+        }
+        .foregroundStyle(palette.secondary)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func actionRow(palette: ModelCardPalette) -> some View {
+        if let downloading {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Downloading \(packName(downloading.entry))")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(palette.primary)
+                DownloadProgressRow(
+                    progress: downloading.progress,
+                    fallbackTotal: downloading.entry.downloadSizeBytes,
+                    isLit: isLit,
+                    primaryColor: palette.primary,
+                    secondaryColor: palette.secondary,
+                    onCancel: { state.cancelDownload() }
+                )
+            }
+        } else if let language, let entry = entry(for: language) {
+            let installed = installedPacks.first { $0.id == entry.id }
+            HStack(spacing: 8) {
+                if tinyASRModel(for: language, models: installedPacks, catalog: entries) != nil {
+                    if isLit && language == state.preferences.spokenLanguage {
+                        InUseBadge(isDark: colorScheme == .dark, primaryColor: palette.primary)
+                    } else {
+                        modelActionButton("Use for \(language.displayName)", isLit: isLit, palette: palette) {
+                            state.selectTinyASR(language)
+                        }
+                        .disabled(state.isBusyModelOp)
+                    }
+                } else {
+                    // An older pack no longer matches the signed catalog, so it needs a new download.
+                    let title = installed == nil ? "Download and use" : "Update and use"
+                    if isLit {
+                        modelActionButton(title, isLit: true, palette: palette) {
+                            state.downloadModel(entry.id, thenUseTinyASR: language)
+                        }
+                        .disabled(state.isBusyModelOp)
+                    } else {
+                        HewnPrimaryButton(title) {
+                            state.downloadModel(entry.id, thenUseTinyASR: language)
+                        }
+                        .disabled(state.isBusyModelOp)
+                    }
+                }
+            }
+            .frame(minHeight: 34, alignment: .leading)
+        } else if isLit {
+            InUseBadge(isDark: colorScheme == .dark, primaryColor: palette.primary)
+                .frame(minHeight: 34, alignment: .leading)
+        }
+    }
+}
 
 private struct ParakeetModelCard: View {
     @ObservedObject var state: AppState
@@ -441,7 +692,7 @@ private struct WhisperModelCard: View {
 
     @ViewBuilder
     private func actionRow(palette: ModelCardPalette) -> some View {
-        if isLit {
+        if isLit && !status.tinyASRSelected {
             HStack {
                 InUseBadge(isDark: colorScheme == .dark, primaryColor: palette.primary)
             }

@@ -441,6 +441,7 @@ pub fn is_garbled_transcript(text: &str) -> bool {
 /// How a speech result was made. The same words deserve different trust from different models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeechPath {
+    TinyAsr,
     Transcribed { large_model: bool },
     /// Whisper wrote English directly from the audio.
     WhisperTranslated { large_model: bool },
@@ -455,6 +456,8 @@ impl SpeechPath {
             SpeechPath::WhisperTranslated { large_model: true } => language.large_translation_is_reliable(),
             SpeechPath::WhisperTranslated { large_model: false } => language.speech_is_reliable(true),
             SpeechPath::TextTranslated => false,
+            // Keep experimental languages in Review pending real-speaker testing.
+            SpeechPath::TinyAsr => matches!(language, SpokenLanguage::Hi | SpokenLanguage::Ar | SpokenLanguage::Ta),
             SpeechPath::Transcribed { large_model: true } => language.large_speech_is_reliable(),
             SpeechPath::Transcribed { large_model: false } => language.speech_is_reliable(false),
         }
@@ -489,7 +492,9 @@ pub fn speech_quality_warnings(
     };
     if unreliable {
         let name = language.map_or("speech", SpokenLanguage::display_name);
-        let message = if !matches!(path, SpeechPath::Transcribed { .. }) {
+        let message = if path == SpeechPath::TinyAsr {
+            format!("TinyASR dictation in {name} is experimental. Check the text before you insert it.")
+        } else if !matches!(path, SpeechPath::Transcribed { .. }) {
             format!("Translation from {name} is experimental and can change your meaning. Check the English before you insert it.")
         } else {
             format!("{name} dictation is experimental and often wrong with the current speech model. Check the text before you insert it.")
@@ -1460,6 +1465,9 @@ mod tests {
         let large = Transcribed { large_model: true };
         let small_english = WhisperTranslated { large_model: false };
         let large_english = WhisperTranslated { large_model: true };
+        assert!(warned(SpokenLanguage::Kn, None, TinyAsr));
+        assert!(warned(SpokenLanguage::Bn, None, TinyAsr));
+        assert!(!warned(SpokenLanguage::Hi, None, TinyAsr));
         assert!(warned(SpokenLanguage::Kn, None, small));
         assert!(warned(SpokenLanguage::Kn, None, small_english));
         assert!(warned(SpokenLanguage::Kn, None, large_english));

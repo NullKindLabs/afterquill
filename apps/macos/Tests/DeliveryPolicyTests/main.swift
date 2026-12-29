@@ -1015,8 +1015,13 @@ do {
     enabledLatency.latencyDiagnostics = true
     expect(!legacyLatency.useParakeet, "legacy settings keep Whisper")
     enabledLatency.useParakeet = true
+    expect(!legacyLatency.useTinyAsr, "legacy settings do not choose TinyASR")
+    enabledLatency.useTinyAsr = true
     let roundtrip = try decoder.decode(AppSettings.self, from: try encoder.encode(enabledLatency))
     expect(roundtrip.useParakeet, "the choice of Parakeet is saved")
+    expect(roundtrip.useTinyAsr, "the choice of TinyASR is saved")
+    let tinyJSON = try decoder.decode(AppSettings.self, from: Data(#"{"useTinyAsr":true}"#.utf8))
+    expect(tinyJSON.useTinyAsr, "TinyASR uses the backend key useTinyAsr")
     expect(!roundtrip.warmSpeechHelper && roundtrip.latencyDiagnostics, "diagnostics/helper settings roundtrip")
     expect(AppSettings.default.warmSpeechHelper && !AppSettings.default.latencyDiagnostics, "helper defaults on and diagnostics default off")
     expect(AppSettings.default.warmHelperIdleSecs == nil && AppSettings.default.effectiveWarmHelperIdleSecs == 0, "default settings disable warm helper idle expiry")
@@ -1585,6 +1590,81 @@ do {
            "adding Whisper Large keeps Whisper")
     expect(useParakeetAfterInstall(before: [parakeet], after: [parakeet], settings: .default) == nil,
            "reinstalling Parakeet keeps Parakeet")
+}
+
+// TinyASR writes only its listed languages. Keep in step with dictation_model in models.rs.
+do {
+    func model(_ id: String, _ runtime: String = "whisper-cli", sha: String = "a") -> InstalledModel {
+        InstalledModel(id: id, kind: "speech", displayName: id, modelVersion: "1", runtime: runtime, promptTemplate: nil,
+                       installedAtUnix: 1, verifiedAtUnix: nil,
+                       files: [InstalledModelFile(installName: id, blobSha256: sha, sizeBytes: 1)],
+                       licenseName: "", contextTokens: nil, downloadSizeBytes: 1, sourceUrl: nil)
+    }
+    func prefs(_ language: SpokenLanguage, _ mode: OutputMode = .plain) -> GlobalPreferences {
+        GlobalPreferences(schemaVersion: 1, spokenLanguage: language, hiScript: mode == .hinglish ? .romanized : .native,
+                          knScript: .native, outputMode: mode)
+    }
+    let entry = try JSONDecoder().decode(ModelEntry.self, from: Data(#"""
+    {"id":"tinyasr-hi","kind":"speech","displayName":"TinyASR","modelVersion":"1","runtime":"tinyasr",
+     "license":{"name":"MIT"},"downloadSizeBytes":1,"languages":["hi","mr"],
+     "files":[{"installName":"tiny","sizeBytes":1,"sha256":"a"}]}
+    """#.utf8))
+    expect(entry.languages == ["hi", "mr"], "the catalog languages are decoded")
+
+    let tiny = model("tinyasr-hi", tinyASRRuntime)
+    let parakeet = model("parakeet", parakeetRuntime)
+    let small = model(defaultSpeechModelId), large = model(largeSpeechModelId)
+    let chosen = AppSettings(schemaVersion: 1, theme: .dark, onboardingComplete: true, rewriteEnabled: false,
+                             saveHistory: false, shortcut: "Option", useTinyAsr: true)
+    func status(_ models: [InstalledModel], _ preferences: GlobalPreferences, _ settings: AppSettings) -> SpeechModelStatus {
+        speechModelStatus(models: models, catalog: [entry], settings: settings, preferences: preferences)
+    }
+
+    expect(tiny.isTinyASR && !tiny.isParakeet && !small.isTinyASR, "TinyASR is known by its runtime")
+    expect(whisperModel(in: [tiny]) == nil, "TinyASR is never taken for Whisper")
+    expect(whisperModel(in: [tiny, large]) == large, "Whisper is found next to TinyASR")
+
+    let hindi = status([tiny, small, large], prefs(.hi), chosen)
+    expect(hindi.engine == .tinyASR && hindi.tinyASR == tiny && hindi.activeWhisperId == nil, "TinyASR writes a listed language")
+    expect(hindi.importedWhisper == nil, "TinyASR is not an imported Whisper model")
+    expect(hindi.summary == "Dictating with **TinyASR**, in Hindi.", "TinyASR summary")
+    let hinglish = status([tiny, small], prefs(.hi, .hinglish), chosen)
+    expect(hinglish.engine == .tinyASR && hinglish.summary == "Dictating with **TinyASR**, in Hinglish.", "TinyASR writes Hinglish")
+
+    for unsupported in [prefs(.auto), prefs(.auto, .hinglish), prefs(.en), prefs(.hi, .translateToEnglish)] {
+        let fallback = status([tiny, small], unsupported, chosen)
+        expect(fallback.engine == .whisper && fallback.activeWhisperId == small.id, "Whisper does what TinyASR cannot")
+        expect(fallback.summary.contains("Whisper") && fallback.summary.contains("TinyASR"), "the summary explains the fallback")
+        let alone = status([tiny], unsupported, chosen)
+        expect(alone.engine == nil && alone.summary.hasPrefix("TinyASR does not support"), "no engine is claimed without Whisper")
+    }
+    expect(status([tiny, parakeet], prefs(.en), chosen).engine == .parakeet, "English still works without Whisper")
+    expect(status([tiny, parakeet, small], prefs(.en), chosen).engine == .parakeet, "English prefers Parakeet in TinyASR mode")
+    expect(status([tiny, small], prefs(.hi), .default).engine == .whisper, "an installed pack is not used until chosen")
+    expect(status([model("tinyasr-hi", tinyASRRuntime, sha: "old"), small], prefs(.hi), chosen).summary.contains("update"),
+           "a pack that differs from the catalog is not used")
+
+    expect(parakeetInUse(models: [tiny, parakeet], settings: chosen) == nil, "TinyASR does not limit dictation to English")
+    expect(parakeetInUse(models: [parakeet], settings: chosen) == parakeet, "without a pack, Parakeet alone is used")
+    var both = chosen
+    both.useParakeet = true
+    expect(status([tiny, parakeet, small], prefs(.hi), both).engine == .parakeet, "the choice of Parakeet wins")
+
+    expect(prefs(.en).selectingTinyASR(.hi) == prefs(.hi), "choosing TinyASR changes the language")
+    expect(prefs(.hi, .hinglish).selectingTinyASR(.hi) == prefs(.hi, .hinglish), "choosing TinyASR keeps Hinglish")
+    expect(prefs(.hi, .translateToEnglish).selectingTinyASR(.mr) == prefs(.mr), "choosing TinyASR stops translation")
+    expect(effectiveOutputMode(for: prefs(.hi, .hinglish).selectingTinyASR(.mr)) == .plain, "Hinglish is only for Hindi")
+
+    expect(speechSettingsAfterInstall(before: [small], after: [small, tiny], settings: .default) == .default,
+           "a plain TinyASR install keeps Whisper")
+    expect(!speechSettingsAfterInstall(before: [small], after: [small, tiny], settings: chosen).useTinyAsr,
+           "a new pack does not bring back an old choice")
+    expect(speechSettingsAfterInstall(before: [tiny], after: [tiny, small], settings: chosen) == chosen,
+           "adding Whisper keeps TinyASR")
+    expect(speechSettingsAfterInstall(before: [tiny], after: [tiny, parakeet], settings: chosen) == chosen,
+           "adding Parakeet keeps TinyASR")
+    let toParakeet = speechSettingsAfterInstall(before: [tiny], after: [tiny, parakeet], settings: chosen, thenUseParakeet: true)
+    expect(toParakeet.useParakeet && !toParakeet.useTinyAsr, "a request for Parakeet replaces TinyASR")
 }
 
 // Language guidance: point at the model that helps, and stay silent when nothing needs saying.

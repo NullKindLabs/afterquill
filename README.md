@@ -137,15 +137,29 @@ Choose **Auto** or one of **22 spoken languages** in **Settings → Languages**,
 
 `English` · `Spanish` · `French` · `Hindi` · `Kannada` · `Bengali` · `Tamil` · `Telugu` · `Malayalam` · `Marathi` · `Gujarati` · `Punjabi` · `Urdu` · `Nepali` · `German` · `Italian` · `Portuguese` · `Japanese` · `Korean` · `Chinese` · `Arabic` · `Russian`
 
+On Apple silicon Macs, open **Local models → TinyASR**, choose your language and click **Download and use**. We recommend TinyASR over Whisper for fast offline dictation in the languages below. You can switch back with **Use Whisper**. Each pack includes a shared voice detector.
+
+| TinyASR pack | Download |
+| --- | ---: |
+| Hindi, Marathi, Urdu | 33.8 MB |
+| Kannada, Malayalam, Tamil, Telugu | 40.7 MB |
+| Bengali | 37.8 MB |
+| Gujarati, Punjabi | 40.2 MB |
+| Arabic | 33.2 MB |
+
+TinyASR uses one spoken language per recording. Selecting Hindi preserves an existing Hinglish output preference. Check mixed-language names and technical terms carefully. Selecting a pack switches off translation. English uses Parakeet when installed. Auto, translation and languages without an installed pack need Whisper. An available Whisper model can also take over after a helper failure.
+
+Experimental languages open in Review before insertion. This includes Kannada when using TinyASR, even if Whisper Large is also installed. Tests so far use synthetic speech.
+
 | Model ID | Size | License | Role |
 | --- | --- | --- | --- |
-| **`whisper-small-q5_1`** | `190.1 MB` | MIT | Default speech model; required unless you use only Parakeet (fast path for English & most languages) |
+| **`whisper-small-q5_1`** | `190.1 MB` | MIT | Default Whisper model for Auto and multilingual fallback |
 | **`whisper-large-v3-q5_0`** | `1.08 GB` | MIT | Optional — used automatically for Kannada, Hindi, Tamil, and Beta languages |
 | **`parakeet-tdt-0.6b-v3-q8_0`** | `668.8 MB` | CC BY 4.0 | Optional speech model, **English only** — turns off language settings while in use |
 | **`gemma-4-e2b-it-q4_0`** | `2.84 GB` | Apache-2.0 | Optional local translation (~4.6 GB RAM while active) |
 | **`smollm2-360m-instruct-q4km`** | `270.6 MB` | Apache-2.0 | Optional experimental rewrite model (always opens in Review) |
 
-> **Honest accuracy note:** Kannada, Bengali, Telugu, Malayalam, Marathi, Gujarati, Punjabi, Urdu, and Nepali are labelled **Beta** (see the [language benchmark](docs/verification/language-benchmark.md)). Adding **Whisper Large v3** takes Kannada text out of Beta, though small spelling mistakes remain common. **Kannada → English** with Gemma 4 preserved full meaning on **15 of 24** synthetic test sentences (numbers are the weakest point) and always opens in **Review** first. Synthetic voices on Apple M4 Pro only so far — real-speaker tests are still pending.
+> **Honest accuracy note:** Kannada, Bengali, Telugu, Malayalam, Marathi, Gujarati, Punjabi, Urdu, and Nepali are labelled **Beta** (see the [language benchmark](docs/verification/language-benchmark.md)). Using **Whisper Large v3** takes Kannada text out of Beta, though small spelling mistakes remain common. **Kannada → English** with Gemma 4 preserved full meaning on **15 of 24** synthetic test sentences (numbers are the weakest point) and always opens in **Review** first. Synthetic voices on Apple M4 Pro only so far — real-speaker tests are still pending.
 
 ---
 

@@ -54,3 +54,9 @@ target_link_libraries(${TARGET} PRIVATE whisper parakeet Threads::Threads)
 set_target_properties(${TARGET} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+if(APPLE AND TINYASR_DIR)
+    target_compile_definitions(${TARGET} PRIVATE HEWN_TINYASR)
+    target_include_directories(${TARGET} PRIVATE "${TINYASR_DIR}/include")
+    target_link_libraries(${TARGET} PRIVATE "${TINYASR_DIR}/target/release/libtinyasr.a" z)
+endif()

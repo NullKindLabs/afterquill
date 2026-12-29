@@ -355,7 +355,15 @@ struct StateGuard {
 
 } // namespace
 
+#ifdef HEWN_TINYASR
+#include "tinyasr/recognizer.hpp"
+#endif
+
 int main() {
+#ifdef HEWN_TINYASR
+    TinyModels tiny(nullptr, tinyasr_free);
+#endif
+    bool tiny_loaded = false;
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     whisper_log_set(quiet_log_callback, nullptr);
@@ -400,6 +408,19 @@ int main() {
                     parakeet_free(parakeet);
                     parakeet = nullptr;
                 }
+#ifdef HEWN_TINYASR
+                tiny.reset();
+                tiny_loaded = false;
+                if (request.contains("tinyVad")) {
+                    auto started = std::chrono::steady_clock::now();
+                    tiny.reset(load_tiny(model_path, request.at("tinyVad").get<std::string>()));
+                    tiny_loaded = tiny != nullptr;
+                    respond(!tiny_loaded
+                        ? error_reply(id, "model_load_failed", "failed to load TinyASR")
+                        : json{{"type", "ready"}, {"id", id}, {"ok", true}, {"modelLoadMs", elapsed_ms(started)}});
+                    continue;
+                }
+#endif
                 if (is_parakeet_file(model_path)) {
                     auto started = std::chrono::steady_clock::now();
                     parakeet = parakeet_init_from_file_with_params(
@@ -432,7 +453,7 @@ int main() {
             }
 
             if (type == "transcribe") {
-                if (ctx == nullptr && parakeet == nullptr) {
+                if (!tiny_loaded && ctx == nullptr && parakeet == nullptr) {
                     respond(error_reply(id, "model_not_loaded", "speech model is not loaded"));
                     continue;
                 }
@@ -468,10 +489,18 @@ int main() {
 
                 RunningRequest running{reader, id};
                 const bool stoppable = request.value("stoppable", false);
-                if (parakeet != nullptr) {
+                if (tiny_loaded || parakeet != nullptr) {
                     std::string text;
                     auto started = std::chrono::steady_clock::now();
-                    const char * failure = run_parakeet(parakeet, pcm, threads, stoppable, running, text);
+                    const char * failure;
+#ifdef HEWN_TINYASR
+                    if (tiny_loaded) {
+                        failure = task == "transcribe"
+                            ? run_tiny(tiny.get(), pcm, language, threads, stoppable, running, text)
+                            : "task_invalid";
+                    } else
+#endif
+                    failure = run_parakeet(parakeet, pcm, threads, stoppable, running, text);
                     if (failure != nullptr) {
                         respond(error_reply(id, failure, "speech request did not finish"));
                         continue;
