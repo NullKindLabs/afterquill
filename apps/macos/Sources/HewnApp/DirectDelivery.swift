@@ -53,7 +53,8 @@ enum InsertionMethod: String, Equatable, Sendable {
 enum ClipboardWriteStatus: String, Equatable, Sendable {
     case notRequested
     case written
-    /// Written for one paste only. The previous clipboard is put back right after.
+    /// Written for one paste only. The previous clipboard is put back right after, or left empty
+    /// if it came from another device and could not be saved.
     case temporary
     case overwrittenByUser
     case failed
@@ -728,7 +729,7 @@ enum DirectDeliveryEngine {
             } else if kept {
                 advice = "Your text remains on the clipboard."
             } else {
-                advice = "Your clipboard was put back; copy manually from Dictation or Review."
+                advice = "Your text was not left on the clipboard; copy manually from Dictation or Review."
             }
             return .finished(DirectDeliveryResult(
                 outcome: kept ? .copied : .manualOnly,
@@ -850,8 +851,6 @@ enum DirectDeliveryEngine {
         switch reason {
         case .concealed:
             return "Your clipboard holds private or temporary content that Afterquill does not read, so it did not paste."
-        case .remote:
-            return "Afterquill preserved your Universal Clipboard and could not safely type into this field."
         case .filePromise, .incomplete, .tooSlow, .changedDuringRead, .closed:
             return "Afterquill could not save your current clipboard, so it did not paste."
         case .tooLarge:

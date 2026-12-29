@@ -35,6 +35,7 @@ enum FakeClipboardPayload: Equatable {
     case richText(Data)
     case image(Data)
     case fileURL(String)
+    case empty
 }
 
 final class FakePasteboard: @unchecked Sendable {
@@ -69,6 +70,8 @@ final class FakePasteboard: @unchecked Sendable {
 
     /// Set to make the current contents impossible to save.
     var snapshotRefusal: ClipboardSnapshotUnavailableReason?
+    /// The contents are on another device that does not answer, so their snapshot is empty.
+    var isUnreadableRemote = false
     private(set) var captureCount = 0
     private(set) var restoreCount = 0
     private var saved: [Int: FakeClipboardPayload] = [:]
@@ -80,7 +83,7 @@ final class FakePasteboard: @unchecked Sendable {
         captureSnapshot: { [unowned self] _ in
             captureCount += 1
             if let snapshotRefusal { return .unavailable(snapshotRefusal) }
-            saved[changeCount] = payload
+            saved[changeCount] = isUnreadableRemote ? .empty : payload
             return .available(ClipboardSnapshot(changeCount: changeCount, items: []))
         },
         writeTemporary: { [unowned self] in writeOnce($0) },
@@ -1536,9 +1539,9 @@ do {
     expect(copiedRes.clipboardStatus == .overwrittenByUser && copied.commandVCount == 0 && pb.payload == .plainText("USER-COPY"), "restore + user copy before Command-V: kept and not pasted", "\(copiedRes)")
 }
 
-for remote in [false, true] {
+for refused in [false, true] {
     let pb = FakePasteboard(payload: richSeed)
-    if remote { pb.snapshotRefusal = .remote }
+    if refused { pb.snapshotRefusal = .tooLarge }
     let editor = webField()
     editor.role = "AXGroup"
     editor.isEditable = nil
@@ -1547,17 +1550,17 @@ for remote in [false, true] {
         if n == 2 { editor?.selectedTextSettable = false }
     }
     let result = deliver(webShort, into: editor, pasteboard: pb, policy: .restore)
-    expect(editor.commandVCount == (remote ? 0 : 1) && editor.unicodeChunksReceived.isEmpty,
+    expect(editor.commandVCount == (refused ? 0 : 1) && editor.unicodeChunksReceived.isEmpty,
            "lost setter does not block normal paste or enable unverified typing", "\(result)")
 }
 
-// Only a verified editable Chromium group can type around a remote clipboard.
+// Only a verified editable Chromium group can type around a clipboard that cannot be saved.
 for (web, settable, editable, shouldType) in [
     (true, true, nil as Bool?, true), (true, true, false, false),
     (true, false, nil, false), (false, true, nil, false)
 ] {
     let pb = FakePasteboard(payload: richSeed)
-    pb.snapshotRefusal = .remote
+    pb.snapshotRefusal = .tooLarge
     let editor = webField()
     editor.role = "AXGroup"
     editor.isEditable = editable
@@ -1565,11 +1568,40 @@ for (web, settable, editable, shouldType) in [
     editor.selectedTextSettable = settable
     let result = deliver(webChunked, into: editor, pasteboard: pb, policy: .restore)
     expect(result.inserted == shouldType && editor.text == (shouldType ? "left \(webChunked) right" : "left OLD right"),
-           "remote clipboard, web group \(web), setter \(settable), editable \(String(describing: editable))", "\(result)")
-    expect(pb.writeCount == 0 && editor.axWriteCount == 0 && editor.commandVCount == 0, "remote clipboard preserved")
+           "unsaved clipboard, web group \(web), setter \(settable), editable \(String(describing: editable))", "\(result)")
+    expect(pb.writeCount == 0 && editor.axWriteCount == 0 && editor.commandVCount == 0, "unsaved clipboard preserved")
 }
 
-for reason: ClipboardSnapshotUnavailableReason in [.concealed, .filePromise, .remote, .tooLarge, .denied] {
+do {
+    // Contenteditable group whose text is readable but whose result cannot be computed: only paste works.
+    let pb = FakePasteboard(payload: richSeed)
+    pb.isUnreadableRemote = true
+    let editor = webField()
+    editor.role = "AXGroup"
+    editor.isEditable = nil
+    editor.selection = UTF16Selection(location: 999, length: 0)
+    let res = deliver(webShort, into: editor, pasteboard: pb, policy: .restore)
+    expect(res.insertionMethod == .commandV && editor.commandVCount == 1 && editor.unicodeChunksReceived.isEmpty, "unreadable remote clipboard: pasted", "\(res)")
+    assertNoClipboardPromise(res, "unreadable remote clipboard")
+    pb.advance(by: 2)
+    expect(pb.payload == .empty && !pb.lease.hasPendingRestore, "unreadable remote clipboard: transcript does not stay on it")
+
+    let copied = FakePasteboard(payload: richSeed)
+    copied.isUnreadableRemote = true
+    _ = deliver(webShort, into: webField(), pasteboard: copied, policy: .restore)
+    copied.simulateExternalCopy("USER-COPY")
+    copied.advance(by: 2)
+    expect(copied.payload == .plainText("USER-COPY"), "unreadable remote clipboard: a newer copy is not cleared")
+
+    let stopped = webField()
+    stopped.failCommandV = true
+    let board = FakePasteboard(payload: richSeed)
+    board.isUnreadableRemote = true
+    let stoppedRes = deliver(webShort, into: stopped, pasteboard: board, policy: .restore)
+    expect(board.payload == .empty && !stoppedRes.detail.contains("put back"), "unreadable remote clipboard, no key press: not reported as put back", "\(stoppedRes)")
+}
+
+for reason: ClipboardSnapshotUnavailableReason in [.concealed, .filePromise, .tooLarge, .denied] {
     let pb = FakePasteboard(payload: richSeed)
     pb.snapshotRefusal = reason
     let unreadable = unreadableField()

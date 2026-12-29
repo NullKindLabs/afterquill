@@ -131,11 +131,13 @@ enum TextInserter {
     }
 
     static func copyTextOnce(_ text: String) -> (success: Bool, changeCount: Int) {
-        let pb = NSPasteboard.general
-        // This count belongs to our write even if another app copies right after it.
-        let changeCount = pb.clearContents()
-        let ok = pb.setString(text, forType: .string)
-        return (ok, changeCount)
+        return GeneralPasteboard.exclusive {
+            let pb = NSPasteboard.general
+            // This count belongs to our write even if another app copies right after it.
+            let changeCount = pb.clearContents()
+            let ok = pb.setString(text, forType: .string)
+            return (ok, changeCount)
+        }
     }
 
     /// For text Afterquill copies on its own, so the write is not taken for a user copy later.
@@ -154,8 +156,10 @@ enum TextInserter {
     }
 
     static func clipboardHasText(_ changeCount: Int) -> Bool {
-        let pb = NSPasteboard.general
-        return pb.changeCount == changeCount && pb.string(forType: .string) != nil
+        GeneralPasteboard.exclusive {
+            let pb = NSPasteboard.general
+            return pb.changeCount == changeCount && pb.string(forType: .string) != nil
+        }
     }
 
     /// Detects secure text fields whether the app exposes the secure marker as a subrole or a role.
@@ -763,11 +767,24 @@ extension ClipboardLease {
 
 /// General pasteboard access for `ClipboardLease`.
 private enum GeneralPasteboard {
-    private static let readQueue = DispatchQueue(label: "afterquill.clipboard-snapshot", qos: .userInitiated)
+    /// Concurrent, so that a read stuck on another device does not hold up later ones.
+    private static let readQueue = DispatchQueue(
+        label: "afterquill.clipboard-snapshot", qos: .userInitiated, attributes: .concurrent
+    )
     private static let restoreQueue = DispatchQueue(label: "afterquill.clipboard-restore", qos: .userInitiated)
+    private static let pasteboardLock = NSLock()
+
+    /// `NSPasteboard.general` is one shared object that crashes when a read and a write overlap.
+    /// Never wrap `data(forType:)`, which can block on another device. The wait is bounded so that
+    /// a stalled call cannot hang delivery.
+    static func exclusive<T>(_ body: () -> T) -> T {
+        let locked = pasteboardLock.lock(before: Date(timeIntervalSinceNow: 0.5))
+        defer { if locked { pasteboardLock.unlock() } }
+        return body()
+    }
 
     static let leaseIO = ClipboardLeaseIO(
-        changeCount: { NSPasteboard.general.changeCount },
+        changeCount: { exclusive { NSPasteboard.general.changeCount } },
         captureSnapshot: captureSnapshot,
         writeTemporary: writeTemporary,
         restore: restore,
@@ -793,23 +810,9 @@ private enum GeneralPasteboard {
 
     /// Bounded even when the clipboard's owner provides its data late or macOS shows a prompt.
     private static func captureSnapshot(_ limits: ClipboardSnapshotLimits) -> ClipboardSnapshotResult {
-        guard mayRead() else { return .unavailable(.denied) }
-        let result = OSAllocatedUnfairLock<ClipboardSnapshotResult?>(initialState: nil)
-        let abandoned = OSAllocatedUnfairLock(initialState: false)
-        let done = DispatchSemaphore(value: 0)
-        readQueue.async {
-            // Signals even when skipped; nobody is waiting any more in that case.
-            defer { done.signal() }
-            guard !abandoned.withLock({ $0 }) else { return }
-            let value = autoreleasepool { read(limits) }
-            result.withLock { $0 = value }
+        ClipboardSnapshotReader.readBounded(limits: limits, on: readQueue) { foundRemote in
+            autoreleasepool { read(limits, foundRemote: foundRemote) }
         }
-        guard done.wait(timeout: .now() + limits.maxSeconds + 0.1) == .success,
-              let value = result.withLock({ $0 }) else {
-            abandoned.withLock { $0 = true }
-            return .unavailable(.tooSlow)
-        }
-        return value
     }
 
     /// macOS 15.4 and later can ask the user about each programmatic read, or refuse it. Do not read
@@ -826,17 +829,24 @@ private enum GeneralPasteboard {
         return behavior != 1 && behavior != 3
     }
 
-    private static func read(_ limits: ClipboardSnapshotLimits) -> ClipboardSnapshotResult {
+    private static func read(
+        _ limits: ClipboardSnapshotLimits,
+        foundRemote: (Int) -> Void
+    ) -> ClipboardSnapshotResult {
         let pasteboard = NSPasteboard.general
         var items: [NSPasteboardItem] = []
         return ClipboardSnapshotReader.read(
             limits: limits,
-            changeCount: { pasteboard.changeCount },
-            allTypes: { pasteboard.types?.map(\.rawValue) ?? [] },
+            mayReadData: mayRead(),
+            foundRemote: foundRemote,
+            changeCount: { exclusive { pasteboard.changeCount } },
+            allTypes: { exclusive { pasteboard.types?.map(\.rawValue) ?? [] } },
             itemTypes: {
-                guard let current = pasteboard.pasteboardItems else { return nil }
-                items = current
-                return current.map { $0.types.map(\.rawValue) }
+                exclusive {
+                    guard let current = pasteboard.pasteboardItems else { return nil }
+                    items = current
+                    return current.map { $0.types.map(\.rawValue) }
+                }
             },
             data: { items[$0].data(forType: NSPasteboard.PasteboardType($1)) },
             now: { ProcessInfo.processInfo.systemUptime }
@@ -851,9 +861,11 @@ private enum GeneralPasteboard {
         for marker in [ClipboardFlavors.transient, ClipboardFlavors.autoGenerated] {
             item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
         }
-        let pasteboard = NSPasteboard.general
-        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
-        return (pasteboard.writeObjects([item]), changeCount)
+        return exclusive {
+            let pasteboard = NSPasteboard.general
+            let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+            return (pasteboard.writeObjects([item]), changeCount)
+        }
     }
 
     /// Stays on this Mac too: whether the original was shared with other devices cannot be read back.
@@ -865,8 +877,10 @@ private enum GeneralPasteboard {
             }
             return item
         }
-        let pasteboard = NSPasteboard.general
-        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
-        return (items.isEmpty || pasteboard.writeObjects(items), changeCount)
+        return exclusive {
+            let pasteboard = NSPasteboard.general
+            let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+            return (items.isEmpty || pasteboard.writeObjects(items), changeCount)
+        }
     }
 }
