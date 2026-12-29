@@ -1,7 +1,7 @@
 // Release asset naming and verification contract (modeled on Keyriven's release workflow).
 // Shared by the local CLI checker, tests, and the tag-driven GitHub Actions publish job.
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createReadStream, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 export const CHECKSUM_FILE = "SHA256SUMS.txt";
@@ -73,16 +73,30 @@ export async function buildChecksumFile(dir, files) {
   return `${lines.join("\n")}\n`;
 }
 
+function lstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 export function updateMetadataFilesInDir(dir) {
-  if (!existsSync(dir)) return [];
-  return UPDATE_METADATA_FILES.filter((file) => existsSync(join(dir, file)));
+  const dirStats = lstatOrNull(dir);
+  if (!dirStats || !dirStats.isDirectory()) return [];
+  return UPDATE_METADATA_FILES.filter((file) => {
+    const stats = lstatOrNull(join(dir, file));
+    return stats !== null && stats.isFile();
+  });
 }
 
 export function sigstoreBundleFilesInDir(dir, version) {
-  if (!existsSync(dir)) return [];
+  const dirStats = lstatOrNull(dir);
+  if (!dirStats || !dirStats.isDirectory()) return [];
   return sigstoreBundleFiles(version).filter((file) => {
-    const path = join(dir, file);
-    return existsSync(path) && statSync(path).isFile();
+    const stats = lstatOrNull(join(dir, file));
+    return stats !== null && stats.isFile();
   });
 }
 
@@ -96,7 +110,8 @@ export async function verifyReleaseDir(dir, version) {
   const metadataNames = new Set(UPDATE_METADATA_FILES);
   const bundleNames = new Set(sigstoreBundleFiles(version));
   const allowedNames = new Set([...expectedNames, ...metadataNames, ...bundleNames]);
-  if (!existsSync(dir)) {
+  const dirStats = lstatOrNull(dir);
+  if (!dirStats || !dirStats.isDirectory()) {
     return {
       ok: false,
       errors: [`release directory does not exist: ${dir}`],
@@ -107,11 +122,14 @@ export async function verifyReleaseDir(dir, version) {
   }
   const present = readdirSync(dir);
   const checksumPath = join(dir, CHECKSUM_FILE);
-  if (!existsSync(checksumPath)) {
+  const checksumStats = lstatOrNull(checksumPath);
+  if (!checksumStats) {
     errors.push(`missing ${CHECKSUM_FILE}`);
+  } else if (!checksumStats.isFile()) {
+    errors.push(`${CHECKSUM_FILE} is not a regular file`);
   }
   let checksums = new Map();
-  if (existsSync(checksumPath)) {
+  if (checksumStats && checksumStats.isFile()) {
     const parsed = parseChecksums(readFileSync(checksumPath, "utf8"));
     errors.push(...parsed.errors);
     checksums = parsed.entries;
@@ -121,11 +139,16 @@ export async function verifyReleaseDir(dir, version) {
   }
   for (const asset of expected) {
     const path = join(dir, asset.file);
-    if (!existsSync(path)) {
+    const stats = lstatOrNull(path);
+    if (!stats) {
       errors.push(`missing expected asset: ${asset.file}`);
       continue;
     }
-    const size = statSync(path).size;
+    if (!stats.isFile()) {
+      errors.push(`expected asset is not a regular file: ${asset.file}`);
+      continue;
+    }
+    const size = stats.size;
     if (size <= 0) {
       errors.push(`expected asset is empty: ${asset.file}`);
       continue;
@@ -140,11 +163,16 @@ export async function verifyReleaseDir(dir, version) {
   }
   for (const file of UPDATE_METADATA_FILES) {
     const path = join(dir, file);
-    if (!existsSync(path)) {
+    const stats = lstatOrNull(path);
+    if (!stats) {
       if (checksums.has(file)) errors.push(`missing listed update metadata: ${file}`);
       continue;
     }
-    const size = statSync(path).size;
+    if (!stats.isFile()) {
+      errors.push(`update metadata is not a regular file: ${file}`);
+      continue;
+    }
+    const size = stats.size;
     if (size <= 0) {
       errors.push(`update metadata is empty: ${file}`);
       continue;
@@ -159,11 +187,11 @@ export async function verifyReleaseDir(dir, version) {
   }
   for (const file of bundleNames) {
     const path = join(dir, file);
-    if (!existsSync(path)) {
+    const stats = lstatOrNull(path);
+    if (!stats) {
       if (checksums.has(file)) errors.push(`missing listed Sigstore bundle: ${file}`);
       continue;
     }
-    const stats = statSync(path);
     if (!stats.isFile()) {
       errors.push(`Sigstore bundle is not a regular file: ${file}`);
       continue;

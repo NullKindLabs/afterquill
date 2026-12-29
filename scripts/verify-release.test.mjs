@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -222,8 +222,64 @@ test("verify-release CLI writes and verifies checksums that include present Sigs
       encoding: "utf8",
     });
     assert.equal(verify.status, 0, verify.stderr);
-    assert.match(verify.stdout, /Sigstore bundles verified: 3 bundle file\(s\)/);
+    assert.match(verify.stdout, /Sigstore bundle checksums verified: 3 bundle file\(s\)/);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("verifyReleaseDir rejects valid-target and dangling symlinks for assets, metadata, bundles, and checksums", { skip: process.platform === "win32" }, async () => {
+  const { dir, version, assets } = fixtureRelease();
+  const outside = mkdtempSync(join(tmpdir(), "hewn-outside-"));
+  const outsideFile = join(outside, "external.bin");
+  writeFileSync(outsideFile, "outside payload bytes");
+  try {
+    const assetFiles = assets.map((a) => a.file);
+    const bundles = sigstoreBundleFiles(version);
+    const allFiles = [...assetFiles, ...bundles];
+    for (const bundle of bundles) {
+      writeFileSync(join(dir, bundle), `{"bundle":"${bundle}"}\n`);
+    }
+    writeFileSync(join(dir, "SHA256SUMS.txt"), await buildChecksumFile(dir, allFiles));
+
+    // Valid-target symlink at an optional Sigstore bundle path must fail.
+    rmSync(join(dir, bundles[0]));
+    symlinkSync(outsideFile, join(dir, bundles[0]));
+    const validBundleLink = await verifyReleaseDir(dir, version);
+    assert.equal(validBundleLink.ok, false);
+    assert.ok(validBundleLink.errors.some((e) => e.includes("not a regular file") && e.includes(bundles[0])));
+
+    // Dangling symlink at an optional Sigstore bundle path must fail (not be treated as absent).
+    rmSync(join(dir, bundles[0]));
+    symlinkSync(join(outside, "does-not-exist"), join(dir, bundles[0]));
+    const danglingBundleLink = await verifyReleaseDir(dir, version);
+    assert.equal(danglingBundleLink.ok, false);
+    assert.ok(danglingBundleLink.errors.some((e) => e.includes("not a regular file") && e.includes(bundles[0])));
+
+    // Valid-target symlink at an expected asset path must fail.
+    rmSync(join(dir, bundles[0]));
+    writeFileSync(join(dir, bundles[0]), `{"bundle":"${bundles[0]}"}\n`);
+    rmSync(join(dir, assetFiles[0]));
+    symlinkSync(outsideFile, join(dir, assetFiles[0]));
+    const assetLink = await verifyReleaseDir(dir, version);
+    assert.equal(assetLink.ok, false);
+    assert.ok(assetLink.errors.some((e) => e.includes("not a regular file") && e.includes(assetFiles[0])));
+
+    // Symlink at an update metadata path must fail.
+    symlinkSync(outsideFile, join(dir, "latest.json"));
+    const metaLink = await verifyReleaseDir(dir, version);
+    assert.equal(metaLink.ok, false);
+    assert.ok(metaLink.errors.some((e) => e.includes("not a regular file") && e.includes("latest.json")));
+    rmSync(join(dir, "latest.json"));
+
+    // Symlink at SHA256SUMS.txt must fail.
+    rmSync(join(dir, "SHA256SUMS.txt"));
+    symlinkSync(outsideFile, join(dir, "SHA256SUMS.txt"));
+    const sumsLink = await verifyReleaseDir(dir, version);
+    assert.equal(sumsLink.ok, false);
+    assert.ok(sumsLink.errors.some((e) => e.includes("SHA256SUMS.txt is not a regular file")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

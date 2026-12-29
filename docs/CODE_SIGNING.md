@@ -63,49 +63,58 @@ shasum -a 256 -c SHA256SUMS.txt
 
 ```powershell
 # Windows (PowerShell): compare the file hash with its line in SHA256SUMS.txt
-(Get-FileHash .\Afterquill_<version>_x64-setup.exe -Algorithm SHA256).Hash
-Select-String -Path .\SHA256SUMS.txt -Pattern '  Afterquill_<version>_x64-setup.exe$'
+$version = "0.1.0-beta.1"
+$installer = "Afterquill_${version}_x64-setup.exe"
+(Get-FileHash ".\$installer" -Algorithm SHA256).Hash
+Select-String -Path .\SHA256SUMS.txt -Pattern ("  " + [regex]::Escape($installer) + "$")
 ```
 
 ### Linux and Windows keyless Sigstore bundles (`.sigstore.json`)
 
-Install [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/), download the installer and its matching `.sigstore.json` bundle from the same release, and verify:
+Install [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/), download the installer and its matching `.sigstore.json` bundle from the same release, set `VERSION` to the exact release version you downloaded, and verify:
 
 ```bash
+VERSION="0.1.0-beta.1"
+FILE="Afterquill_${VERSION}_amd64.AppImage"
 cosign verify-blob \
-  --bundle Afterquill_<version>_amd64.AppImage.sigstore.json \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/NullKindLabs/afterquill/\.github/workflows/release\.yml@refs/tags/v' \
-  Afterquill_<version>_amd64.AppImage
+  --bundle "${FILE}.sigstore.json" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  --certificate-identity "https://github.com/NullKindLabs/afterquill/.github/workflows/release.yml@refs/tags/v${VERSION}" \
+  "${FILE}"
 ```
 
-Repeat with the matching filenames for `Afterquill_<version>_amd64.deb` and `Afterquill_<version>_x64-setup.exe`. For a stricter check against one exact tag, replace `--certificate-identity-regexp ...` with:
+Repeat with `FILE="Afterquill_${VERSION}_amd64.deb"` or `FILE="Afterquill_${VERSION}_x64-setup.exe"`.
 
-```bash
---certificate-identity 'https://github.com/NullKindLabs/afterquill/.github/workflows/release.yml@refs/tags/v<version>'
-```
-
-The bundles prove the blob was signed keylessly by the official `NullKindLabs/afterquill` release workflow on a tag push. They do not replace Windows Authenticode.
+Using the exact `--certificate-identity` ensures the bundle matches the requested release tag (not an older release renamed to a newer version). The bundles prove the blob was signed keylessly by the official `NullKindLabs/afterquill` release workflow on that tag push. They do not replace Windows Authenticode.
 
 ### GitHub build provenance attestations
 
-With the [GitHub CLI](https://cli.github.com/) and a public repository, verify each installer:
+With the [GitHub CLI](https://cli.github.com/) and a public repository, verify each installer against the exact release tag and workflow:
 
 ```bash
-gh attestation verify Afterquill_<version>_amd64.AppImage --repo NullKindLabs/afterquill
-gh attestation verify Afterquill_<version>_amd64.deb --repo NullKindLabs/afterquill
-gh attestation verify Afterquill_<version>_x64-setup.exe --repo NullKindLabs/afterquill
+VERSION="0.1.0-beta.1"
+for FILE in \
+  "Afterquill_${VERSION}_amd64.AppImage" \
+  "Afterquill_${VERSION}_amd64.deb" \
+  "Afterquill_${VERSION}_x64-setup.exe"; do
+  gh attestation verify "${FILE}" \
+    --repo "NullKindLabs/afterquill" \
+    --source-ref "refs/tags/v${VERSION}" \
+    --signer-workflow "NullKindLabs/afterquill/.github/workflows/release.yml"
+done
 ```
 
 ### Windows Authenticode (once SignPath Foundation onboarding is active)
 
 ```powershell
-# From a clone of this repository; path must point at the downloaded installer.
-.\scripts\verify-windows-signing.ps1 -Path .\Afterquill_<version>_x64-setup.exe
+# From a clone of this repository; set $version to the downloaded release version.
+$version = "0.1.0-beta.1"
+$installer = ".\Afterquill_${version}_x64-setup.exe"
+.\scripts\verify-windows-signing.ps1 -Path $installer
 
 # Once SignPath issues the certificate, optionally require a signer subject substring.
 # "SignPath Foundation" is illustrative; confirm the exact issued subject first.
-.\scripts\verify-windows-signing.ps1 -Path .\Afterquill_<version>_x64-setup.exe -ExpectedSubject "SignPath Foundation"
+.\scripts\verify-windows-signing.ps1 -Path $installer -ExpectedSubject "SignPath Foundation"
 ```
 
 The script requires `Get-AuthenticodeSignature` status `Valid`, a signer certificate, and a timestamp counter-signature by default; `-ExpectedSubject` is an optional case-insensitive substring match (not a wildcard pattern). `-AllowMissingTimestamp` exists for local diagnostics only and must not be used to accept a release artifact. The script exits non-zero on any missing, empty, unsigned, untrusted, untimestamped, or subject-mismatched file.
@@ -113,7 +122,8 @@ The script requires `Get-AuthenticodeSignature` status `Valid`, a signer certifi
 Alternatively, with the Windows SDK `signtool`:
 
 ```powershell
-signtool verify /pa /all /v .\Afterquill_<version>_x64-setup.exe
+$version = "0.1.0-beta.1"
+signtool verify /pa /all /v ".\Afterquill_${version}_x64-setup.exe"
 ```
 
 Until SignPath onboarding is complete, `verify-windows-signing.ps1` will report a non-`Valid` status for the unsigned installer; that is expected today. Verify the Sigstore bundle and GitHub attestation instead.

@@ -56,7 +56,7 @@ if (result.metadata.length > 0) {
   }
 }
 if (result.sigstoreBundles.length > 0) {
-  console.log(`Sigstore bundles verified: ${result.sigstoreBundles.length} bundle file(s)`);
+  console.log(`Sigstore bundle checksums verified: ${result.sigstoreBundles.length} bundle file(s)`);
   for (const b of result.sigstoreBundles) {
     console.log(`  ${b.file}  ${b.size} bytes  sha256=${b.sha256}`);
   }

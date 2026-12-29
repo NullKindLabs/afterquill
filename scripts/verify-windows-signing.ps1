@@ -23,6 +23,7 @@ if ($rawExpectedSubject -ne "" -and $ExpectedSubject -eq "") {
 }
 
 $failed = $false
+$seen = @{}
 
 foreach ($pattern in $Path) {
     if ([string]::IsNullOrWhiteSpace($pattern)) {
@@ -43,7 +44,6 @@ foreach ($pattern in $Path) {
         continue
     }
 
-    $seen = @{}
     foreach ($candidate in $resolved) {
         $fullName = $candidate.FullName
         if ($seen.ContainsKey($fullName)) {

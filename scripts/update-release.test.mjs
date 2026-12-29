@@ -704,7 +704,7 @@ test("release workflow keeps keys out of build jobs and injects public vars at p
   assert.ok(windows.includes("artifact-id: ${{ steps.upload-windows.outputs.artifact-id }}"));
   // SignPath Windows signing is tag-only, fails closed on partial config, and never gets updater keys.
   assert.ok(signWindows.includes("if: ${{ needs.meta.outputs.publish == 'true' }}"));
-  assert.ok(signWindows.includes("signpath/github-action-submit-signing-request@v1"));
+  assert.ok(signWindows.includes("signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1"));
   assert.ok(signWindows.includes("scripts/verify-windows-signing.ps1"));
   assert.ok(!signWindows.includes("secrets.AFTERQUILL_"), "sign-windows must not receive updater secrets");
   assert.doesNotMatch(signWindows, /id-token:\s*write/, "sign-windows must not request an OIDC token");
@@ -738,21 +738,24 @@ test("release workflow keeps keys out of build jobs and injects public vars at p
     signWindows.indexOf("signpath/github-action-submit-signing-request") < signWindows.indexOf("scripts/verify-windows-signing.ps1"),
     "signature verification must follow SignPath submission",
   );
-  // Publish consumes the signed installer only when sign-windows produced one.
+  // Publish consumes the signed installer only for explicit signed == 'true' and unsigned only for 'false'.
   assert.ok(publish.includes("needs: [meta, build-macos, build-linux, build-windows, sign-windows]"));
+  assert.ok(publish.includes("Validate Windows signing output"));
   assert.ok(publish.includes("if: ${{ needs.sign-windows.outputs.signed == 'true' }}"));
-  assert.ok(publish.includes("if: ${{ needs.sign-windows.outputs.signed != 'true' }}"));
+  assert.ok(publish.includes("if: ${{ needs.sign-windows.outputs.signed == 'false' }}"));
+  assert.ok(!publish.includes("needs.sign-windows.outputs.signed != 'true'"));
   assert.ok(publish.includes("name: windows-x64-signed"));
   assert.ok(publish.includes("name: windows-x64-assets"));
   // Keyless Sigstore & GitHub build provenance permissions are scoped strictly to publish.
   assert.match(publish, /id-token: write/);
   assert.match(publish, /attestations: write/);
-  assert.ok(publish.includes("sigstore/cosign-installer@v3"));
+  assert.ok(publish.includes("sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3"));
   assert.ok(publish.includes("cosign sign-blob"));
   assert.ok(publish.includes("cosign verify-blob"));
   assert.ok(publish.includes("https://token.actions.githubusercontent.com"));
-  assert.ok(publish.includes("--certificate-identity-regexp"));
-  assert.ok(publish.includes("actions/attest-build-provenance@v2"));
+  assert.ok(publish.includes('--certificate-identity "$cert_identity"'));
+  assert.ok(!publish.includes("--certificate-identity-regexp"));
+  assert.ok(publish.includes("actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2"));
   assert.ok(publish.includes("subject-path: 'release/*'"));
   assert.ok(
     publish.indexOf("Generate signed update metadata") < publish.indexOf("Sign and verify Linux and Windows installers"),
@@ -767,23 +770,112 @@ test("release workflow keeps keys out of build jobs and injects public vars at p
     "Sigstore bundles must be verified before checksums are written",
   );
   assert.ok(
-    publish.indexOf("--write-checksums") < publish.indexOf("actions/attest-build-provenance@v2"),
+    publish.indexOf("--write-checksums") < publish.indexOf("actions/attest-build-provenance@"),
     "build provenance attestations must cover final verified checksums and artifacts",
   );
   assert.ok(
-    publish.indexOf("node scripts/verify-update-metadata.mjs") < publish.indexOf("actions/attest-build-provenance@v2"),
+    publish.indexOf("node scripts/verify-update-metadata.mjs") < publish.indexOf("actions/attest-build-provenance@"),
     "build provenance attestations must follow update metadata verification",
   );
   assert.ok(
-    publish.indexOf("actions/attest-build-provenance@v2") < publish.indexOf("gh release create"),
+    publish.indexOf("actions/attest-build-provenance@") < publish.indexOf("gh release create"),
     "build provenance attestations must run before publishing",
   );
   // No secret values or literal key material are embedded in the workflow.
-  const withoutDigests = workflow.replace(/[ \t]+#.*$/gm, "").replace(/\b[0-9a-f]{64}\b/g, "");
+  // Strip pinned 40-hex commit SHAs and 64-hex SHA-256 digests so base64 checks stay strict.
+  const withoutDigests = workflow
+    .replace(/[ \t]+#.*$/gm, "")
+    .replace(/\b[0-9a-f]{64}\b/g, "")
+    .replace(/\b[0-9a-f]{40}\b/g, "");
   assert.ok(!/\b[A-Za-z0-9+/]{40,}={0,2}\b/.test(withoutDigests));
   assert.equal((workflow.match(/secrets\.AFTERQUILL_SPARKLE_PRIVATE_KEY/g) ?? []).length, 1);
   assert.equal((workflow.match(/secrets\.AFTERQUILL_TAURI_PRIVATE_KEY(?!_PASSWORD)/g) ?? []).length, 1);
   assert.equal((workflow.match(/secrets\.AFTERQUILL_TAURI_PRIVATE_KEY_PASSWORD/g) ?? []).length, 1);
+});
+
+test("SignPath validation shell handles empty, subject-only, whitespace, partial, and complete configs", { skip: process.platform === "win32" }, () => {
+  const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/release.yml"), "utf8").replace(/\r\n/g, "\n");
+  const match = /- name: Validate SignPath configuration[\s\S]*?run: \|\n([\s\S]*?)\n\n/.exec(workflow);
+  assert.ok(match, "missing Validate SignPath configuration run block");
+  const script = match[1].replace(/^ {10}/gm, "");
+
+  const runCase = (overrides = {}) => {
+    const outDir = makeTempDir("signpath-check");
+    try {
+      const githubOutput = join(outDir, "github_output");
+      writeFileSync(githubOutput, "");
+      const env = {
+        PATH: process.env.PATH,
+        GITHUB_OUTPUT: githubOutput,
+        RAW_ORG: "",
+        RAW_PROJECT: "",
+        RAW_POLICY: "",
+        RAW_ARTIFACT_CFG: "",
+        RAW_EXPECTED_SUBJECT: "",
+        RAW_TOKEN: "",
+        ...overrides,
+      };
+      const res = spawnSync("bash", ["-c", script], { encoding: "utf8", env });
+      return { status: res.status, output: readFileSync(githubOutput, "utf8"), stdout: res.stdout, stderr: res.stderr };
+    } finally {
+      rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  };
+
+  // All empty -> disabled cleanly.
+  const none = runCase();
+  assert.equal(none.status, 0, none.stdout + none.stderr);
+  assert.equal(none.output.trim(), "enabled=false");
+
+  // Optional subject alone -> fail closed.
+  const subjectOnly = runCase({ RAW_EXPECTED_SUBJECT: "SignPath Foundation" });
+  assert.equal(subjectOnly.status, 1);
+  assert.match(subjectOnly.stdout + subjectOnly.stderr, /Partial SignPath configuration/);
+
+  // Whitespace-only required or optional field -> fail closed.
+  const allSet = {
+    RAW_ORG: "org-id",
+    RAW_PROJECT: "afterquill",
+    RAW_POLICY: "release-signing",
+    RAW_ARTIFACT_CFG: "nsis",
+    RAW_TOKEN: "tok",
+  };
+  for (const key of ["RAW_ORG", "RAW_PROJECT", "RAW_POLICY", "RAW_ARTIFACT_CFG", "RAW_TOKEN", "RAW_EXPECTED_SUBJECT"]) {
+    const ws = runCase({ ...allSet, [key]: "   " });
+    assert.equal(ws.status, 1, `expected failure for whitespace-only ${key}`);
+    assert.match(ws.stdout + ws.stderr, /whitespace-only/);
+  }
+
+  // Missing one required setting -> fail closed.
+  for (const key of ["RAW_ORG", "RAW_PROJECT", "RAW_POLICY", "RAW_ARTIFACT_CFG", "RAW_TOKEN"]) {
+    const partial = runCase({ ...allSet, [key]: "" });
+    assert.equal(partial.status, 1, `expected failure when ${key} is empty`);
+    assert.match(partial.stdout + partial.stderr, /Partial SignPath configuration/);
+  }
+
+  // All 5 required (with and without optional subject) -> enabled.
+  const enabled = runCase(allSet);
+  assert.equal(enabled.status, 0, enabled.stdout + enabled.stderr);
+  assert.equal(enabled.output.trim(), "enabled=true");
+
+  const enabledWithSubject = runCase({ ...allSet, RAW_EXPECTED_SUBJECT: "SignPath Foundation" });
+  assert.equal(enabledWithSubject.status, 0, enabledWithSubject.stdout + enabledWithSubject.stderr);
+  assert.equal(enabledWithSubject.output.trim(), "enabled=true");
+});
+
+test("publish validates sign-windows output strictly", { skip: process.platform === "win32" }, () => {
+  const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/release.yml"), "utf8").replace(/\r\n/g, "\n");
+  const match = /- name: Validate Windows signing output[\s\S]*?run: \|\n([\s\S]*?)\n\n/.exec(workflow);
+  assert.ok(match, "missing Validate Windows signing output run block");
+  const script = match[1].replace(/^ {10}/gm, "");
+  for (const valid of ["true", "false"]) {
+    const res = spawnSync("bash", ["-c", script], { encoding: "utf8", env: { PATH: process.env.PATH, WINDOWS_SIGNED: valid } });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+  }
+  for (const invalid of ["", "yes", "TRUE", "skipped"]) {
+    const res = spawnSync("bash", ["-c", script], { encoding: "utf8", env: { PATH: process.env.PATH, WINDOWS_SIGNED: invalid } });
+    assert.equal(res.status, 1, `expected failure for WINDOWS_SIGNED=${JSON.stringify(invalid)}`);
+  }
 });
 
 test("Windows signing verification script validates status, signer subject, and timestamp", () => {
