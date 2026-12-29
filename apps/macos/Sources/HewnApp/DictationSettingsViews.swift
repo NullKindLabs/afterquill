@@ -85,7 +85,7 @@ struct HesitationSettings: View {
             get: { state.removesHesitations },
             set: { enabled in
                 var next = state.appSettings
-                if state.isEnglishOnly {
+                if state.speechStatus.engine == .parakeet {
                     next.removeParakeetHesitations = enabled
                 } else {
                     next.removeHesitations = enabled

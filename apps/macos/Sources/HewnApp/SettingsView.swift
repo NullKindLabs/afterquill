@@ -132,7 +132,7 @@ struct SettingsView: View {
                     ForEach(state.isEnglishOnly ? [.en] : SpokenLanguage.allCases) { language in
                         LanguageCell(
                             language: language,
-                            isExperimental: language.isExperimental(withLargeModel: state.hasLargeSpeechModel),
+                            isExperimental: language.isExperimental(withLargeModel: state.hasLargeSpeechModel && !state.usesTinyASR(language)),
                             isSelected: language == spoken,
                             ink: ink
                         ) {
@@ -144,6 +144,10 @@ struct SettingsView: View {
 
                 if state.isEnglishOnly {
                     languageNote(parakeetLanguageNote)
+                } else if state.speechStatus.engine == .tinyASR {
+                    languageNote(spoken.isExperimental ? "TinyASR opens this language in Review before insertion." : "TinyASR transcribes this language offline.")
+                } else if state.speechStatus.tinyASRSelected, let hint = state.speechStatus.missingPackHint {
+                    languageNote(hint, needsModel: true)
                 } else if spoken == .auto {
                     languageNote(
                         "If Auto guesses wrong, choose your language above."

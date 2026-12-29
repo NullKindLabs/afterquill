@@ -474,11 +474,19 @@ impl HelperProcess {
         }
         let id = self.next_request_id();
         let model_path = self.model.path.to_string_lossy().to_string();
-        self.send_json(&json!({
-            "type": "load",
-            "id": id,
-            "model": model_path,
-        }))?;
+        let mut load = json!({ "type": "load", "id": id, "model": model_path });
+        if self.model.id.starts_with("tinyasr-") {
+            // Both files live in the content-addressed blob directory. Resolve the
+            // shared VAD by its signed digest, never by a user-supplied file name.
+            let catalog = crate::catalog::embedded_catalog()
+                .map_err(|e| WorkerError::InvalidOutput(e.to_string()))?;
+            let vad = catalog.catalog.models.iter()
+                .find(|m| m.runtime == "tinyasr" && m.id == self.model.id)
+                .and_then(|m| m.files.get(1))
+                .ok_or_else(|| WorkerError::NotAvailable("TinyASR voice detector".into()))?;
+            load["tinyVad"] = json!(self.model.path.with_file_name(&vad.sha256));
+        }
+        self.send_json(&load)?;
         let reply = wait_reply(&self.rx, id, deadline, cancel)?;
         if reply.kind != "ready" {
             return Err(WorkerError::InvalidOutput(

@@ -126,19 +126,42 @@ final class AppState: ObservableObject {
     }
 
     var speechModelInstalled: InstalledModel? {
-        parakeetInUse(models: installedModels, settings: appSettings) ?? whisperModel(in: installedModels)
+        speechModel(language: preferences.spokenLanguage, mode: effectiveOutputMode(for: preferences))
+    }
+
+    private func speechModel(language: SpokenLanguage, mode: OutputMode) -> InstalledModel? {
+        tinyASRInUse(
+            models: installedModels,
+            catalog: catalog?.models ?? [],
+            settings: appSettings,
+            language: language,
+            task: mode == .translateToEnglish ? .translateToEnglish : .transcribe
+        ) ?? englishParakeet(
+            models: installedModels, settings: appSettings, language: language,
+            task: mode == .translateToEnglish ? .translateToEnglish : .transcribe
+        ) ?? whisperModel(in: installedModels)
     }
 
     var speechStatus: SpeechModelStatus {
-        speechModelStatus(models: installedModels, settings: appSettings, preferences: preferences)
+        speechModelStatus(
+            models: installedModels,
+            catalog: catalog?.models ?? [],
+            settings: appSettings,
+            preferences: preferences
+        )
     }
 
     /// Whether the speech model writes only English. The saved languages stay as they are, for the
     /// return to Whisper.
-    var isEnglishOnly: Bool { speechModelInstalled?.isParakeet == true }
+    var isEnglishOnly: Bool { parakeetInUse(models: installedModels, settings: appSettings) != nil }
+
+    func usesTinyASR(_ language: SpokenLanguage) -> Bool {
+        tinyASRInUse(models: installedModels, catalog: catalog?.models ?? [], settings: appSettings,
+                     language: language, task: .transcribe) != nil
+    }
 
     var removesHesitations: Bool {
-        isEnglishOnly ? appSettings.removeParakeetHesitations : appSettings.removeHesitations
+        speechStatus.engine == .parakeet ? appSettings.removeParakeetHesitations : appSettings.removeHesitations
     }
 
     /// The language and output that dictation really uses.
@@ -146,11 +169,33 @@ final class AppState: ObservableObject {
         isEnglishOnly ? preferences.selectingLanguage(.en) : preferences
     }
 
+    /// `false` chooses Whisper.
     func selectParakeet(_ selected: Bool) {
-        guard appSettings.useParakeet != selected else { return }
         var next = appSettings
         next.useParakeet = selected
+        next.useTinyAsr = false
+        guard next != appSettings else { return }
         saveAppSettings(next)
+        // The other model is not needed any more.
+        bridge?.releaseSpeechHelper()
+    }
+
+    /// Dictate in `language` with its installed TinyASR pack.
+    func selectTinyASR(_ language: SpokenLanguage) {
+        guard tinyASRModel(for: language, models: installedModels, catalog: catalog?.models ?? []) != nil else {
+            showToast("TinyASR is not ready", detail: "Download the \(language.displayName) pack first.", tone: .warn)
+            return
+        }
+        var next = appSettings
+        next.useTinyAsr = true
+        next.useParakeet = false
+        if next != appSettings {
+            saveAppSettings(next)
+            // The save can fail. Keep the language of the engine that is still in use.
+            guard appSettings.useTinyAsr, !appSettings.useParakeet else { return }
+        }
+        let languages = preferences.selectingTinyASR(language)
+        if languages != preferences { savePreferences(languages) }
         // The other model is not needed any more.
         bridge?.releaseSpeechHelper()
     }
@@ -873,7 +918,11 @@ final class AppState: ObservableObject {
 
     // MARK: - Models
 
-    func downloadModel(_ modelId: String, thenUseParakeet: Bool = false) {
+    func downloadModel(
+        _ modelId: String,
+        thenUseParakeet: Bool = false,
+        thenUseTinyASR: SpokenLanguage? = nil
+    ) {
         guard !isInstallRestartInterlockedNow, let bridge, !isBusyModelOp else { return }
         isBusyModelOp = true
         activeDownloads[modelId] = DownloadProgressEvent(
@@ -896,18 +945,15 @@ final class AppState: ObservableObject {
             guard let self else { return }
             switch result {
             case .success(let updated):
-                let useParakeet = useParakeetAfterInstall(
+                let next = speechSettingsAfterInstall(
                     before: self.installedModels,
                     after: updated,
                     settings: self.appSettings,
                     thenUseParakeet: thenUseParakeet
                 )
-                if let useParakeet {
-                    var next = self.appSettings
-                    next.useParakeet = useParakeet
-                    self.saveAppSettings(next)
-                }
+                if next != self.appSettings { self.saveAppSettings(next) }
                 self.installedModels = updated
+                if let thenUseTinyASR { self.selectTinyASR(thenUseTinyASR) }
                 self.activeDownloads.removeValue(forKey: modelId)
                 self.isBusyModelOp = false
                 bridge.releaseSpeechHelper()
@@ -945,16 +991,12 @@ final class AppState: ObservableObject {
             guard let self else { return }
             switch result {
             case .success(let updated):
-                let useParakeet = useParakeetAfterInstall(
+                let next = speechSettingsAfterInstall(
                     before: self.installedModels,
                     after: updated,
                     settings: self.appSettings
                 )
-                if let useParakeet {
-                    var next = self.appSettings
-                    next.useParakeet = useParakeet
-                    self.saveAppSettings(next)
-                }
+                if next != self.appSettings { self.saveAppSettings(next) }
                 self.installedModels = updated
                 self.isBusyModelOp = false
                 bridge.releaseSpeechHelper()
@@ -1177,11 +1219,17 @@ final class AppState: ObservableObject {
             refreshIndicatorVisibility()
             return
         }
-        guard speechModelInstalled != nil else {
+        // An app can have its own language, so check the model for this dictation.
+        guard speechModel(language: resolved.spokenLanguage, mode: effectiveOutputMode(for: resolved)) != nil else {
             if let gestureId {
                 _ = hotkey.notifyCaptureFailed(gestureId: gestureId, atMs: DictationClock.nowMs())
             }
-            activeSession = errorSession("No local speech model installed. Download one in Local models.")
+            activeSession = errorSession(
+                tinyASRSelected(models: installedModels, settings: appSettings)
+                    ? (tinyPackHint(resolved.spokenLanguage, mode: effectiveOutputMode(for: resolved), catalog: catalog?.models ?? [])
+                       ?? "Choose an installed TinyASR language or download Whisper in Local models.")
+                    : "No local speech model installed. Download one in Local models."
+            )
             isCaptureStarting = false
             isCaptureRecovering = false
             refreshIndicatorVisibility()

@@ -1403,13 +1403,294 @@
           "requiredStorageBytes": 750000000,
           "runtime": "parakeet",
           "statusNote": "Optional. Only for English, checked with synthetic voices. Choose it in Local models."
+        },
+        {
+          "allowedHosts": [
+            "huggingface.co",
+            "*.hf.co",
+            "*.huggingface.co"
+          ],
+          "architectures": [
+            "arm64"
+          ],
+          "description": "Arabic",
+          "displayName": "TinyASR · Arabic",
+          "downloadSizeBytes": 33225041,
+          "experimental": true,
+          "files": [
+            {
+              "installName": "ar.tzf.gz",
+              "name": "ar.tzf.gz",
+              "sha256": "ab77dcb6a17fd2b4b0d0ecf1534f6b1147ab28dbabcd6e5a4c4340bdd5eeb4e3",
+              "sizeBytes": 31288180,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/ar.tzf.gz"
+            },
+            {
+              "installName": "silero_vad.onnx.gz",
+              "name": "silero_vad.onnx.gz",
+              "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+              "sizeBytes": 1936861,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz"
+            }
+          ],
+          "id": "tinyasr-ar",
+          "isDefault": false,
+          "kind": "speech",
+          "languages": [
+            "ar"
+          ],
+          "license": {
+            "name": "Apache-2.0 + MIT",
+            "notice": "TinyASR by Telegram, Apache 2.0. Silero VAD by Silero Team, MIT.",
+            "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+          },
+          "minAppVersion": "0.1.0",
+          "modelVersion": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "platforms": [
+            "macos"
+          ],
+          "provenance": {
+            "publisher": "TelegramMessenger",
+            "sourceUrl": "https://huggingface.co/TelegramMessenger/TinyASR",
+            "upstream": "TinyASR INT4 and Silero VAD"
+          },
+          "recommendedRamBytes": 1000000000,
+          "requiredStorageBytes": 90000000,
+          "runtime": "tinyasr",
+          "statusNote": "Select a listed language for offline dictation."
+        },
+        {
+          "allowedHosts": [
+            "huggingface.co",
+            "*.hf.co",
+            "*.huggingface.co"
+          ],
+          "architectures": [
+            "arm64"
+          ],
+          "description": "Bengali",
+          "displayName": "TinyASR · Bengali",
+          "downloadSizeBytes": 37771243,
+          "experimental": true,
+          "files": [
+            {
+              "installName": "bn.tzf.gz",
+              "name": "bn.tzf.gz",
+              "sha256": "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791",
+              "sizeBytes": 35834382,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/bn.tzf.gz"
+            },
+            {
+              "installName": "silero_vad.onnx.gz",
+              "name": "silero_vad.onnx.gz",
+              "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+              "sizeBytes": 1936861,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz"
+            }
+          ],
+          "id": "tinyasr-bn",
+          "isDefault": false,
+          "kind": "speech",
+          "languages": [
+            "bn"
+          ],
+          "license": {
+            "name": "Apache-2.0 + MIT",
+            "notice": "TinyASR by Telegram, Apache 2.0. Silero VAD by Silero Team, MIT.",
+            "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+          },
+          "minAppVersion": "0.1.0",
+          "modelVersion": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "platforms": [
+            "macos"
+          ],
+          "provenance": {
+            "publisher": "TelegramMessenger",
+            "sourceUrl": "https://huggingface.co/TelegramMessenger/TinyASR",
+            "upstream": "TinyASR INT4 and Silero VAD"
+          },
+          "recommendedRamBytes": 1000000000,
+          "requiredStorageBytes": 90000000,
+          "runtime": "tinyasr",
+          "statusNote": "Select a listed language for offline dictation."
+        },
+        {
+          "allowedHosts": [
+            "huggingface.co",
+            "*.hf.co",
+            "*.huggingface.co"
+          ],
+          "architectures": [
+            "arm64"
+          ],
+          "description": "Gujarati, Punjabi",
+          "displayName": "TinyASR · Gujarati, Punjabi",
+          "downloadSizeBytes": 40227654,
+          "experimental": true,
+          "files": [
+            {
+              "installName": "gu-bn-pa-si-or-as.tzf.gz",
+              "name": "gu-bn-pa-si-or-as.tzf.gz",
+              "sha256": "5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d",
+              "sizeBytes": 38290793,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/gu-bn-pa-si-or-as.tzf.gz"
+            },
+            {
+              "installName": "silero_vad.onnx.gz",
+              "name": "silero_vad.onnx.gz",
+              "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+              "sizeBytes": 1936861,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz"
+            }
+          ],
+          "id": "tinyasr-gu-bn-pa-si-or-as",
+          "isDefault": false,
+          "kind": "speech",
+          "languages": [
+            "gu",
+            "pa"
+          ],
+          "license": {
+            "name": "Apache-2.0 + MIT",
+            "notice": "TinyASR by Telegram, Apache 2.0. Silero VAD by Silero Team, MIT.",
+            "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+          },
+          "minAppVersion": "0.1.0",
+          "modelVersion": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "platforms": [
+            "macos"
+          ],
+          "provenance": {
+            "publisher": "TelegramMessenger",
+            "sourceUrl": "https://huggingface.co/TelegramMessenger/TinyASR",
+            "upstream": "TinyASR INT4 and Silero VAD"
+          },
+          "recommendedRamBytes": 1000000000,
+          "requiredStorageBytes": 90000000,
+          "runtime": "tinyasr",
+          "statusNote": "Select a listed language for offline dictation."
+        },
+        {
+          "allowedHosts": [
+            "huggingface.co",
+            "*.hf.co",
+            "*.huggingface.co"
+          ],
+          "architectures": [
+            "arm64"
+          ],
+          "description": "Hindi, Marathi, Urdu",
+          "displayName": "TinyASR · Hindi, Marathi, Urdu",
+          "downloadSizeBytes": 33782443,
+          "experimental": true,
+          "files": [
+            {
+              "installName": "hi-mr-ur.tzf.gz",
+              "name": "hi-mr-ur.tzf.gz",
+              "sha256": "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed",
+              "sizeBytes": 31845582,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/hi-mr-ur.tzf.gz"
+            },
+            {
+              "installName": "silero_vad.onnx.gz",
+              "name": "silero_vad.onnx.gz",
+              "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+              "sizeBytes": 1936861,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz"
+            }
+          ],
+          "id": "tinyasr-hi-mr-ur",
+          "isDefault": false,
+          "kind": "speech",
+          "languages": [
+            "hi",
+            "mr",
+            "ur"
+          ],
+          "license": {
+            "name": "Apache-2.0 + MIT",
+            "notice": "TinyASR by Telegram, Apache 2.0. Silero VAD by Silero Team, MIT.",
+            "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+          },
+          "minAppVersion": "0.1.0",
+          "modelVersion": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "platforms": [
+            "macos"
+          ],
+          "provenance": {
+            "publisher": "TelegramMessenger",
+            "sourceUrl": "https://huggingface.co/TelegramMessenger/TinyASR",
+            "upstream": "TinyASR INT4 and Silero VAD"
+          },
+          "recommendedRamBytes": 1000000000,
+          "requiredStorageBytes": 90000000,
+          "runtime": "tinyasr",
+          "statusNote": "Select a listed language for offline dictation."
+        },
+        {
+          "allowedHosts": [
+            "huggingface.co",
+            "*.hf.co",
+            "*.huggingface.co"
+          ],
+          "architectures": [
+            "arm64"
+          ],
+          "description": "Tamil, Telugu, Kannada, Malayalam",
+          "displayName": "TinyASR · Tamil, Telugu, Kannada, Malayalam",
+          "downloadSizeBytes": 40686255,
+          "experimental": true,
+          "files": [
+            {
+              "installName": "ta-te-kn-ml.tzf.gz",
+              "name": "ta-te-kn-ml.tzf.gz",
+              "sha256": "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853",
+              "sizeBytes": 38749394,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/ta-te-kn-ml.tzf.gz"
+            },
+            {
+              "installName": "silero_vad.onnx.gz",
+              "name": "silero_vad.onnx.gz",
+              "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+              "sizeBytes": 1936861,
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz"
+            }
+          ],
+          "id": "tinyasr-ta-te-kn-ml",
+          "isDefault": false,
+          "kind": "speech",
+          "languages": [
+            "ta",
+            "te",
+            "kn",
+            "ml"
+          ],
+          "license": {
+            "name": "Apache-2.0 + MIT",
+            "notice": "TinyASR by Telegram, Apache 2.0. Silero VAD by Silero Team, MIT.",
+            "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+          },
+          "minAppVersion": "0.1.0",
+          "modelVersion": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "platforms": [
+            "macos"
+          ],
+          "provenance": {
+            "publisher": "TelegramMessenger",
+            "sourceUrl": "https://huggingface.co/TelegramMessenger/TinyASR",
+            "upstream": "TinyASR INT4 and Silero VAD"
+          },
+          "recommendedRamBytes": 1000000000,
+          "requiredStorageBytes": 90000000,
+          "runtime": "tinyasr",
+          "statusNote": "Select a listed language for offline dictation."
         }
       ],
       "schemaVersion": 1,
-      "sequence": 5
+      "sequence": 6
     },
     "keyId": "afterquill-2026",
-    "payloadSha256": "b01abd63745229735b8220e91495a4266a9cd9c85a358dc3e40a42fa31b53872"
+    "payloadSha256": "14e947fb4e5fe46cb75a0ec89f09870082bf561be9a5bebd725a4e6dbedce966"
   },
   "installed": [
     {
@@ -1427,7 +1708,7 @@
       "installedAtUnix": 1798046700,
       "kind": "speech",
       "licenseName": "CC-BY-4.0",
-      "manifestSequence": 5,
+      "manifestSequence": 6,
       "modelVersion": "parakeet-tdt-0.6b-v3-q8_0",
       "runtime": "parakeet",
       "source": "curated",

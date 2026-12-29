@@ -245,10 +245,31 @@ pub fn is_parakeet(model: &InstalledModel) -> bool {
     model.kind == ModelKind::Speech && model.runtime == PARAKEET_RUNTIME
 }
 
+pub fn is_tiny_asr(model: &InstalledModel) -> bool {
+    model.kind == ModelKind::Speech && model.runtime == "tinyasr"
+}
+
+// Only catalogued packs are eligible. A pack's other languages may have different
+// writing rules, so use the explicit catalog list rather than parsing its name.
+fn tiny_asr_model(paths: &HewnPaths, language: SpokenLanguage) -> Option<InstalledModel> {
+    let catalog = crate::catalog::embedded_catalog().ok()?;
+    let entry = catalog.catalog.models.iter().find(|entry| {
+        entry.runtime == "tinyasr" && entry.languages.iter().any(|code| code == language.code())
+    })?;
+    list_installed(paths).into_iter().find(|m| {
+        is_tiny_asr(m) && m.id == entry.id && m.source == ModelSource::Curated
+            && m.files.iter().map(|f| &f.blob_sha256).eq(entry.files.iter().map(|f| &f.sha256))
+            && model_files_present(paths, m)
+    })
+}
+
 /// The Parakeet model to dictate with: when the user chose it, or when there is no Whisper model.
 /// All dictation is in English then. Keep in step with parakeetInUse in Models.swift.
 pub fn parakeet_in_use(paths: &HewnPaths, settings: &AppSettings) -> Option<InstalledModel> {
     let mut models = list_installed(paths);
+    if settings.use_tiny_asr && !settings.use_parakeet && models.iter().any(is_tiny_asr) {
+        return None;
+    }
     // A damaged model must not hide a healthy one.
     models.sort_by_key(|m| !model_files_present(paths, m));
     select_parakeet(&models, settings.use_parakeet)
@@ -261,13 +282,27 @@ fn select_parakeet(models: &[InstalledModel], use_parakeet: bool) -> Option<Inst
     models.iter().find(|m| is_parakeet(m)).cloned()
 }
 
-/// Parakeet writes only English. Every other request gets a Whisper model.
+/// Explicit transcription can use a local pack. Auto and translation stay on Whisper.
 pub fn dictation_model(
     paths: &HewnPaths,
     settings: &AppSettings,
     language: SpokenLanguage,
     task: SpeechTask,
 ) -> Option<InstalledModel> {
+    if cfg!(target_os = "macos") && settings.use_tiny_asr && !settings.use_parakeet && task == SpeechTask::Transcribe {
+        // English can still use Parakeet without locking every app to English.
+        if language == SpokenLanguage::En {
+            let models = list_installed(paths);
+            if models.iter().any(is_tiny_asr) {
+                if let Some(model) = models.into_iter().find(|m| is_parakeet(m) && model_files_present(paths, m)) {
+                    return Some(model);
+                }
+            }
+        }
+        if let Some(pack) = tiny_asr_model(paths, language) {
+            return Some(pack);
+        }
+    }
     let english = language == SpokenLanguage::En && task == SpeechTask::Transcribe;
     english
         .then(|| parakeet_in_use(paths, settings))
@@ -284,7 +319,10 @@ pub fn dictation_preferences(
 ) -> ResolvedPreferences {
     // Snapshot once at shortcut press. Rendering and Review never reread settings.
     let parakeet = parakeet_in_use(paths, settings).is_some();
-    resolved.remove_hesitations = if parakeet {
+    let english_fallback = settings.use_tiny_asr && resolved.spoken_language == SpokenLanguage::En
+        && list_installed(paths).iter().any(is_tiny_asr)
+        && list_installed(paths).iter().any(|m| is_parakeet(m) && model_files_present(paths, m));
+    resolved.remove_hesitations = if parakeet || english_fallback {
         settings.remove_parakeet_hesitations
     } else {
         settings.remove_hesitations
@@ -358,7 +396,7 @@ fn select_speech_model(models: &[InstalledModel], language: SpokenLanguage, task
 /// becomes active only when there is no other speech model. If only user imports exist, the earliest-installed import stays
 /// active so importing another file does not change which model dictation uses.
 pub fn select_active_model(models: &[InstalledModel], kind: ModelKind) -> Option<InstalledModel> {
-    let models: Vec<&InstalledModel> = models.iter().filter(|m| m.kind == kind && !is_parakeet(m)).collect();
+    let models: Vec<&InstalledModel> = models.iter().filter(|m| m.kind == kind && !is_parakeet(m) && !is_tiny_asr(m)).collect();
     let mut curated: Vec<&InstalledModel> =
         models.iter().copied().filter(|m| m.source == ModelSource::Curated).collect();
     if models.iter().any(|m| !is_large_speech_model(m)) {

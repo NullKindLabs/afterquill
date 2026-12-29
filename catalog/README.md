@@ -14,7 +14,7 @@
 ```
 
 - Signature is Ed25519 over the compact canonical JSON of `payload` (object keys sorted because `serde_json::Map` uses `BTreeMap` by default). Whitespace in the file does not matter.
-- `crates/hewn-runtime/src/catalog.rs` embeds the trusted key id and hex public key. Unknown key ids, bad signatures, unsupported schema versions, duplicate ids, invalid SHA-256 values, missing https/allowlisted hosts, size mismatches, runtimes other than `whisper-cli`, `llama-cli` and `parakeet` (speech only), rewrite context below 2,048, translation context below 4,096, or language packs other than exactly en/es/fr/hi/kn are rejected.
+- `crates/hewn-runtime/src/catalog.rs` embeds the trusted key id and hex public key. Unknown key ids, bad signatures, unsupported schema versions, duplicate ids, invalid SHA-256 values, missing https/allowlisted hosts, size mismatches, runtimes other than `whisper-cli`, `llama-cli`, `parakeet` and `tinyasr` (speech only), rewrite context below 2,048, translation context below 4,096, or language packs other than exactly en/es/fr/hi/kn are rejected.
 - The signing key is `afterquill-2026`. It replaced `hewn-dev-2026` on 25 December 2026. A maintainer holds the secret key file (mode 0600) outside the repository, with a backup. It is never in CI, in the repository or in the app. If it is lost, generate a new pair, embed the new public key and change the key id in the same commit. Each app version trusts only the catalog it was built with, so a new key does not affect installed apps.
 
 ### Add the entries that wait for a signature
@@ -28,6 +28,10 @@ scripts/sign-catalog.sh /path/outside/the/repository/signing-key.json
 The command adds the entries, increases `sequence` by 1, signs the catalog, checks the signature against the embedded public key and deletes the unsigned files. If a step fails, it puts all files back. Then commit `catalog/` and build the app again, because the catalog is embedded at compile time.
 
 Parakeet runs only in the speech helper (runtime `parakeet`), on macOS, Windows and Linux, and only for English.
+
+TinyASR packs target Apple silicon macOS. Each entry lists explicit language codes and two files in order, a compressed TZF model and the shared Silero VAD. Model selection checks both hashes against the current catalog. Updating either file requires users to update the pack before it can be selected again.
+
+For an offline integration check, set `TINYASR_HELPER` to the absolute path of the built macOS helper and `TINYASR_FIXTURES` to a directory containing the compressed blobs named by SHA-256 and a 16 kHz mono PCM16 WAV per language (for example, `hi.wav`). Run `cargo test -p hewn-runtime tiny_asr_offline_smoke -- --ignored --nocapture`. This uses a temporary store and disables Whisper fallback.
 
 ### Change an entry that is already signed
 

@@ -15,7 +15,7 @@ use hewn_core::SpokenLanguage;
 use serde::Serialize;
 
 use crate::models::{
-    active_model_for, is_large_speech_model, is_parakeet, speech_model_for, standard_speech_model, supports_english_translation,
+    active_model_for, is_large_speech_model, is_parakeet, is_tiny_asr, speech_model_for, standard_speech_model, supports_english_translation,
     InstalledModel,
 };
 use crate::paths::HewnPaths;
@@ -87,6 +87,7 @@ impl DictationOutput {
 pub fn speech_path(task: SpeechTask, model_id: &str, text_translated: bool) -> SpeechPath {
     let large_model = model_id == crate::models::LARGE_SPEECH_MODEL_ID;
     match task {
+        SpeechTask::Transcribe if model_id.starts_with("tinyasr-") => SpeechPath::TinyAsr,
         SpeechTask::Transcribe => SpeechPath::Transcribed { large_model },
         SpeechTask::TranslateToEnglish if text_translated => SpeechPath::TextTranslated,
         SpeechTask::TranslateToEnglish => SpeechPath::WhisperTranslated { large_model },
@@ -133,12 +134,12 @@ pub fn transcribe_dictation(
             heard.review = heard.review.or(Some(FELL_BACK));
             heard
         }
-        // Whisper is as good in English, only slower.
-        Err(error) if is_parakeet(&model) && worth_retrying(&error) => {
+        // A helper-only engine can retry on an installed Whisper model.
+        Err(error) if (is_parakeet(&model) || is_tiny_asr(&model)) && worth_retrying(&error) => {
             let whisper = workers.whisper_cli.as_ref().and_then(|_| speech_model_for(workers.paths, language, task));
             let Some(whisper) = whisper else { return Err(error) };
             let mut heard = speech.transcribe(&whisper, language, language, task)?;
-            // Shows in the local latency diagnostics that Parakeet did not do this one.
+            // Shows in the local latency diagnostics that the selected engine failed.
             heard.output.timings.fallback_from_helper = true;
             heard
         }
@@ -267,7 +268,7 @@ impl<'a> Speech<'a> {
         task: SpeechTask,
     ) -> Result<Heard, WorkerError> {
         let mut review = None;
-        if self.needs_windows(spoken, task) {
+        if !is_tiny_asr(model) && self.needs_windows(spoken, task) {
             let recording = self.recording.as_ref().expect("needs_windows checked it");
             match write_windows(recording, recording.windows()) {
                 Ok(windows) => return self.transcribe_windows(recording, windows, model, spoken, task),
@@ -386,7 +387,7 @@ impl<'a> Speech<'a> {
         let model_path = model
             .primary_path(workers.paths)
             .map_err(|e| WorkerError::NotAvailable(e.to_string()))?;
-        if is_parakeet(model) {
+        if is_parakeet(model) || is_tiny_asr(model) {
             // whisper-cli cannot read this model.
             let (helper, manager) =
                 workers.helper.as_ref().ok_or_else(|| WorkerError::NotAvailable(HELPER_BIN.into()))?;
@@ -600,6 +601,85 @@ mod tests {
             download_size_bytes: 5,
             source_url: None,
         }
+    }
+
+    #[test]
+    fn tiny_asr_routes_only_installed_languages_and_falls_back_without_a_helper() {
+        use crate::models::{build_curated_record, dictation_model};
+        use hewn_core::prefs::AppSettings;
+        let fake = Fake::new("tiny-routing", &BOTH, 2, "echo words");
+        let catalog = crate::catalog::embedded_catalog().unwrap().catalog;
+        let settings = AppSettings { use_tiny_asr: true, ..Default::default() };
+        let select = |lang, task| dictation_model(&fake.paths, &settings, lang, task).unwrap();
+        let task = SpeechTask::Transcribe;
+        assert!(!is_tiny_asr(&select(SpokenLanguage::Hi, task)));
+        for pack in catalog.models.iter().filter(|m| m.runtime == "tinyasr") {
+            let hashes: Vec<_> = pack.files.iter().map(|f| f.sha256.clone()).collect();
+            let model = build_curated_record(pack, &hashes, catalog.sequence).unwrap();
+            for f in &model.files {
+                std::fs::File::create(fake.paths.blob_path(&f.blob_sha256)).unwrap().set_len(f.size_bytes).unwrap();
+            }
+            std::fs::write(fake.paths.installed_record_path(&model.id).unwrap(), serde_json::to_vec(&model).unwrap()).unwrap();
+            for code in &pack.languages {
+                let lang = SpokenLanguage::from_bcp47(code).unwrap();
+                assert_eq!(select(lang, task).id, pack.id);
+                assert!(!is_tiny_asr(&select(lang, SpeechTask::TranslateToEnglish)));
+            }
+        }
+        assert!(!is_tiny_asr(&select(SpokenLanguage::Auto, task)));
+        assert!(!is_tiny_asr(&select(SpokenLanguage::En, task)));
+        let mut english = installed("parakeet");
+        english.runtime = hewn_core::packs::PARAKEET_RUNTIME.into();
+        std::fs::write(fake.paths.blob_path("parakeet"), b"model").unwrap();
+        std::fs::write(fake.paths.installed_record_path("parakeet").unwrap(), serde_json::to_vec(&english).unwrap()).unwrap();
+        assert!(is_parakeet(&select(SpokenLanguage::En, task)));
+        let hi = SpokenLanguage::Hi;
+        assert!(!is_tiny_asr(&dictation_model(&fake.paths, &AppSettings::default(), hi, task).unwrap()));
+        let pack = select(hi, task);
+        assert!(is_tiny_asr(&pack));
+        assert_eq!(speech_path(task, &pack.id, false), SpeechPath::TinyAsr);
+        let output = transcribe_dictation(&fake.workers(), pack.clone(), &fake.wav(), hi, task).unwrap();
+        assert!(output.timings.fallback_from_helper);
+        assert_eq!(output.model_id, LARGE_SPEECH_MODEL_ID);
+        std::fs::remove_file(fake.paths.blob_path(&pack.files[1].blob_sha256)).unwrap();
+        assert!(!is_tiny_asr(&select(hi, task)));
+    }
+
+    #[test]
+    #[ignore = "needs a built macOS helper and verified TinyASR blobs plus language-code WAVs"]
+    fn tiny_asr_offline_smoke() {
+        use crate::models::{build_curated_record, dictation_model, record_installed};
+        use hewn_core::prefs::AppSettings;
+        let fake = Fake::new("tiny-smoke", &[], 2, "exit 1");
+        let root = PathBuf::from(std::env::var_os("TINYASR_FIXTURES").unwrap());
+        let helper = PathBuf::from(std::env::var_os("TINYASR_HELPER").unwrap());
+        let catalog = crate::catalog::embedded_catalog().unwrap().catalog;
+        let manager = WarmSpeechManager::with_temp_dir(Duration::from_secs(60), fake.paths.tmp_dir());
+        let mut workers = fake.workers();
+        workers.helper = Some((helper, &manager));
+        workers.whisper_cli = None;
+        let settings = AppSettings { use_tiny_asr: true, ..Default::default() };
+        for pack in catalog.models.iter().filter(|m| m.runtime == "tinyasr") {
+            let hashes: Vec<_> = pack.files.iter().map(|f| f.sha256.clone()).collect();
+            for sha in &hashes {
+                std::fs::copy(root.join(sha), fake.paths.blob_path(sha)).unwrap();
+            }
+            let model = build_curated_record(pack, &hashes, catalog.sequence).unwrap();
+            record_installed(&fake.paths, model).unwrap();
+            for code in &pack.languages {
+                let lang = SpokenLanguage::from_bcp47(code).unwrap();
+                std::fs::copy(root.join(format!("{code}.wav")), fake.wav()).unwrap();
+                for _ in 0..2 {
+                    let task = SpeechTask::Transcribe;
+                    let model = dictation_model(&fake.paths, &settings, lang, task).unwrap();
+                    let output = transcribe_dictation(&workers, model, &fake.wav(), lang, task).unwrap();
+                    assert_eq!(output.model_id, pack.id);
+                    assert!(!output.text.trim().is_empty(), "{code}");
+                    eprintln!("{code}: {} ms, {} characters", output.elapsed_ms, output.text.chars().count());
+                }
+            }
+        }
+        manager.release();
     }
 
     const BOTH: [&str; 2] = [ENGLISH_TRANSLATION_MODEL_ID, LARGE_SPEECH_MODEL_ID];

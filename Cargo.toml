@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/hewn-core", "crates/hewn-runtime", "crates/hewn-cli", "crates/hewn-ffi"]
-exclude = ["apps/desktop/src-tauri"]
+exclude = ["apps/desktop/src-tauri", "target/worker-build"]
 resolver = "2"
 
 [workspace.package]

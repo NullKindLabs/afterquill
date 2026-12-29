@@ -91,6 +91,8 @@ let defaultSpeechModelId = "whisper-small-q5_1"
 let largeSpeechModelId = "whisper-large-v3-q5_0"
 /// Runtime of speech models that write only English.
 let parakeetRuntime = "parakeet"
+/// Runtime of small speech packs that each write only their listed languages.
+let tinyASRRuntime = "tinyasr"
 
 /// What to expect from one language with the installed models, and the model that would help.
 struct LanguageGuidance: Equatable, Sendable {
@@ -388,6 +390,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var latencyDiagnostics: Bool = false
     /// Dictate with an installed Parakeet model instead of Whisper. It writes only English.
     var useParakeet: Bool = false
+    /// Prefer installed TinyASR packs for the languages they list. `useParakeet` wins over it.
+    var useTinyAsr: Bool = false
     /// On System default, record from another real microphone when the default is Bluetooth.
     /// A Bluetooth microphone that the user pinned, or that is the only one, is still used.
     var avoidBluetoothMicrophone: Bool = true
@@ -435,6 +439,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmHelperIdleSecs: Int? = nil,
         latencyDiagnostics: Bool = false,
         useParakeet: Bool = false,
+        useTinyAsr: Bool = false,
         avoidBluetoothMicrophone: Bool = true,
         removeHesitations: Bool = false,
         hesitationWords: [String] = []
@@ -452,6 +457,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.warmHelperIdleSecs = warmHelperIdleSecs
         self.latencyDiagnostics = latencyDiagnostics
         self.useParakeet = useParakeet
+        self.useTinyAsr = useTinyAsr
         self.avoidBluetoothMicrophone = avoidBluetoothMicrophone
         self.removeHesitations = removeHesitations
         self.hesitationWords = hesitationWords
@@ -459,7 +465,7 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, theme, onboardingComplete, rewriteEnabled, saveHistory, shortcut, accent, historyRetention
-        case copyDictationToClipboard, warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet
+        case copyDictationToClipboard, warmSpeechHelper, warmHelperIdleSecs, latencyDiagnostics, useParakeet, useTinyAsr
         case avoidBluetoothMicrophone, removeHesitations, removeParakeetHesitations, hesitationWords
     }
 
@@ -487,6 +493,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         warmHelperIdleSecs = try container.decodeIfPresent(Int.self, forKey: .warmHelperIdleSecs)
         latencyDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .latencyDiagnostics) ?? false
         useParakeet = try container.decodeIfPresent(Bool.self, forKey: .useParakeet) ?? false
+        useTinyAsr = try container.decodeIfPresent(Bool.self, forKey: .useTinyAsr) ?? false
         removeParakeetHesitations = try container.decodeIfPresent(Bool.self, forKey: .removeParakeetHesitations) ?? true
         removeHesitations = try container.decodeIfPresent(Bool.self, forKey: .removeHesitations) ?? false
         hesitationWords = try container.decodeIfPresent([String].self, forKey: .hesitationWords) ?? []
@@ -537,6 +544,7 @@ struct HistoryStateResponse: Codable, Equatable, Sendable {
 struct WorkerStatus: Codable, Equatable, Sendable {
     var whisperCliPath: String?
     var llamaCliPath: String?
+    var speechHelperAvailable: Bool? = nil
     var whisperAvailable: Bool
     var llamaAvailable: Bool
 }
@@ -572,6 +580,8 @@ struct ModelEntry: Codable, Equatable, Identifiable, Sendable {
     var isDefault: Bool?
     var contextTokens: Int?
     var files: [ModelFileInfo]?
+    /// Language codes that the model can write.
+    var languages: [String]?
 
     var licenseName: String { license.name }
 }
@@ -615,12 +625,14 @@ struct InstalledModel: Codable, Equatable, Identifiable, Sendable {
     var sourceUrl: String?
 
     var isParakeet: Bool { kind == "speech" && runtime == parakeetRuntime }
+    var isTinyASR: Bool { kind == "speech" && runtime == tinyASRRuntime }
+    var isWhisper: Bool { kind == "speech" && !isParakeet && !isTinyASR }
 }
 
 /// The Whisper model for most languages. Same order as the backend: the default model, then an
 /// import. The large model is an addition for some languages, so it comes last.
 func whisperModel(in models: [InstalledModel]) -> InstalledModel? {
-    let speech = models.filter { $0.kind == "speech" && !$0.isParakeet }
+    let speech = models.filter(\.isWhisper)
     return speech.first { $0.id == defaultSpeechModelId }
         ?? speech.first { $0.id != largeSpeechModelId }
         ?? speech.first
@@ -629,11 +641,57 @@ func whisperModel(in models: [InstalledModel]) -> InstalledModel? {
 /// The Parakeet model to dictate with: when the user chose it, or when there is no Whisper model.
 /// All dictation is in English then. Keep in step with parakeet_in_use in models.rs.
 func parakeetInUse(models: [InstalledModel], settings: AppSettings) -> InstalledModel? {
+    if tinyASRSelected(models: models, settings: settings) { return nil }
     guard settings.useParakeet || whisperModel(in: models) == nil else { return nil }
     return models.first { $0.isParakeet }
 }
 
+/// Whether the user chose TinyASR and has a pack. Other languages, Auto and translation still use Whisper.
+func tinyASRSelected(models: [InstalledModel], settings: AppSettings) -> Bool {
+    settings.useTinyAsr && !settings.useParakeet && models.contains { $0.isTinyASR }
+}
+
+/// The installed pack for a language. The signed catalog, not the pack name, says what it writes.
+/// Keep in step with tiny_asr_model in models.rs.
+func tinyASRModel(for language: SpokenLanguage, models: [InstalledModel], catalog: [ModelEntry]) -> InstalledModel? {
+    guard let entry = catalog.first(where: {
+        $0.runtime == tinyASRRuntime && $0.languages?.contains(language.rawValue) == true
+    }) else { return nil }
+    return models.first {
+        $0.isTinyASR && $0.id == entry.id
+            && $0.files.map { Optional($0.blobSha256) } == (entry.files ?? []).map(\.sha256)
+    }
+}
+
+/// The TinyASR pack that dictation uses, or `nil` when another engine must do it.
+func tinyASRInUse(
+    models: [InstalledModel],
+    catalog: [ModelEntry],
+    settings: AppSettings,
+    language: SpokenLanguage,
+    task: SpeechTask
+) -> InstalledModel? {
+    guard task == .transcribe, tinyASRSelected(models: models, settings: settings) else { return nil }
+    return tinyASRModel(for: language, models: models, catalog: catalog)
+}
+
+/// Parakeet can cover English without locking the language picker in TinyASR mode.
+func englishParakeet(models: [InstalledModel], settings: AppSettings, language: SpokenLanguage, task: SpeechTask) -> InstalledModel? {
+    if language == .en && task == .transcribe && tinyASRSelected(models: models, settings: settings) {
+        return models.first { $0.isParakeet }
+    }
+    return parakeetInUse(models: models, settings: settings)
+}
+
+func tinyPackHint(_ language: SpokenLanguage, mode: OutputMode, catalog: [ModelEntry]) -> String? {
+    guard mode != .translateToEnglish, catalog.contains(where: {
+        $0.runtime == tinyASRRuntime && $0.languages?.contains(language.rawValue) == true
+    }) else { return nil }
+    return "Download or update the TinyASR pack for \(language.displayName) in Local models."
+}
+
 enum SpeechEngine: Equatable, Sendable {
+    case tinyASR
     case parakeet
     case whisper
 }
@@ -645,13 +703,33 @@ struct SpeechModelStatus: Equatable, Sendable {
     var large: InstalledModel?
     var importedWhisper: InstalledModel?
     var activeWhisperId: String?
+    /// The pack in use, when `engine` is `.tinyASR`.
+    var tinyASR: InstalledModel?
+    /// The language or output that TinyASR writes now.
+    var tinyASRLanguage: String?
+    /// The user chose TinyASR, also when it cannot write the current language or output.
+    var tinyASRSelected = false
+    var missingPackHint: String? = nil
 
     var hasWhisper: Bool { small != nil || large != nil || importedWhisper != nil }
 
     var summary: String {
+        if tinyASRSelected, let hint = missingPackHint {
+            return (engine == .whisper ? "Dictating with **Whisper**. " : "") + hint
+        }
+        if tinyASRSelected && engine == .parakeet {
+            return "Dictating with **Parakeet** for English. TinyASR stays on for installed languages."
+        }
+        if tinyASRSelected && engine == .whisper {
+            return "Dictating with **Whisper**. TinyASR does not support this language or output."
+        }
         switch engine {
         case nil:
-            return "Download a speech model to start dictating."
+            return tinyASRSelected
+                ? "TinyASR does not support this language or output. Choose another language or download Whisper."
+                : "Download a speech model to start dictating."
+        case .tinyASR:
+            return "Dictating with **TinyASR**" + (tinyASRLanguage.map { ", in \($0)." } ?? ".")
         case .parakeet:
             return "Dictating with **Parakeet**, in English only."
         case .whisper:
@@ -675,28 +753,37 @@ struct SpeechModelStatus: Equatable, Sendable {
     }
 }
 
-/// Mirror `select_speech_model` in models.rs so the UI shows the model that answers first.
+/// Mirror `dictation_model` and `select_speech_model` in models.rs so the UI shows the model that answers first.
 func speechModelStatus(
     models: [InstalledModel],
+    catalog: [ModelEntry] = [],
     settings: AppSettings,
     preferences: GlobalPreferences
 ) -> SpeechModelStatus {
     let speech = models.filter { $0.kind == "speech" }
     let parakeet = speech.first { $0.isParakeet }
-    let small = speech.first { $0.id == defaultSpeechModelId && !$0.isParakeet }
-    let large = speech.first { $0.id == largeSpeechModelId && !$0.isParakeet }
+    let small = speech.first { $0.id == defaultSpeechModelId && $0.isWhisper }
+    let large = speech.first { $0.id == largeSpeechModelId && $0.isWhisper }
     let importedWhisper = speech.first {
-        !$0.isParakeet && $0.id != defaultSpeechModelId && $0.id != largeSpeechModelId
+        $0.isWhisper && $0.id != defaultSpeechModelId && $0.id != largeSpeechModelId
     }
+
+    let mode = effectiveOutputMode(for: preferences)
+    let task: SpeechTask = mode == .translateToEnglish ? .translateToEnglish : .transcribe
+    let tinyASR = tinyASRInUse(
+        models: models, catalog: catalog, settings: settings, language: preferences.spokenLanguage, task: task
+    )
 
     let engine: SpeechEngine?
     let activeWhisperId: String?
-    if parakeetInUse(models: models, settings: settings) != nil {
+    if tinyASR != nil {
+        engine = .tinyASR
+        activeWhisperId = nil
+    } else if englishParakeet(models: models, settings: settings, language: preferences.spokenLanguage, task: task) != nil {
         engine = .parakeet
         activeWhisperId = nil
     } else if let activeWhisper = whisperModel(in: models) {
         engine = .whisper
-        let task: SpeechTask = effectiveOutputMode(for: preferences) == .translateToEnglish ? .translateToEnglish : .transcribe
         let supportsTranslation = activeWhisper.id == defaultSpeechModelId || activeWhisper.id == largeSpeechModelId
         let cannotTranslate = task == .translateToEnglish && !supportsTranslation
         if let large, preferences.spokenLanguage.prefersLargeSpeechModel || cannotTranslate {
@@ -715,7 +802,11 @@ func speechModelStatus(
         small: small,
         large: large,
         importedWhisper: importedWhisper,
-        activeWhisperId: activeWhisperId
+        activeWhisperId: activeWhisperId,
+        tinyASR: tinyASR,
+        tinyASRLanguage: tinyASR == nil ? nil : (mode == .hinglish ? mode.displayName : preferences.spokenLanguage.displayName),
+        tinyASRSelected: tinyASRSelected(models: models, settings: settings),
+        missingPackHint: tinyASR == nil ? tinyPackHint(preferences.spokenLanguage, mode: mode, catalog: catalog) : nil
     )
 }
 
@@ -741,6 +832,27 @@ func useParakeetAfterInstall(
         return false
     }
     return nil
+}
+
+/// The settings to save after a download or import. Only a request may change the engine in use,
+/// so a new pack does not bring back an old choice of TinyASR.
+func speechSettingsAfterInstall(
+    before: [InstalledModel],
+    after: [InstalledModel],
+    settings: AppSettings,
+    thenUseParakeet: Bool = false
+) -> AppSettings {
+    var next = settings
+    if let useParakeet = useParakeetAfterInstall(
+        before: before, after: after, settings: settings, thenUseParakeet: thenUseParakeet
+    ) {
+        next.useParakeet = useParakeet
+    }
+    let replacesOtherEngine = before.contains { $0.kind == "speech" }
+        && !tinyASRSelected(models: before, settings: settings)
+        && tinyASRSelected(models: after, settings: next)
+    if next.useParakeet || replacesOtherEngine { next.useTinyAsr = false }
+    return next
 }
 
 struct BootstrapPayload: Codable, Sendable {
@@ -997,6 +1109,11 @@ extension GlobalPreferences {
         let mode = effectiveOutputMode(for: next)
         guard !language.availableOutputModes.contains(mode) else { return next }
         return applyingOutputModeToggle(next, toggle: mode == .hinglish ? .hinglish : .translate, isOn: false)
+    }
+
+    /// TinyASR only writes down speech, so translation goes off. Hinglish stays on for Hindi.
+    func selectingTinyASR(_ language: SpokenLanguage) -> Self {
+        applyingOutputModeToggle(selectingLanguage(language), toggle: .translate, isOn: false)
     }
 }
 

@@ -346,7 +346,13 @@ struct DictationView: View {
         guard state.speechModelInstalled != nil else { return "Choose a model" }
         let spoken = state.activePreferences.spokenLanguage.displayName
         switch effectiveOutputMode(for: state.activePreferences) {
-        case .plain: return state.isEnglishOnly ? "Parakeet · English" : "Whisper · \(spoken)"
+        case .plain:
+            switch state.speechStatus.engine {
+            case .tinyASR: return "TinyASR · \(spoken)"
+            case .parakeet: return "Parakeet · English"
+            case .whisper: return "Whisper · \(spoken)"
+            case nil: return "Choose a model"
+            }
         case .translateToEnglish: return "\(spoken) → English"
         case .hinglish: return "\(spoken) → Hinglish"
         }
@@ -439,16 +445,33 @@ struct DictationView: View {
 
     @ViewBuilder private var speechControls: some View {
         let status = state.speechStatus
-        if status.parakeet != nil && status.hasWhisper {
+        let packs = state.installedModels.filter { $0.isTinyASR }
+        if [status.parakeet != nil, status.hasWhisper, !packs.isEmpty].filter({ $0 }).count > 1 {
             HStack(spacing: 10) {
-                choice("bolt", "Parakeet", "Fast English", selected: state.isEnglishOnly) { state.selectParakeet(true) }
-                choice("globe", "Whisper", "Many languages", selected: !state.isEnglishOnly) { state.selectParakeet(false) }
+                if !packs.isEmpty {
+                    choice("waveform", "TinyASR", "Fast dictation", selected: status.tinyASRSelected) {
+                        let language = state.preferences.spokenLanguage
+                        if tinyASRModel(for: language, models: packs, catalog: state.catalog?.models ?? []) != nil {
+                            state.selectTinyASR(language)
+                        } else {
+                            openModels()
+                        }
+                    }
+                }
+                if status.parakeet != nil {
+                    choice("bolt", "Parakeet", "Fast English", selected: state.isEnglishOnly) { state.selectParakeet(true) }
+                }
+                if status.hasWhisper {
+                    choice("globe", "Whisper", "Many languages", selected: status.engine == .whisper && !status.tinyASRSelected) {
+                        state.selectParakeet(false)
+                    }
+                }
             }
             .disabled(isRecording || isWriting || state.isBusyModelOp)
         }
-        if !state.isEnglishOnly && state.speechModelInstalled != nil {
+        if !state.isEnglishOnly && (state.speechModelInstalled != nil || status.tinyASRSelected) {
             LanguagePicker(label: "You speak", selection: spokenLanguage, choices: SpokenLanguage.allCases) {
-                $0.pickerLabel(withLargeModel: state.hasLargeSpeechModel)
+                $0.pickerLabel(withLargeModel: state.hasLargeSpeechModel && !state.usesTinyASR($0))
             }
         }
         HStack {
@@ -484,7 +507,7 @@ struct DictationView: View {
         rewritesRow
     }
 
-    /// One of two mutually exclusive options, shown side by side.
+    /// One of the mutually exclusive options, shown side by side.
     private func choice(
         _ symbol: String, _ title: String, _ caption: String,
         selected: Bool, action: @escaping () -> Void

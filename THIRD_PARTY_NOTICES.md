@@ -6,6 +6,7 @@ Afterquill's own source is MIT-licensed (NullKind Labs). The preview bundles or 
 
 | Component | Use | License | Source |
 | --- | --- | --- | --- |
+| TinyASR (commit `c2e03f26`) | Static Rust speech recognizer in the macOS helper | Apache-2.0 | https://github.com/dkaraush/tinyasr |
 | whisper.cpp v1.9.6 (`whisper-cli`, commit `96ec4d98…`) | Static speech recognition worker bundled in `Contents/Resources/worker` (embedded Metal library, Accelerate, no Homebrew dylibs/backends) | MIT | https://github.com/ggml-org/whisper.cpp |
 | `hewn-whisper-helper` prototype (same pinned whisper.cpp source) | Warm speech helper, on by default; same static libs/decode settings. Both whisper workers are built with a small local change that avoids encoding the audio twice when the language is detected (`scripts/worker-helper/reuse-detected-encoding.cmake`) | MIT | https://github.com/ggml-org/whisper.cpp |
 | llama.cpp b12977 (`llama-completion`, commit `1579b025…`, CPU-only) | Static optional rewrite and translation worker bundled in `Contents/Resources/resources/worker` | MIT | https://github.com/ggml-org/llama.cpp |
@@ -25,6 +26,7 @@ The worker bundle includes `LICENSES.txt` next to the two static binaries and li
 
 | Component | Use | License | Provenance |
 | --- | --- | --- | --- |
+| TinyASR INT4 language packs and shared Silero VAD | Optional offline transcription on Apple silicon Macs | Apache-2.0 (Telegram) and MIT (Silero Team) | https://huggingface.co/TelegramMessenger/TinyASR and https://github.com/snakers4/silero-vad |
 | Whisper Small multilingual weights, q5_1 ggml (`ggml-small-q5_1.bin`) | Speech recognition for 22 languages | MIT (OpenAI Whisper weights; conversion by whisper.cpp) | https://huggingface.co/ggerganov/whisper.cpp |
 | Whisper Large v3 multilingual weights, q5_0 ggml (`ggml-large-v3-q5_0.bin`) | Optional speech recognition for Kannada, Hindi, Tamil and the Beta languages | MIT (OpenAI Whisper weights; conversion by whisper.cpp) | https://huggingface.co/ggerganov/whisper.cpp |
 | Parakeet TDT 0.6B v3 weights, q8_0 ggml (`ggml-parakeet-tdt-0.6b-v3-q8_0.bin`) | Optional speech recognition for English | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (model: NVIDIA; converted to ggml and quantized by ggml-org) | https://huggingface.co/ggml-org/parakeet-GGUF |
