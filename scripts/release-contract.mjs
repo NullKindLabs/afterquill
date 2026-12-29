@@ -9,6 +9,19 @@ export const CHECKSUM_FILE = "SHA256SUMS.txt";
 /** Optional signed update metadata generated only in the trusted tag publish job. */
 export const UPDATE_METADATA_FILES = ["appcast.xml", "latest.json"];
 
+/**
+ * Optional keyless Sigstore cosign bundles emitted in the tag publish job for Linux & Windows
+ * installers. These prove CI provenance and tamper-evidence (not Windows Authenticode).
+ */
+export function sigstoreBundleFiles(version) {
+  const v = String(version).replace(/^v/, "");
+  return [
+    `Afterquill_${v}_amd64.AppImage.sigstore.json`,
+    `Afterquill_${v}_amd64.deb.sigstore.json`,
+    `Afterquill_${v}_x64-setup.exe.sigstore.json`,
+  ];
+}
+
 /** Alpha asset families per PLAN.md. Stable gates (universal macOS, installer EXE, etc.) are separate. */
 export function expectedAssets(version) {
   const v = String(version).replace(/^v/, "");
@@ -65,16 +78,32 @@ export function updateMetadataFilesInDir(dir) {
   return UPDATE_METADATA_FILES.filter((file) => existsSync(join(dir, file)));
 }
 
+export function sigstoreBundleFilesInDir(dir, version) {
+  if (!existsSync(dir)) return [];
+  return sigstoreBundleFiles(version).filter((file) => {
+    const path = join(dir, file);
+    return existsSync(path) && statSync(path).isFile();
+  });
+}
+
 export async function verifyReleaseDir(dir, version) {
   const errors = [];
   const assets = [];
   const metadata = [];
+  const sigstoreBundles = [];
   const expected = expectedAssets(version);
   const expectedNames = new Set(expected.map((a) => a.file));
   const metadataNames = new Set(UPDATE_METADATA_FILES);
-  const allowedNames = new Set([...expectedNames, ...metadataNames]);
+  const bundleNames = new Set(sigstoreBundleFiles(version));
+  const allowedNames = new Set([...expectedNames, ...metadataNames, ...bundleNames]);
   if (!existsSync(dir)) {
-    return { ok: false, errors: [`release directory does not exist: ${dir}`], assets: [], metadata: [] };
+    return {
+      ok: false,
+      errors: [`release directory does not exist: ${dir}`],
+      assets: [],
+      metadata: [],
+      sigstoreBundles: [],
+    };
   }
   const present = readdirSync(dir);
   const checksumPath = join(dir, CHECKSUM_FILE);
@@ -128,10 +157,34 @@ export async function verifyReleaseDir(dir, version) {
     }
     metadata.push({ file, size, sha256: digest });
   }
+  for (const file of bundleNames) {
+    const path = join(dir, file);
+    if (!existsSync(path)) {
+      if (checksums.has(file)) errors.push(`missing listed Sigstore bundle: ${file}`);
+      continue;
+    }
+    const stats = statSync(path);
+    if (!stats.isFile()) {
+      errors.push(`Sigstore bundle is not a regular file: ${file}`);
+      continue;
+    }
+    const size = stats.size;
+    if (size <= 0) {
+      errors.push(`Sigstore bundle is empty: ${file}`);
+      continue;
+    }
+    const digest = await sha256File(path);
+    if (!checksums.has(file)) {
+      errors.push(`Sigstore bundle is not listed in ${CHECKSUM_FILE}: ${file}`);
+    } else if (checksums.get(file) !== digest) {
+      errors.push(`checksum mismatch for ${file}: ${CHECKSUM_FILE} has ${checksums.get(file)}, actual ${digest}`);
+    }
+    sigstoreBundles.push({ file, size, sha256: digest });
+  }
   for (const file of present) {
     if (file !== CHECKSUM_FILE && !allowedNames.has(file)) {
       errors.push(`unexpected asset in release directory: ${file}`);
     }
   }
-  return { ok: errors.length === 0, errors, assets, metadata };
+  return { ok: errors.length === 0, errors, assets, metadata, sigstoreBundles };
 }

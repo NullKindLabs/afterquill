@@ -1,9 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildChecksumFile, expectedAssets, parseChecksums, verifyReleaseDir } from "./release-contract.mjs";
+import { fileURLToPath } from "node:url";
+import {
+  buildChecksumFile,
+  expectedAssets,
+  parseChecksums,
+  sigstoreBundleFiles,
+  verifyReleaseDir,
+} from "./release-contract.mjs";
 
 function fixtureRelease() {
   const dir = mkdtempSync(join(tmpdir(), "hewn-release-test-"));
@@ -37,6 +45,7 @@ test("valid aggregate directory passes with matching SHA256SUMS.txt", async () =
     const result = await verifyReleaseDir(dir, version);
     assert.equal(result.ok, true, result.errors.join("\n"));
     assert.equal(result.assets.length, 5);
+    assert.deepEqual(result.sigstoreBundles, []);
     const parsed = parseChecksums(sums);
     assert.equal(parsed.errors.length, 0);
     assert.equal(parsed.entries.size, 5);
@@ -114,4 +123,107 @@ test("release workflow never replaces published assets", () => {
   const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   assert.doesNotMatch(workflow, /gh release (?:upload|edit|delete)|--clobber/);
   assert.match(workflow, /gh release create "\$TAG" release\/\* --verify-tag/);
+});
+
+test("optional Sigstore bundles are accepted only for allowed installer names and verified via checksums", async () => {
+  const { dir, version, assets } = fixtureRelease();
+  const assetFiles = assets.map((a) => a.file);
+  try {
+    const bundles = sigstoreBundleFiles(version);
+    assert.deepEqual(bundles, [
+      `Afterquill_${version}_amd64.AppImage.sigstore.json`,
+      `Afterquill_${version}_amd64.deb.sigstore.json`,
+      `Afterquill_${version}_x64-setup.exe.sigstore.json`,
+    ]);
+    const writeBundles = () => {
+      for (const bundle of bundles) {
+        writeFileSync(join(dir, bundle), `{"bundle":"${bundle}"}\n`);
+      }
+    };
+    writeBundles();
+    const allFiles = [...assetFiles, ...bundles];
+    writeFileSync(join(dir, "SHA256SUMS.txt"), await buildChecksumFile(dir, allFiles));
+
+    const ok = await verifyReleaseDir(dir, version);
+    assert.equal(ok.ok, true, ok.errors.join("\n"));
+    assert.deepEqual(ok.sigstoreBundles.map((b) => b.file), bundles);
+
+    // Tampered bundle and stray .sigstore.json must both fail.
+    writeFileSync(join(dir, bundles[0]), '{"tampered":true}\n');
+    writeFileSync(join(dir, "stray.sigstore.json"), '{"stray":true}\n');
+    const bad = await verifyReleaseDir(dir, version);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.errors.some((e) => e.includes("checksum mismatch") && e.includes(bundles[0])));
+    assert.ok(bad.errors.some((e) => e.includes("unexpected asset") && e.includes("stray.sigstore.json")));
+    rmSync(join(dir, "stray.sigstore.json"));
+
+    // An allowed bundle name for the wrong version is still a stray asset.
+    const wrongVersionBundle = "Afterquill_0.0.0_x64-setup.exe.sigstore.json";
+    writeFileSync(join(dir, wrongVersionBundle), '{"wrong":true}\n');
+    const wrongVersion = await verifyReleaseDir(dir, version);
+    assert.equal(wrongVersion.ok, false);
+    assert.ok(wrongVersion.errors.some((e) => e.includes("unexpected asset") && e.includes(wrongVersionBundle)));
+    rmSync(join(dir, wrongVersionBundle));
+
+    // Empty bundle must fail even if checksums match.
+    writeBundles();
+    writeFileSync(join(dir, bundles[1]), "");
+    writeFileSync(join(dir, "SHA256SUMS.txt"), await buildChecksumFile(dir, allFiles));
+    const empty = await verifyReleaseDir(dir, version);
+    assert.equal(empty.ok, false);
+    assert.ok(empty.errors.some((e) => e.includes("Sigstore bundle is empty") && e.includes(bundles[1])));
+
+    // Unlisted bundle must fail even when its filename is allowed.
+    writeBundles();
+    writeFileSync(
+      join(dir, "SHA256SUMS.txt"),
+      await buildChecksumFile(dir, [...assetFiles, bundles[0], bundles[2]]),
+    );
+    const unlisted = await verifyReleaseDir(dir, version);
+    assert.equal(unlisted.ok, false);
+    assert.ok(unlisted.errors.some((e) => e.includes("Sigstore bundle is not listed") && e.includes(bundles[1])));
+
+    // A listed bundle that is missing must fail.
+    writeFileSync(join(dir, "SHA256SUMS.txt"), await buildChecksumFile(dir, [...assetFiles, ...bundles]));
+    rmSync(join(dir, bundles[2]));
+    const missing = await verifyReleaseDir(dir, version);
+    assert.equal(missing.ok, false);
+    assert.ok(missing.errors.some((e) => e.includes("missing listed Sigstore bundle") && e.includes(bundles[2])));
+
+    // A directory with an allowed bundle name must fail rather than being hashed or ignored.
+    mkdirSync(join(dir, bundles[2]));
+    const dirBundle = await verifyReleaseDir(dir, version);
+    assert.equal(dirBundle.ok, false);
+    assert.ok(dirBundle.errors.some((e) => e.includes("not a regular file") && e.includes(bundles[2])));
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("verify-release CLI writes and verifies checksums that include present Sigstore bundles", () => {
+  const { dir, version, assets } = fixtureRelease();
+  const script = fileURLToPath(new URL("./verify-release.mjs", import.meta.url));
+  try {
+    const bundles = sigstoreBundleFiles(version);
+    for (const bundle of bundles) {
+      writeFileSync(join(dir, bundle), `{"bundle":"${bundle}"}\n`);
+    }
+    const write = spawnSync(
+      process.execPath,
+      [script, "--dir", dir, "--version", version, "--write-checksums"],
+      { encoding: "utf8" },
+    );
+    assert.equal(write.status, 0, write.stderr);
+    const sums = readFileSync(join(dir, "SHA256SUMS.txt"), "utf8");
+    for (const file of [...assets.map((a) => a.file), ...bundles]) {
+      assert.ok(sums.includes(`  ${file}\n`), `missing checksum line for ${file}`);
+    }
+    const verify = spawnSync(process.execPath, [script, "--dir", dir, "--version", version], {
+      encoding: "utf8",
+    });
+    assert.equal(verify.status, 0, verify.stderr);
+    assert.match(verify.stdout, /Sigstore bundles verified: 3 bundle file\(s\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

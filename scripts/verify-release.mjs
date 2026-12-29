@@ -3,7 +3,13 @@
 // against the expected alpha asset list and SHA256SUMS.txt.
 import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { buildChecksumFile, expectedAssets, updateMetadataFilesInDir, verifyReleaseDir } from "./release-contract.mjs";
+import {
+  buildChecksumFile,
+  expectedAssets,
+  sigstoreBundleFilesInDir,
+  updateMetadataFilesInDir,
+  verifyReleaseDir,
+} from "./release-contract.mjs";
 
 function arg(name) {
   const idx = process.argv.indexOf(`--${name}`);
@@ -18,7 +24,11 @@ if (process.argv.includes("--write-checksums")) {
     console.error("--write-checksums requires --version");
     process.exit(2);
   }
-  const files = [...expectedAssets(version).map((a) => a.file), ...updateMetadataFilesInDir(dir)];
+  const files = [
+    ...expectedAssets(version).map((a) => a.file),
+    ...updateMetadataFilesInDir(dir),
+    ...sigstoreBundleFilesInDir(dir, version),
+  ];
   writeFileSync(join(dir, "SHA256SUMS.txt"), await buildChecksumFile(dir, files));
   console.log(`Wrote ${join(dir, "SHA256SUMS.txt")}`);
   process.exit(0);
@@ -35,7 +45,7 @@ if (!result.ok) {
   for (const e of result.errors) console.error(`  - ${e}`);
   process.exit(1);
 }
-console.log(`Release directory verified: ${result.assets.length} expected assets + ${"SHA256SUMS.txt"}`);
+console.log(`Release directory verified: ${result.assets.length} expected assets + SHA256SUMS.txt`);
 for (const a of result.assets) {
   console.log(`  ${a.file}  ${a.size} bytes  sha256=${a.sha256}`);
 }
@@ -43,5 +53,11 @@ if (result.metadata.length > 0) {
   console.log(`Update metadata verified: ${result.metadata.length} signed metadata file(s)`);
   for (const m of result.metadata) {
     console.log(`  ${m.file}  ${m.size} bytes  sha256=${m.sha256}`);
+  }
+}
+if (result.sigstoreBundles.length > 0) {
+  console.log(`Sigstore bundles verified: ${result.sigstoreBundles.length} bundle file(s)`);
+  for (const b of result.sigstoreBundles) {
+    console.log(`  ${b.file}  ${b.size} bytes  sha256=${b.sha256}`);
   }
 }

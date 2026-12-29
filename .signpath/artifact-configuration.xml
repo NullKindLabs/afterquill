@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath Foundation artifact configuration for Afterquill Windows x64 releases.
+
+  The GitHub Actions artifact uploaded by the build-windows job is a ZIP archive containing
+  exactly one file at its root: Afterquill_<version>_x64-setup.exe. During onboarding, upload
+  a real sample artifact in the SignPath UI to confirm the archive layout before enabling the
+  signing job.
+
+  Scope / third-party workers:
+  This configuration signs only the outer NSIS installer PE. It intentionally does NOT list
+  the bundled worker executables (whisper-cli.exe, llama-completion.exe, hewn-whisper-helper.exe).
+  Those workers are built from pinned upstream whisper.cpp/llama.cpp sources (plus the local
+  hewn-whisper-helper change). Do NOT add them for SignPath Foundation signing without explicit
+  confirmation from SignPath that they are eligible.
+
+  NSIS is treated as a single PE file: SignPath signs the installer container and does not
+  recursively sign embedded files such as afterquill.exe or the bundled workers. To also sign
+  afterquill.exe inside the installer, split build-windows into
+  build-app -> sign-app -> bundle-nsis -> sign-installer after SignPath onboarding confirms
+  the artifact layout and worker scope.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="Afterquill_*_x64-setup.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

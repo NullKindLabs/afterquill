@@ -204,6 +204,8 @@ jobs:
     name: Windows x64 (Tauri NSIS setup.exe)
     needs: meta
     runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload-windows.outputs.artifact-id }}
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
@@ -266,22 +268,106 @@ jobs:
           Get-ChildItem dist-release
 
       - name: Upload Windows release artifacts
+        id: upload-windows
         uses: actions/upload-artifact@v4
         with:
           name: windows-x64-assets
           path: dist-release/Afterquill_${{ needs.meta.outputs.version }}_x64-setup.exe
           if-no-files-found: error
 
+  sign-windows:
+    name: Sign Windows installer (SignPath Foundation, optional)
+    needs: [meta, build-windows]
+    if: ${{ needs.meta.outputs.publish == 'true' }}
+    # Use ubuntu-latest when SignPath is not configured so tag pushes fail closed on partial
+    # config without spending a Windows runner; switch to windows-latest only when enabled.
+    runs-on: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && 'windows-latest' || 'ubuntu-latest' }}
+    # SignPath authenticates with its own API token; no OIDC permission is granted here.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      signed: ${{ steps.check.outputs.enabled }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Validate SignPath configuration
+        id: check
+        shell: bash
+        env:
+          HAS_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+          HAS_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG != '' }}
+          HAS_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+          HAS_ARTIFACT_CFG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG != '' }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ "$HAS_ORG" = "true" ] || missing+=("vars.SIGNPATH_ORGANIZATION_ID")
+          [ "$HAS_PROJECT" = "true" ] || missing+=("vars.SIGNPATH_PROJECT_SLUG")
+          [ "$HAS_POLICY" = "true" ] || missing+=("vars.SIGNPATH_SIGNING_POLICY_SLUG")
+          [ "$HAS_ARTIFACT_CFG" = "true" ] || missing+=("vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG")
+          [ "$HAS_TOKEN" = "true" ] || missing+=("secrets.SIGNPATH_API_TOKEN")
+          if [ "${#missing[@]}" -eq 5 ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SignPath Foundation is not configured; Windows NSIS installer will remain Authenticode-unsigned."
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Partial SignPath configuration detected. Missing: ${missing[*]}"
+            exit 1
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+
+      - name: Submit NSIS installer to SignPath Foundation
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-windows
+
+      - name: Verify Windows Authenticode signature
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        shell: pwsh
+        env:
+          EXPECTED_SUBJECT: ${{ vars.SIGNPATH_EXPECTED_SIGNER_SUBJECT }}
+        run: |
+          ./scripts/verify-windows-signing.ps1 `
+            -Path "signed-windows/Afterquill_$($env:VERSION)_x64-setup.exe" `
+            -ExpectedSubject "$env:EXPECTED_SUBJECT"
+
+      - name: Upload signed Windows installer
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-signed
+          path: signed-windows/Afterquill_${{ needs.meta.outputs.version }}_x64-setup.exe
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [meta, build-macos, build-linux, build-windows]
+    needs: [meta, build-macos, build-linux, build-windows, sign-windows]
     if: ${{ needs.meta.outputs.publish == 'true' }}
     # Sparkle's sign_update is macOS-only, so use ubuntu-latest unless Sparkle
     # metadata is configured. Release secrets are exposed only to the tag-only
     # signing step below, never to build or PR jobs.
     runs-on: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY != '' && 'macos-26' || 'ubuntu-latest' }}
+    # contents: write publishes the release; id-token/attestations are for keyless
+    # Sigstore blob signing and GitHub build provenance attestations only.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       TAG: ${{ needs.meta.outputs.tag }}
@@ -326,7 +412,15 @@ jobs:
           name: linux-amd64-assets
           path: staging/linux
 
+      - name: Download signed Windows artifacts
+        if: ${{ needs.sign-windows.outputs.signed == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-signed
+          path: staging/windows
+
       - name: Download Windows artifacts
+        if: ${{ needs.sign-windows.outputs.signed != 'true' }}
         uses: actions/download-artifact@v4
         with:
           name: windows-x64-assets
@@ -366,10 +460,11 @@ jobs:
           - Recording startup still runs on the main thread if you leave a Bluetooth microphone selected as the capture device.
           - Please re-check Bluetooth headphone capture and the macOS 27 \`IconServices\` fault fix on macOS 27.0.1.
 
-          ### Install notes (unsigned preview)
+          ### Install and verification notes
           - **macOS:** ad-hoc signed; right-click **Afterquill.app → Open** if Gatekeeper prompts.
-          - **Windows:** unsigned NSIS per-user installer (\`Afterquill_${VERSION}_x64-setup.exe\`).
-          - **Linux:** \`Afterquill_${VERSION}_amd64.AppImage\` or \`Afterquill_${VERSION}_amd64.deb\`. \`bubblewrap\` is required for isolated local inference (declared in \`.deb\` Depends; install it from your distro package manager when using AppImage). Recommended clipboard packages: \`wl-clipboard\` (Wayland) or \`xclip\` (X11).
+          - **Windows:** NSIS per-user installer (\`Afterquill_${VERSION}_x64-setup.exe\`). Includes a keyless Sigstore bundle (\`.sigstore.json\`) and GitHub build provenance attestation; Authenticode signing activates once SignPath Foundation onboarding is configured.
+          - **Linux:** \`Afterquill_${VERSION}_amd64.AppImage\` or \`Afterquill_${VERSION}_amd64.deb\`, each with a keyless Sigstore bundle (\`.sigstore.json\`) and GitHub build provenance attestation. \`bubblewrap\` is required for isolated local inference (declared in \`.deb\` Depends; install it from your distro package manager when using AppImage). Recommended clipboard packages: \`wl-clipboard\` (Wayland) or \`xclip\` (X11).
+          - See \`docs/CODE_SIGNING.md\` for verification commands.
           - Model weights are **not** bundled in installers; download them in-app from **Setup → Local models**.
           EOF
 
@@ -384,6 +479,28 @@ jobs:
           TAURI_CLI: ${{ github.workspace }}/node_modules/.bin/tauri
         run: node scripts/generate-update-metadata.mjs --dir release --version "$VERSION" --tag "$TAG" --notes-file notes-body.md
 
+      - name: Install Cosign (keyless Sigstore signing)
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign and verify Linux and Windows installers (Sigstore keyless)
+        shell: bash
+        run: |
+          set -euo pipefail
+          identity_re="^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/release\\.yml@refs/tags/v"
+          for file in \
+            "Afterquill_${VERSION}_amd64.AppImage" \
+            "Afterquill_${VERSION}_amd64.deb" \
+            "Afterquill_${VERSION}_x64-setup.exe"; do
+            cosign sign-blob --yes \
+              --bundle "release/${file}.sigstore.json" \
+              "release/${file}"
+            cosign verify-blob \
+              --bundle "release/${file}.sigstore.json" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              --certificate-identity-regexp "$identity_re" \
+              "release/${file}"
+          done
+
       - name: Write and verify SHA256SUMS.txt
         run: |
           set -euo pipefail
@@ -396,6 +513,11 @@ jobs:
           AFTERQUILL_SPARKLE_PUBLIC_KEY: ${{ vars.AFTERQUILL_SPARKLE_PUBLIC_KEY }}
           AFTERQUILL_TAURI_PUBLIC_KEY: ${{ vars.AFTERQUILL_TAURI_PUBLIC_KEY }}
         run: node scripts/verify-update-metadata.mjs --dir release --version "$VERSION" --tag "$TAG"
+
+      - name: Attest release artifacts (GitHub Build Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release/*'
 
       - name: Create GitHub Release once per tag
         shell: bash

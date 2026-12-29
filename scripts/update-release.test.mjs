@@ -640,7 +640,8 @@ test("release workflow keeps keys out of build jobs and injects public vars at p
   };
   const macos = section("  build-macos:", "  build-linux:");
   const linux = section("  build-linux:", "  build-windows:");
-  const windows = section("  build-windows:", "  publish:");
+  const windows = section("  build-windows:", "  sign-windows:");
+  const signWindows = section("  sign-windows:", "  publish:");
   const publish = section("  publish:");
 
   assert.match(macos, /AFTERQUILL_SPARKLE_PUBLIC_KEY: \$\{\{ vars\.AFTERQUILL_SPARKLE_PUBLIC_KEY \}\}/);
@@ -699,12 +700,112 @@ test("release workflow keeps keys out of build jobs and injects public vars at p
     "metadata verification must follow checksum verification",
   );
   assert.ok(!publish.includes("set -x"));
+  assert.ok(windows.includes("id: upload-windows"));
+  assert.ok(windows.includes("artifact-id: ${{ steps.upload-windows.outputs.artifact-id }}"));
+  // SignPath Windows signing is tag-only, fails closed on partial config, and never gets updater keys.
+  assert.ok(signWindows.includes("if: ${{ needs.meta.outputs.publish == 'true' }}"));
+  assert.ok(signWindows.includes("signpath/github-action-submit-signing-request@v1"));
+  assert.ok(signWindows.includes("scripts/verify-windows-signing.ps1"));
+  assert.ok(!signWindows.includes("secrets.AFTERQUILL_"), "sign-windows must not receive updater secrets");
+  assert.doesNotMatch(signWindows, /id-token:\s*write/, "sign-windows must not request an OIDC token");
+  assert.match(signWindows, /permissions:\n\s+contents: read\n\s+actions: read/);
+  assert.ok(signWindows.includes("enabled=false"));
+  assert.ok(signWindows.includes("enabled=true"));
+  assert.ok(signWindows.includes("signed: ${{ steps.check.outputs.enabled }}"));
+  for (const input of [
+    "api-token: ${{ secrets.SIGNPATH_API_TOKEN }}",
+    "organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}",
+    "project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}",
+    "signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}",
+    "artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}",
+    "github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}",
+    "wait-for-completion: true",
+    "wait-for-completion-timeout-in-seconds: 1800",
+    "output-artifact-directory: signed-windows",
+  ]) {
+    assert.ok(signWindows.includes(input), `sign-windows missing SignPath input: ${input}`);
+  }
+  assert.equal((workflow.match(/\$\{\{\s*secrets\.SIGNPATH_API_TOKEN\b/g) ?? []).length, 2);
+  assert.ok(
+    ![macos, linux, windows, publish].join("\n").includes("SIGNPATH"),
+    "SignPath settings must be scoped to sign-windows",
+  );
+  assert.ok(
+    signWindows.indexOf("Validate SignPath configuration") < signWindows.indexOf("signpath/github-action-submit-signing-request"),
+    "SignPath config validation must run before submission",
+  );
+  assert.ok(
+    signWindows.indexOf("signpath/github-action-submit-signing-request") < signWindows.indexOf("scripts/verify-windows-signing.ps1"),
+    "signature verification must follow SignPath submission",
+  );
+  // Publish consumes the signed installer only when sign-windows produced one.
+  assert.ok(publish.includes("needs: [meta, build-macos, build-linux, build-windows, sign-windows]"));
+  assert.ok(publish.includes("if: ${{ needs.sign-windows.outputs.signed == 'true' }}"));
+  assert.ok(publish.includes("if: ${{ needs.sign-windows.outputs.signed != 'true' }}"));
+  assert.ok(publish.includes("name: windows-x64-signed"));
+  assert.ok(publish.includes("name: windows-x64-assets"));
+  // Keyless Sigstore & GitHub build provenance permissions are scoped strictly to publish.
+  assert.match(publish, /id-token: write/);
+  assert.match(publish, /attestations: write/);
+  assert.ok(publish.includes("sigstore/cosign-installer@v3"));
+  assert.ok(publish.includes("cosign sign-blob"));
+  assert.ok(publish.includes("cosign verify-blob"));
+  assert.ok(publish.includes("https://token.actions.githubusercontent.com"));
+  assert.ok(publish.includes("--certificate-identity-regexp"));
+  assert.ok(publish.includes("actions/attest-build-provenance@v2"));
+  assert.ok(publish.includes("subject-path: 'release/*'"));
+  assert.ok(
+    publish.indexOf("Generate signed update metadata") < publish.indexOf("Sign and verify Linux and Windows installers"),
+    "Sigstore signing must run after metadata generation",
+  );
+  assert.ok(
+    publish.indexOf("Sign and verify Linux and Windows installers") < publish.indexOf("--write-checksums"),
+    "Sigstore bundles must exist before checksums are written",
+  );
+  assert.ok(
+    publish.indexOf("cosign verify-blob") < publish.indexOf("--write-checksums"),
+    "Sigstore bundles must be verified before checksums are written",
+  );
+  assert.ok(
+    publish.indexOf("--write-checksums") < publish.indexOf("actions/attest-build-provenance@v2"),
+    "build provenance attestations must cover final verified checksums and artifacts",
+  );
+  assert.ok(
+    publish.indexOf("node scripts/verify-update-metadata.mjs") < publish.indexOf("actions/attest-build-provenance@v2"),
+    "build provenance attestations must follow update metadata verification",
+  );
+  assert.ok(
+    publish.indexOf("actions/attest-build-provenance@v2") < publish.indexOf("gh release create"),
+    "build provenance attestations must run before publishing",
+  );
   // No secret values or literal key material are embedded in the workflow.
   const withoutDigests = workflow.replace(/[ \t]+#.*$/gm, "").replace(/\b[0-9a-f]{64}\b/g, "");
   assert.ok(!/\b[A-Za-z0-9+/]{40,}={0,2}\b/.test(withoutDigests));
   assert.equal((workflow.match(/secrets\.AFTERQUILL_SPARKLE_PRIVATE_KEY/g) ?? []).length, 1);
   assert.equal((workflow.match(/secrets\.AFTERQUILL_TAURI_PRIVATE_KEY(?!_PASSWORD)/g) ?? []).length, 1);
   assert.equal((workflow.match(/secrets\.AFTERQUILL_TAURI_PRIVATE_KEY_PASSWORD/g) ?? []).length, 1);
+});
+
+test("Windows signing verification script validates status, signer subject, and timestamp", () => {
+  const script = readFileSync(join(REPO_ROOT, "scripts/verify-windows-signing.ps1"), "utf8");
+  assert.match(script, /Get-AuthenticodeSignature/);
+  assert.match(script, /Status -ne "Valid"/);
+  assert.match(script, /SignerCertificate/);
+  assert.match(script, /ExpectedSubject/);
+  assert.match(script, /TimeStamperCertificate/);
+  assert.match(script, /exit 1/);
+});
+
+test("SignPath artifact configuration only targets the outer NSIS installer", () => {
+  const xml = readFileSync(join(REPO_ROOT, ".signpath/artifact-configuration.xml"), "utf8");
+  const withoutComments = xml.replace(/<!--[\s\S]*?-->/g, "");
+  assert.match(withoutComments, /<artifact-configuration xmlns="http:\/\/signpath\.io\/artifact-configuration\/v1">/);
+  assert.match(withoutComments, /<zip-file>/);
+  assert.match(withoutComments, /<pe-file path="Afterquill_\*_x64-setup\.exe">/);
+  assert.match(withoutComments, /<authenticode-sign\/>/);
+  for (const worker of ["whisper-cli.exe", "llama-completion.exe", "hewn-whisper-helper.exe"]) {
+    assert.ok(!withoutComments.includes(worker), `SignPath config must not target bundled worker ${worker}`);
+  }
 });
 
 test("workflow verifies metadata without exposing secrets to the build steps", () => {
