@@ -1,15 +1,25 @@
 #!/usr/bin/env node
 // Local release-contract check. Not a publish tool; it only verifies a directory of built assets
 // against the expected alpha asset list and SHA256SUMS.txt.
-import { writeFileSync } from "node:fs";
+import { lstatSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  CHECKSUM_FILE,
   buildChecksumFile,
   expectedAssets,
   sigstoreBundleFilesInDir,
   updateMetadataFilesInDir,
   verifyReleaseDir,
 } from "./release-contract.mjs";
+
+function lstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
 
 function arg(name) {
   const idx = process.argv.indexOf(`--${name}`);
@@ -24,13 +34,19 @@ if (process.argv.includes("--write-checksums")) {
     console.error("--write-checksums requires --version");
     process.exit(2);
   }
+  const checksumPath = join(dir, CHECKSUM_FILE);
+  const existing = lstatOrNull(checksumPath);
+  if (existing && !existing.isFile()) {
+    console.error(`Refusing to write ${CHECKSUM_FILE}: destination is not a regular file`);
+    process.exit(1);
+  }
   const files = [
     ...expectedAssets(version).map((a) => a.file),
     ...updateMetadataFilesInDir(dir),
     ...sigstoreBundleFilesInDir(dir, version),
   ];
-  writeFileSync(join(dir, "SHA256SUMS.txt"), await buildChecksumFile(dir, files));
-  console.log(`Wrote ${join(dir, "SHA256SUMS.txt")}`);
+  writeFileSync(checksumPath, await buildChecksumFile(dir, files));
+  console.log(`Wrote ${checksumPath}`);
   process.exit(0);
 }
 

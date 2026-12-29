@@ -283,3 +283,39 @@ test("verifyReleaseDir rejects valid-target and dangling symlinks for assets, me
     rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test("verify-release --write-checksums rejects symlink inputs and symlink destination", { skip: process.platform === "win32" }, async () => {
+  const { dir, version, assets } = fixtureRelease();
+  const outside = mkdtempSync(join(tmpdir(), "hewn-outside-write-"));
+  const outsideFile = join(outside, "external.bin");
+  const sentinel = "outside sentinel bytes";
+  writeFileSync(outsideFile, sentinel);
+  const script = fileURLToPath(new URL("./verify-release.mjs", import.meta.url));
+  try {
+    // Refuse to overwrite a symlink SHA256SUMS.txt.
+    symlinkSync(outsideFile, join(dir, "SHA256SUMS.txt"));
+    const destLink = spawnSync(
+      process.execPath,
+      [script, "--dir", dir, "--version", version, "--write-checksums"],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(destLink.status, 0);
+    assert.match(destLink.stderr, /not a regular file/);
+    assert.equal(readFileSync(outsideFile, "utf8"), sentinel);
+
+    // Refuse to hash a symlink expected asset.
+    rmSync(join(dir, "SHA256SUMS.txt"));
+    rmSync(join(dir, assets[0].file));
+    symlinkSync(outsideFile, join(dir, assets[0].file));
+    const inputLink = spawnSync(
+      process.execPath,
+      [script, "--dir", dir, "--version", version, "--write-checksums"],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(inputLink.status, 0);
+    assert.match(inputLink.stderr, /not a regular file/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

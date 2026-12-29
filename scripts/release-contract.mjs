@@ -66,9 +66,21 @@ export function parseChecksums(text) {
 
 /** Render a SHA256SUMS.txt compatible with `sha256sum -c` / `shasum -a 256 -c`. */
 export async function buildChecksumFile(dir, files) {
+  const dirStats = lstatOrNull(dir);
+  if (!dirStats || !dirStats.isDirectory()) {
+    throw new Error(`release directory does not exist: ${dir}`);
+  }
   const lines = [];
   for (const file of [...files].sort()) {
-    lines.push(`${await sha256File(join(dir, file))}  ${file}`);
+    const path = join(dir, file);
+    const stats = lstatOrNull(path);
+    if (!stats) {
+      throw new Error(`missing checksum input: ${file}`);
+    }
+    if (!stats.isFile()) {
+      throw new Error(`checksum input is not a regular file: ${file}`);
+    }
+    lines.push(`${await sha256File(path)}  ${file}`);
   }
   return `${lines.join("\n")}\n`;
 }

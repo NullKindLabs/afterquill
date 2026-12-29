@@ -168,19 +168,26 @@ jobs:
             Set-Content -Path $unsigned -Value "not signed" -NoNewline
 
             foreach ($case in @(
-              @{ name = "missing"; args = @("-Path", $missing) },
-              @{ name = "empty"; args = @("-Path", $empty) },
-              @{ name = "unsigned"; args = @("-Path", $unsigned) },
-              @{ name = "directory"; args = @("-Path", $tmp) },
-              @{ name = "whitespace-subject"; args = @("-Path", $unsigned, "-ExpectedSubject", "   ") }
+              @{ name = "missing"; params = @{ Path = $missing }; expect = "Missing artifact" },
+              @{ name = "empty"; params = @{ Path = $empty }; expect = "Empty artifact" },
+              @{ name = "unsigned"; params = @{ Path = $unsigned }; expect = "Invalid Authenticode signature" },
+              @{ name = "directory"; params = @{ Path = $tmp }; expect = "found a directory" },
+              @{ name = "whitespace-subject"; params = @{ Path = $unsigned; ExpectedSubject = "   " }; expect = "whitespace-only" }
             )) {
-              $a = $case.args
-              & ./scripts/verify-windows-signing.ps1 @a
-              if ($LASTEXITCODE -eq 0) { throw "Expected verify-windows-signing.ps1 to fail for $($case.name)" }
+              $params = $case.params
+              $output = (& ./scripts/verify-windows-signing.ps1 @params 2>&1 | Out-String)
+              if ($LASTEXITCODE -eq 0) {
+                throw "Expected verify-windows-signing.ps1 to fail for $($case.name)"
+              }
+              if ($output -notlike "*$($case.expect)*") {
+                throw "Unexpected diagnostic for $($case.name): expected '$($case.expect)', got: $output"
+              }
             }
           } finally {
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
+          # Clear $LASTEXITCODE from the final expected verifier failure above.
+          exit 0
 
       - name: Cache static Windows worker binaries
         id: worker-cache
