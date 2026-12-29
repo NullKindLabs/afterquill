@@ -6,7 +6,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-v0.1.0--beta.1-89EFDA?style=flat-square&labelColor=0E171F)](https://github.com/NullKindLabs/afterquill/releases/tag/v0.1.0-beta.1)
+[![Version](https://img.shields.io/badge/version-v0.1.0--beta.2-89EFDA?style=flat-square&labelColor=0E171F)](https://github.com/NullKindLabs/afterquill/releases/tag/v0.1.0-beta.2)
 [![Platforms](https://img.shields.io/badge/macOS%20·%20Windows%20·%20Linux-Native%20%2B%20Tauri-B4FBE3?style=flat-square&labelColor=0E171F)](#install)
 [![Privacy](https://img.shields.io/badge/offline-zero%20telemetry-41C5B6?style=flat-square&labelColor=0E171F)](#privacy-boundary)
 [![Languages](https://img.shields.io/badge/languages-22%20%2B%20Hinglish%2FKanglish-90DCD9?style=flat-square&labelColor=0E171F)](#languages--optional-models)
@@ -94,15 +94,15 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 
 > **Unsigned preview notice:** Beta releases are ad-hoc signed (not Developer ID notarized yet). Model weights are **never** bundled in installers — download them explicitly inside **Setup › Local models** from the Ed25519-signed catalog.
 
-| Platform | Package (`v0.1.0-beta.1`) | Notes |
+| Platform | Package (`v0.1.0-beta.2`) | Notes |
 | --- | --- | --- |
-| **macOS** (Apple silicon) | `Afterquill_0.1.0-beta.1_aarch64.dmg` / `.app.zip` | Native SwiftUI + AppKit · macOS 13+ |
-| **Windows** (x64) | `Afterquill_0.1.0-beta.1_x64-setup.exe` | Unsigned NSIS per-user installer · Tauri 2 + React |
-| **Linux** (amd64) | `Afterquill_0.1.0-beta.1_amd64.deb` / `.AppImage` | Requires `bubblewrap` (`.deb` `Depends`); `wl-clipboard` or `xclip` recommended |
+| **macOS** (Apple silicon) | `Afterquill_0.1.0-beta.2_aarch64.dmg` / `.app.zip` | Native SwiftUI + AppKit · macOS 13+ |
+| **Windows** (x64) | `Afterquill_0.1.0-beta.2_x64-setup.exe` | Unsigned NSIS per-user installer · Tauri 2 + React |
+| **Linux** (amd64) | `Afterquill_0.1.0-beta.2_amd64.deb` / `.AppImage` | Requires `bubblewrap` (`.deb` `Depends`); `wl-clipboard` or `xclip` recommended |
 
 ### First-run on macOS
 
-1. Download **`Afterquill_0.1.0-beta.1_aarch64.dmg`** (and `SHA256SUMS.txt`) from [Releases](https://github.com/NullKindLabs/afterquill/releases).
+1. Download **`Afterquill_0.1.0-beta.2_aarch64.dmg`** (and `SHA256SUMS.txt`) from [Releases](https://github.com/NullKindLabs/afterquill/releases).
 2. Drag **Afterquill** into **Applications**.
 3. If macOS Gatekeeper blocks the unsigned preview, open **System Settings → Privacy & Security → Open Anyway**, or run:
    ```sh
@@ -246,7 +246,7 @@ python3 scripts/benchmark-dictation-latency.py \
 
 ### Delivery, clipboard & history guarantees
 - On macOS, Afterquill first inserts through Accessibility and counts the text as inserted only after reading it back. This does not touch the clipboard. Browsers, Electron apps and other fields that ignore that write get one `⌘V` instead; delivery does not wait for it to show up.
-- For that `⌘V`, Afterquill saves your clipboard, writes the text marked as transient so clipboard managers can skip it, and puts your clipboard back after about a second. It restores only if nothing else changed the clipboard, and it does not mistake its own writes for yours. Password-manager content, promised files and clipboards over 64 MiB are never replaced; the text is then typed or left ready to copy. macOS has no atomic check-and-restore, so a copy made at the exact moment of the restore can be lost. Turn on **Keep dictation on clipboard** to leave the text there instead.
+- For that `⌘V`, Afterquill saves your clipboard, writes the text marked as transient so clipboard managers can skip it, and puts your clipboard back after about a second. It restores only if nothing else changed the clipboard, and it does not mistake its own writes for yours. Password-manager content, promised files and clipboards over 64 MiB are never replaced; the text is then typed or left ready to copy. A Universal Clipboard copy from another device that cannot be read in time is not put back: the clipboard on this Mac is left empty. macOS has no atomic check-and-restore, so a copy made at the exact moment of the restore can be lost. Turn on **Keep dictation on clipboard** to leave the text there instead.
 - **History** (opt-in, off by default, max 200 newest-first entries) saves transcript text and source app name only — never audio. New opt-ins default to **7-day retention**; legacy opted-in records keep all entries until changed. Turning history off deletes it immediately.
 - Optional **local rewrites** remain off by default and always open in **Review** with per-hunk diff accept/reject and protected-span checks (URLs, emails, numbers, dates/times, names, glossary terms).
 

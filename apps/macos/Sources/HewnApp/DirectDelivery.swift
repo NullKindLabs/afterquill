@@ -53,7 +53,8 @@ enum InsertionMethod: String, Equatable, Sendable {
 enum ClipboardWriteStatus: String, Equatable, Sendable {
     case notRequested
     case written
-    /// Written for one paste only. The previous clipboard is put back right after.
+    /// Written for one paste only. The previous clipboard is put back right after, or left empty
+    /// if it came from another device and could not be saved.
     case temporary
     case overwrittenByUser
     case failed
@@ -108,6 +109,8 @@ struct LiveFieldCheck: Equatable, Sendable {
     var windowMatch: DirectMatch = .unreadable
     /// The app did not answer Accessibility in time, so a missing field says nothing about focus.
     var accessibilityTimedOut = false
+    /// Some contenteditable groups omit AXEditable but advertise editable selected text.
+    var selectedTextSettable = false
 }
 
 enum DirectWriteAttempt: Equatable, Sendable {
@@ -251,6 +254,66 @@ enum DirectDeliveryEngine {
     /// `kAccessibilityTreeForViews` stays off; if enabled, native fields could expose both markers.
     static func isChromiumWebContent(hasChromeAXNodeId: Bool, hasStartTextMarker: Bool) -> Bool {
         hasChromeAXNodeId && hasStartTextMarker
+    }
+
+    /// Browsers built on Chromium. Installed web apps and beta channels add a suffix after a dot.
+    private static let chromiumBrowserBundleIds = [
+        "com.brave.browser", "com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac",
+        "com.vivaldi.vivaldi", "com.operasoftware.opera", "com.operasoftware.operagx",
+        "company.thebrowser.browser", "company.thebrowser.dia", "ai.perplexity.comet",
+    ]
+
+    static func isChromiumBrowser(_ bundleId: String?) -> Bool {
+        guard let id = bundleId?.lowercased() else { return false }
+        return chromiumBrowserBundleIds.contains { id == $0 || id.hasPrefix($0 + ".") }
+    }
+
+    enum WebAreaSearch: Equatable, Sendable {
+        case inside
+        case outside
+        /// The app did not answer, or the tree was deeper than the limits allow.
+        case unknown
+    }
+
+    /// Walks up from a field until its page (inside) or its window (outside). Toolbars and groups
+    /// prove nothing, because pages contain them too.
+    static func searchWebArea<Node>(
+        from start: Node,
+        maxDepth: Int = 100,
+        isExpired: () -> Bool,
+        role: (Node) -> String?,
+        parent: (Node) -> Node?
+    ) -> WebAreaSearch {
+        var node = start
+        for _ in 0..<maxDepth {
+            guard !isExpired(), let nodeRole = role(node) else { return .unknown }
+            if nodeRole == "AXWebArea" { return .inside }
+            if nodeRole == "AXWindow" || nodeRole == "AXApplication" { return .outside }
+            guard !isExpired(), let next = parent(node) else { return .unknown }
+            node = next
+        }
+        return .unknown
+    }
+
+    /// Decides whether a direct AX write would be lost. A marker read can fail while the browser is
+    /// busy, so a missing marker alone does not prove a native field: the write would report success
+    /// and the text would be gone. When the ancestors cannot tell either, the answer is `true`,
+    /// because a paste or typing works in both kinds of field.
+    ///
+    /// Without both markers, only text fields are searched. Other elements never get a direct write,
+    /// and calling them web content would relax the paste checks for them.
+    static func ignoresSelectedTextWrites(
+        hasChromeAXNodeId: Bool,
+        hasStartTextMarker: Bool,
+        isTextField: Bool,
+        isChromiumBrowser: () -> Bool,
+        searchWebArea: () -> WebAreaSearch
+    ) -> Bool {
+        if isChromiumWebContent(hasChromeAXNodeId: hasChromeAXNodeId, hasStartTextMarker: hasStartTextMarker) {
+            return true
+        }
+        guard isTextField, hasChromeAXNodeId || isChromiumBrowser() else { return false }
+        return searchWebArea() != .outside
     }
 
     static func isRoleEditable(_ role: String?, isEditable: Bool?) -> Bool {
@@ -599,7 +662,21 @@ enum DirectDeliveryEngine {
             }
         }
 
-        if let typingStart, let typed = typeText(
+        // A group may expose a writable selection without AXEditable. Only probe
+        // this fallback after paste was unavailable, so a transient setter read
+        // cannot prevent normal Command-V. Require the same verified caret twice.
+        func verifiedWebGroup(_ field: LiveFieldCheck) -> Bool {
+            !request.secureInputActive && field.role == "AXGroup" && field.isEditable == nil
+                && field.ignoresSelectedTextWrites && field.selectedTextSettable
+                && field.hasFocusedElement && field.isEnabled != false
+                && field.elementTokenMatch == .same && field.rangeMatch == .same
+                && hardSafetyBlockReason(field, target: target) == nil
+        }
+        if typingStart == nil, verifiedWebGroup(initial), let start = initial.currentRange {
+            let live = env.inspectLiveField()
+            if verifiedWebGroup(live), live.currentRange == start { typingStart = start }
+        }
+        if baseline == nil || expected != nil, let typingStart, let typed = typeText(
             from: typingStart,
             request: request,
             target: target,
@@ -652,7 +729,7 @@ enum DirectDeliveryEngine {
             } else if kept {
                 advice = "Your text remains on the clipboard."
             } else {
-                advice = "Your clipboard was put back; copy manually from Dictation or Review."
+                advice = "Your text was not left on the clipboard; copy manually from Dictation or Review."
             }
             return .finished(DirectDeliveryResult(
                 outcome: kept ? .copied : .manualOnly,
@@ -774,7 +851,7 @@ enum DirectDeliveryEngine {
         switch reason {
         case .concealed:
             return "Your clipboard holds private or temporary content that Afterquill does not read, so it did not paste."
-        case .filePromise, .remote, .incomplete, .tooSlow, .changedDuringRead, .closed:
+        case .filePromise, .incomplete, .tooSlow, .changedDuringRead, .closed:
             return "Afterquill could not save your current clipboard, so it did not paste."
         case .tooLarge:
             return "Your clipboard is too large to save and put back, so Afterquill did not paste."

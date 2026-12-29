@@ -3,7 +3,9 @@ import Foundation
 /// Portable, AppKit-free ownership of the clipboard while Afterquill borrows it for one paste.
 ///
 /// Rules:
-/// - Nothing is written unless a complete snapshot of the current clipboard was taken first.
+/// - Nothing is written unless a complete snapshot of the current clipboard was taken first. The one
+///   exception is a clipboard from another device that cannot be read here: that device still holds
+///   it, so its snapshot is empty and the clipboard is left empty after the paste.
 /// - The clipboard is restored only while its `changeCount` still equals Afterquill's own write.
 ///   macOS has no atomic compare-and-replace for the pasteboard, so a copy made in the instant
 ///   between that check and the restore can still be lost; the window is kept as small as possible.
@@ -26,7 +28,6 @@ struct ClipboardSnapshot: Equatable, Sendable {
 enum ClipboardSnapshotUnavailableReason: String, Equatable, Sendable {
     case concealed
     case filePromise
-    case remote
     case tooLarge
     case tooSlow
     case incomplete
@@ -44,14 +45,16 @@ enum ClipboardSnapshotResult: Equatable, Sendable {
 struct ClipboardSnapshotLimits: Equatable, Sendable {
     var maxTotalBytes: Int
     var maxSeconds: TimeInterval
+    /// Used instead of `maxSeconds` for a clipboard that has to come from another device.
+    var maxRemoteSeconds: TimeInterval
 
     /// Copied images are often uncompressed: a 1600 × 1000 TIFF is already more than 6 MB.
     private static let maxBytes = 64 * 1_024 * 1_024
 
     /// Read on the delivery path, so it must stay unnoticeable.
-    static let delivery = ClipboardSnapshotLimits(maxTotalBytes: maxBytes, maxSeconds: 0.05)
+    static let delivery = ClipboardSnapshotLimits(maxTotalBytes: maxBytes, maxSeconds: 0.05, maxRemoteSeconds: 0.3)
     /// Read in the background while the user is still speaking.
-    static let whileRecording = ClipboardSnapshotLimits(maxTotalBytes: maxBytes, maxSeconds: 0.5)
+    static let whileRecording = ClipboardSnapshotLimits(maxTotalBytes: maxBytes, maxSeconds: 0.5, maxRemoteSeconds: 3)
 }
 
 enum ClipboardFlavors {
@@ -86,9 +89,12 @@ enum ClipboardFlavors {
         if names.contains(where: { filePromises.contains($0) || $0.hasPrefix("com.apple.pasteboard.promised-") }) {
             return .filePromise
         }
-        // Reading a Universal Clipboard item can block on the other device.
-        if names.contains("com.apple.is-remote-clipboard") { return .remote }
         return nil
+    }
+
+    /// Universal Clipboard content. Reading its data can block on the other device.
+    static func isRemote(_ types: [String]) -> Bool {
+        types.contains { $0.lowercased() == "com.apple.is-remote-clipboard" }
     }
 
     static func withoutSynthesized(_ types: [String]) -> [String] {
@@ -99,9 +105,13 @@ enum ClipboardFlavors {
 
 enum ClipboardSnapshotReader {
     /// Reads every representation or nothing. `allTypes` also covers names that only the pasteboard
-    /// itself reports, so a concealed marker is seen before any data is read.
+    /// itself reports, so a concealed marker is seen before any data is read. A remote clipboard that
+    /// is not concealed but cannot be read gives an empty snapshot. `foundRemote` gets its
+    /// `changeCount` before anything that can block on the other device.
     static func read(
         limits: ClipboardSnapshotLimits,
+        mayReadData: Bool = true,
+        foundRemote: (Int) -> Void = { _ in },
         changeCount: () -> Int,
         allTypes: () -> [String],
         itemTypes: () -> [[String]]?,
@@ -110,26 +120,72 @@ enum ClipboardSnapshotReader {
     ) -> ClipboardSnapshotResult {
         let startedAt = now()
         let count = changeCount()
-        if let refusal = ClipboardFlavors.refusal(for: allTypes()) { return .unavailable(refusal) }
-        guard let types = itemTypes() else { return .unavailable(.incomplete) }
-        if let refusal = ClipboardFlavors.refusal(for: types.flatMap { $0 }) { return .unavailable(refusal) }
+        let names = allTypes()
+        let isRemote = ClipboardFlavors.isRemote(names)
+        let maxSeconds = isRemote ? limits.maxRemoteSeconds : limits.maxSeconds
+        func unavailable(_ reason: ClipboardSnapshotUnavailableReason) -> ClipboardSnapshotResult {
+            guard isRemote, reason != .concealed else { return .unavailable(reason) }
+            return .available(ClipboardSnapshot(changeCount: count, items: []))
+        }
+        guard mayReadData || isRemote else { return .unavailable(.denied) }
+        if let refusal = ClipboardFlavors.refusal(for: names) { return unavailable(refusal) }
+        guard mayReadData else { return unavailable(.denied) }
+        if isRemote { foundRemote(count) }
+        guard let types = itemTypes() else { return unavailable(.incomplete) }
+        if let refusal = ClipboardFlavors.refusal(for: types.flatMap { $0 }) { return unavailable(refusal) }
 
         var total = 0
         var items: [[ClipboardRepresentation]] = []
         for (index, itemTypes) in types.enumerated() {
             var item: [ClipboardRepresentation] = []
-            for type in ClipboardFlavors.withoutSynthesized(itemTypes) {
-                guard now() - startedAt <= limits.maxSeconds else { return .unavailable(.tooSlow) }
-                guard let value = data(index, type) else { return .unavailable(.incomplete) }
+            // The remote marker is not content, and the restored copy is local.
+            for type in ClipboardFlavors.withoutSynthesized(itemTypes) where !ClipboardFlavors.isRemote([type]) {
+                guard now() - startedAt <= maxSeconds else { return unavailable(.tooSlow) }
+                guard let value = data(index, type) else { return unavailable(.incomplete) }
                 total += value.count
-                guard total <= limits.maxTotalBytes else { return .unavailable(.tooLarge) }
+                guard total <= limits.maxTotalBytes else { return unavailable(.tooLarge) }
                 item.append(ClipboardRepresentation(type: type, data: value))
             }
             items.append(item)
         }
-        guard now() - startedAt <= limits.maxSeconds else { return .unavailable(.tooSlow) }
+        guard now() - startedAt <= maxSeconds else { return unavailable(.tooSlow) }
         guard changeCount() == count else { return .unavailable(.changedDuringRead) }
         return .available(ClipboardSnapshot(changeCount: count, items: items))
+    }
+
+    private final class PendingRead: @unchecked Sendable {
+        let lock = NSLock()
+        var result: ClipboardSnapshotResult?
+        var remoteChangeCount: Int?
+        var abandoned = false
+    }
+
+    /// Runs `read` on `queue` and stops waiting when it blocks. A blocked read cannot be cancelled, so
+    /// `queue` must be concurrent. `read` gets the `foundRemote` to pass on.
+    static func readBounded(
+        limits: ClipboardSnapshotLimits,
+        on queue: DispatchQueue,
+        read: @escaping @Sendable (_ foundRemote: @escaping (Int) -> Void) -> ClipboardSnapshotResult
+    ) -> ClipboardSnapshotResult {
+        let pending = PendingRead()
+        let done = DispatchSemaphore(value: 0)
+        queue.async {
+            // Signals even when skipped; nobody is waiting any more in that case.
+            defer { done.signal() }
+            guard !pending.lock.withLock({ pending.abandoned }) else { return }
+            let value = read { count in pending.lock.withLock { pending.remoteChangeCount = count } }
+            pending.lock.withLock { pending.result = value }
+        }
+        if done.wait(timeout: .now() + limits.maxSeconds + 0.1) == .timedOut,
+           pending.lock.withLock({ pending.remoteChangeCount != nil }) {
+            _ = done.wait(timeout: .now() + limits.maxRemoteSeconds - limits.maxSeconds)
+        }
+        return pending.lock.withLock {
+            pending.abandoned = true
+            if let result = pending.result { return result }
+            guard let count = pending.remoteChangeCount else { return .unavailable(.tooSlow) }
+            return .available(ClipboardSnapshot(changeCount: count, items: []))
+        }
     }
 }
 
@@ -263,7 +319,9 @@ final class ClipboardLease: @unchecked Sendable {
         let wanted = lock.withLock {
             ticket == prefetchGeneration && !closed && active?.writtenChangeCount != io.changeCount()
         }
-        guard wanted, case .available(let snapshot) = io.captureSnapshot(.whileRecording) else { return }
+        // An empty snapshot can mean the other device did not answer in time, so delivery looks again.
+        guard wanted, case .available(let snapshot) = io.captureSnapshot(.whileRecording),
+              !snapshot.items.isEmpty else { return }
         lock.withLock {
             if ticket == prefetchGeneration, !closed { prefetched = snapshot }
         }

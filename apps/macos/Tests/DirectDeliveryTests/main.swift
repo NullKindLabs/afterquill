@@ -35,6 +35,7 @@ enum FakeClipboardPayload: Equatable {
     case richText(Data)
     case image(Data)
     case fileURL(String)
+    case empty
 }
 
 final class FakePasteboard: @unchecked Sendable {
@@ -69,6 +70,8 @@ final class FakePasteboard: @unchecked Sendable {
 
     /// Set to make the current contents impossible to save.
     var snapshotRefusal: ClipboardSnapshotUnavailableReason?
+    /// The contents are on another device that does not answer, so their snapshot is empty.
+    var isUnreadableRemote = false
     private(set) var captureCount = 0
     private(set) var restoreCount = 0
     private var saved: [Int: FakeClipboardPayload] = [:]
@@ -80,7 +83,7 @@ final class FakePasteboard: @unchecked Sendable {
         captureSnapshot: { [unowned self] _ in
             captureCount += 1
             if let snapshotRefusal { return .unavailable(snapshotRefusal) }
-            saved[changeCount] = payload
+            saved[changeCount] = isUnreadableRemote ? .empty : payload
             return .available(ClipboardSnapshot(changeCount: changeCount, items: []))
         },
         writeTemporary: { [unowned self] in writeOnce($0) },
@@ -132,6 +135,7 @@ final class FakeField {
     var isSecure = false
     var isEnabled: Bool? = true
     var isEditable: Bool? = true
+    var selectedTextSettable = false
     var role: String? = "AXTextArea"
     var elementTokenMatch: DirectMatch = .same
     var rangeMatch: DirectMatch = .same
@@ -305,7 +309,8 @@ final class FakeField {
                     baselineText: exposeBaselineText ? visible.text : nil,
                     ignoresSelectedTextWrites: ignoresSelectedTextWrites,
                     windowMatch: windowMatch,
-                    accessibilityTimedOut: accessibilityTimedOut
+                    accessibilityTimedOut: accessibilityTimedOut,
+                    selectedTextSettable: selectedTextSettable
                 )
             },
             expectedText: { baseline, sel, inserted in
@@ -841,6 +846,64 @@ expect(DirectDeliveryEngine.isChromiumWebContent(hasChromeAXNodeId: true, hasSta
 for (hasNodeId, hasStartMarker) in [(true, false), (false, true), (false, false)] {
     expect(!DirectDeliveryEngine.isChromiumWebContent(hasChromeAXNodeId: hasNodeId, hasStartTextMarker: hasStartMarker),
            "Chrome marker combination (\(hasNodeId), \(hasStartMarker)) -> keep direct AX write")
+}
+
+for id in ["com.brave.Browser", "com.brave.Browser.nightly", "com.brave.Browser.app.abcdef", "com.google.Chrome", "com.microsoft.edgemac.Beta"] {
+    expect(DirectDeliveryEngine.isChromiumBrowser(id), "\(id) is a Chromium browser")
+}
+for id in [nil, "com.apple.Safari", "org.mozilla.firefox", "com.google.chromeremotedesktop", "com.apple.TextEdit"] as [String?] {
+    expect(!DirectDeliveryEngine.isChromiumBrowser(id), "\(id ?? "no bundle") is not a Chromium browser")
+}
+
+/// Walks a list of roles, field first. A nil role is an ancestor that did not answer.
+func searchRoles(_ roles: [String?], maxDepth: Int = 100, readsBeforeExpiry: Int = .max) -> (result: DirectDeliveryEngine.WebAreaSearch, roleReads: Int) {
+    var reads = 0
+    let result = DirectDeliveryEngine.searchWebArea(
+        from: 0,
+        maxDepth: maxDepth,
+        isExpired: { reads >= readsBeforeExpiry },
+        role: { reads += 1; return roles[$0] },
+        parent: { $0 + 1 < roles.count ? $0 + 1 : nil }
+    )
+    return (result, reads)
+}
+let deepGroups = [String?](repeating: "AXGroup", count: 60)
+expect(searchRoles(["AXTextArea"] + deepGroups + ["AXWebArea", "AXWindow"]).result == .inside, "deeply nested contenteditable -> inside a page")
+expect(searchRoles(["AXTextArea", "AXToolbar", "AXGroup", "AXWebArea"]).result == .inside, "toolbar inside a page -> inside a page")
+expect(searchRoles(["AXWebArea", "AXWindow"]).result == .inside, "editable page itself -> inside a page")
+expect(searchRoles(["AXTextField", "AXGroup", "AXToolbar", "AXGroup", "AXWindow", "AXApplication"]).result == .outside, "address bar -> outside any page")
+expect(searchRoles(["AXTextArea", nil, "AXWebArea"]).result == .unknown, "ancestor without an answer -> unknown")
+expect(searchRoles(["AXTextArea", "AXGroup"]).result == .unknown, "chain ends before a window -> unknown")
+do {
+    let endless = searchRoles([String?](repeating: "AXGroup", count: 500), maxDepth: 100)
+    expect(endless.result == .unknown && endless.roleReads == 100, "very deep tree -> bounded", "\(endless)")
+    let slow = searchRoles(["AXTextArea"] + deepGroups + ["AXWebArea"], readsBeforeExpiry: 3)
+    expect(slow.result == .unknown && slow.roleReads == 3, "time budget used up -> stops", "\(slow)")
+}
+
+/// (node ID, start marker, text field, Chromium browser, search result) -> ignores AX writes, searched
+typealias WebFieldCase = (String, Bool, Bool, Bool, Bool, DirectDeliveryEngine.WebAreaSearch, Bool, Bool)
+let webFieldCases: [WebFieldCase] = [
+    ("both markers", true, true, true, true, .outside, true, false),
+    ("web field, start marker unread", true, false, true, true, .inside, true, true),
+    ("web field, node ID unread", false, false, true, true, .inside, true, true),
+    ("Electron web field, start marker unread", true, false, true, false, .inside, true, true),
+    ("native address bar", true, false, true, true, .outside, false, true),
+    ("native file panel in a browser", false, false, true, true, .outside, false, true),
+    ("browser did not answer", false, false, true, true, .unknown, true, true),
+    ("native app", false, false, true, false, .inside, false, false),
+    ("browser control that is not a text field", true, false, false, true, .inside, false, false),
+]
+for (label, nodeId, marker, isTextField, isBrowser, search, ignores, searches) in webFieldCases {
+    var searchCount = 0
+    let result = DirectDeliveryEngine.ignoresSelectedTextWrites(
+        hasChromeAXNodeId: nodeId,
+        hasStartTextMarker: marker,
+        isTextField: isTextField,
+        isChromiumBrowser: { isBrowser },
+        searchWebArea: { searchCount += 1; return search }
+    )
+    expect(result == ignores && searchCount == (searches ? 1 : 0), "\(label) -> \(ignores ? "no" : "keep") direct AX write", "\(result), \(searchCount) searches")
 }
 
 /// A web field that would drop an AX write and shows edits in Accessibility late.
@@ -1474,6 +1537,68 @@ do {
     copied.onBeforeSleep = { _, pb, _ in pb.simulateExternalCopy("USER-COPY") }
     let copiedRes = deliver(webShort, into: copied, pasteboard: pb, policy: .restore)
     expect(copiedRes.clipboardStatus == .overwrittenByUser && copied.commandVCount == 0 && pb.payload == .plainText("USER-COPY"), "restore + user copy before Command-V: kept and not pasted", "\(copiedRes)")
+}
+
+for refused in [false, true] {
+    let pb = FakePasteboard(payload: richSeed)
+    if refused { pb.snapshotRefusal = .tooLarge }
+    let editor = webField()
+    editor.role = "AXGroup"
+    editor.isEditable = nil
+    editor.selectedTextSettable = true
+    editor.onBeforeInspect = { [weak editor] n in
+        if n == 2 { editor?.selectedTextSettable = false }
+    }
+    let result = deliver(webShort, into: editor, pasteboard: pb, policy: .restore)
+    expect(editor.commandVCount == (refused ? 0 : 1) && editor.unicodeChunksReceived.isEmpty,
+           "lost setter does not block normal paste or enable unverified typing", "\(result)")
+}
+
+// Only a verified editable Chromium group can type around a clipboard that cannot be saved.
+for (web, settable, editable, shouldType) in [
+    (true, true, nil as Bool?, true), (true, true, false, false),
+    (true, false, nil, false), (false, true, nil, false)
+] {
+    let pb = FakePasteboard(payload: richSeed)
+    pb.snapshotRefusal = .tooLarge
+    let editor = webField()
+    editor.role = "AXGroup"
+    editor.isEditable = editable
+    editor.ignoresSelectedTextWrites = web
+    editor.selectedTextSettable = settable
+    let result = deliver(webChunked, into: editor, pasteboard: pb, policy: .restore)
+    expect(result.inserted == shouldType && editor.text == (shouldType ? "left \(webChunked) right" : "left OLD right"),
+           "unsaved clipboard, web group \(web), setter \(settable), editable \(String(describing: editable))", "\(result)")
+    expect(pb.writeCount == 0 && editor.axWriteCount == 0 && editor.commandVCount == 0, "unsaved clipboard preserved")
+}
+
+do {
+    // Contenteditable group whose text is readable but whose result cannot be computed: only paste works.
+    let pb = FakePasteboard(payload: richSeed)
+    pb.isUnreadableRemote = true
+    let editor = webField()
+    editor.role = "AXGroup"
+    editor.isEditable = nil
+    editor.selection = UTF16Selection(location: 999, length: 0)
+    let res = deliver(webShort, into: editor, pasteboard: pb, policy: .restore)
+    expect(res.insertionMethod == .commandV && editor.commandVCount == 1 && editor.unicodeChunksReceived.isEmpty, "unreadable remote clipboard: pasted", "\(res)")
+    assertNoClipboardPromise(res, "unreadable remote clipboard")
+    pb.advance(by: 2)
+    expect(pb.payload == .empty && !pb.lease.hasPendingRestore, "unreadable remote clipboard: transcript does not stay on it")
+
+    let copied = FakePasteboard(payload: richSeed)
+    copied.isUnreadableRemote = true
+    _ = deliver(webShort, into: webField(), pasteboard: copied, policy: .restore)
+    copied.simulateExternalCopy("USER-COPY")
+    copied.advance(by: 2)
+    expect(copied.payload == .plainText("USER-COPY"), "unreadable remote clipboard: a newer copy is not cleared")
+
+    let stopped = webField()
+    stopped.failCommandV = true
+    let board = FakePasteboard(payload: richSeed)
+    board.isUnreadableRemote = true
+    let stoppedRes = deliver(webShort, into: stopped, pasteboard: board, policy: .restore)
+    expect(board.payload == .empty && !stoppedRes.detail.contains("put back"), "unreadable remote clipboard, no key press: not reported as put back", "\(stoppedRes)")
 }
 
 for reason: ClipboardSnapshotUnavailableReason in [.concealed, .filePromise, .tooLarge, .denied] {

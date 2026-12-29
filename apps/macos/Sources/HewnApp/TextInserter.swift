@@ -131,11 +131,13 @@ enum TextInserter {
     }
 
     static func copyTextOnce(_ text: String) -> (success: Bool, changeCount: Int) {
-        let pb = NSPasteboard.general
-        // This count belongs to our write even if another app copies right after it.
-        let changeCount = pb.clearContents()
-        let ok = pb.setString(text, forType: .string)
-        return (ok, changeCount)
+        return GeneralPasteboard.exclusive {
+            let pb = NSPasteboard.general
+            // This count belongs to our write even if another app copies right after it.
+            let changeCount = pb.clearContents()
+            let ok = pb.setString(text, forType: .string)
+            return (ok, changeCount)
+        }
     }
 
     /// For text Afterquill copies on its own, so the write is not taken for a user copy later.
@@ -154,8 +156,10 @@ enum TextInserter {
     }
 
     static func clipboardHasText(_ changeCount: Int) -> Bool {
-        let pb = NSPasteboard.general
-        return pb.changeCount == changeCount && pb.string(forType: .string) != nil
+        GeneralPasteboard.exclusive {
+            let pb = NSPasteboard.general
+            return pb.changeCount == changeCount && pb.string(forType: .string) != nil
+        }
     }
 
     /// Detects secure text fields whether the app exposes the secure marker as a subrole or a role.
@@ -183,7 +187,8 @@ enum TextInserter {
     /// Chromium web content fields return `.success` for `AXSelectedText` writes but never apply
     /// them. `ChromeAXNodeId` alone is also present on Chrome's native text fields (address bar and
     /// similar) whose AX write works; `AXStartTextMarker` is only exposed by web content nodes.
-    static func ignoresSelectedTextWrites(_ element: AXUIElement) -> Bool {
+    /// Either read can fail in a busy browser, so the field's ancestors decide when one is missing.
+    static func ignoresSelectedTextWrites(_ element: AXUIElement, isTextField: Bool = true) -> Bool {
         var nodeId: CFTypeRef?
         var startTextMarker: CFTypeRef?
         let hasNodeId = AXUIElementCopyAttributeValue(
@@ -196,9 +201,38 @@ enum TextInserter {
             "AXStartTextMarker" as CFString,
             &startTextMarker
         ) == .success
-        return DirectDeliveryEngine.isChromiumWebContent(
+        return DirectDeliveryEngine.ignoresSelectedTextWrites(
             hasChromeAXNodeId: hasNodeId,
-            hasStartTextMarker: hasStartTextMarker
+            hasStartTextMarker: hasStartTextMarker,
+            isTextField: isTextField,
+            isChromiumBrowser: {
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(element, &pid) == .success else { return false }
+                return DirectDeliveryEngine.isChromiumBrowser(
+                    NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                )
+            },
+            searchWebArea: { searchWebArea(from: element) }
+        )
+    }
+
+    /// Reads only roles and parents, never text. Stop starting new reads after `axTimeout`. An in-flight read can finish later.
+    private static func searchWebArea(from element: AXUIElement) -> DirectDeliveryEngine.WebAreaSearch {
+        let deadline = ProcessInfo.processInfo.systemUptime + TimeInterval(axTimeout)
+        func remaining() -> TimeInterval { deadline - ProcessInfo.processInfo.systemUptime }
+        return DirectDeliveryEngine.searchWebArea(
+            from: element,
+            isExpired: { remaining() <= 0 },
+            role: { readString($0, attribute: kAXRoleAttribute as CFString) },
+            parent: { node in
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &ref) == .success,
+                      let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+                let parent = unsafeDowncast(ref, to: AXUIElement.self)
+                // Zero would mean the system default of several seconds.
+                AXUIElementSetMessagingTimeout(parent, Float(max(remaining(), 0.01)))
+                return parent
+            }
         )
     }
 
@@ -253,6 +287,8 @@ enum TextInserter {
         isCancelled: @escaping @Sendable () -> Bool
     ) -> DirectDeliveryEnvironment {
         var verifiedElement: AXUIElement? = target?.element
+        /// Typing inspects the field many times, and a web field stays one.
+        var knownWebField: AXUIElement?
 
         return DirectDeliveryEnvironment(
             isCancelled: isCancelled,
@@ -341,6 +377,19 @@ enum TextInserter {
                 verifiedElement = !currentIsSecure && elementMatch == .same ? nowElement : nil
                 let baseline = rangeMatch == .same ? verifiedElement.flatMap { readValue($0) } : nil
 
+                var selectedTextSettable: DarwinBoolean = false
+                if role == "AXGroup", editable == nil, !currentIsSecure,
+                   elementMatch == .same, rangeMatch == .same,
+                   AXUIElementIsAttributeSettable(nowElement, kAXSelectedTextAttribute as CFString,
+                                                  &selectedTextSettable) != .success {
+                    selectedTextSettable = false
+                }
+                let isTextField = !currentIsSecure && (selectedTextSettable.boolValue ||
+                    DirectDeliveryEngine.isRoleEditable(role, isEditable: editable))
+                let isKnownWebField = isTextField && knownWebField.map { CFEqual($0, nowElement) } == true
+                let ignoresWrites = isKnownWebField || ignoresSelectedTextWrites(nowElement, isTextField: isTextField)
+                if isTextField, ignoresWrites { knownWebField = nowElement }
+
                 return LiveFieldCheck(
                     accessibilityTrusted: accessibilityTrusted,
                     frontmostPid: frontmostPid,
@@ -354,8 +403,9 @@ enum TextInserter {
                     rangeMatch: rangeMatch,
                     currentRange: currentRange,
                     baselineText: baseline,
-                    ignoresSelectedTextWrites: ignoresSelectedTextWrites(nowElement),
-                    windowMatch: windowMatch
+                    ignoresSelectedTextWrites: ignoresWrites,
+                    windowMatch: windowMatch,
+                    selectedTextSettable: selectedTextSettable.boolValue
                 )
             },
             expectedText: { baseline, selection, inserted in
@@ -717,11 +767,24 @@ extension ClipboardLease {
 
 /// General pasteboard access for `ClipboardLease`.
 private enum GeneralPasteboard {
-    private static let readQueue = DispatchQueue(label: "afterquill.clipboard-snapshot", qos: .userInitiated)
+    /// Concurrent, so that a read stuck on another device does not hold up later ones.
+    private static let readQueue = DispatchQueue(
+        label: "afterquill.clipboard-snapshot", qos: .userInitiated, attributes: .concurrent
+    )
     private static let restoreQueue = DispatchQueue(label: "afterquill.clipboard-restore", qos: .userInitiated)
+    private static let pasteboardLock = NSLock()
+
+    /// `NSPasteboard.general` is one shared object that crashes when a read and a write overlap.
+    /// Never wrap `data(forType:)`, which can block on another device. The wait is bounded so that
+    /// a stalled call cannot hang delivery.
+    static func exclusive<T>(_ body: () -> T) -> T {
+        let locked = pasteboardLock.lock(before: Date(timeIntervalSinceNow: 0.5))
+        defer { if locked { pasteboardLock.unlock() } }
+        return body()
+    }
 
     static let leaseIO = ClipboardLeaseIO(
-        changeCount: { NSPasteboard.general.changeCount },
+        changeCount: { exclusive { NSPasteboard.general.changeCount } },
         captureSnapshot: captureSnapshot,
         writeTemporary: writeTemporary,
         restore: restore,
@@ -747,23 +810,9 @@ private enum GeneralPasteboard {
 
     /// Bounded even when the clipboard's owner provides its data late or macOS shows a prompt.
     private static func captureSnapshot(_ limits: ClipboardSnapshotLimits) -> ClipboardSnapshotResult {
-        guard mayRead() else { return .unavailable(.denied) }
-        let result = OSAllocatedUnfairLock<ClipboardSnapshotResult?>(initialState: nil)
-        let abandoned = OSAllocatedUnfairLock(initialState: false)
-        let done = DispatchSemaphore(value: 0)
-        readQueue.async {
-            // Signals even when skipped; nobody is waiting any more in that case.
-            defer { done.signal() }
-            guard !abandoned.withLock({ $0 }) else { return }
-            let value = autoreleasepool { read(limits) }
-            result.withLock { $0 = value }
+        ClipboardSnapshotReader.readBounded(limits: limits, on: readQueue) { foundRemote in
+            autoreleasepool { read(limits, foundRemote: foundRemote) }
         }
-        guard done.wait(timeout: .now() + limits.maxSeconds + 0.1) == .success,
-              let value = result.withLock({ $0 }) else {
-            abandoned.withLock { $0 = true }
-            return .unavailable(.tooSlow)
-        }
-        return value
     }
 
     /// macOS 15.4 and later can ask the user about each programmatic read, or refuse it. Do not read
@@ -780,17 +829,24 @@ private enum GeneralPasteboard {
         return behavior != 1 && behavior != 3
     }
 
-    private static func read(_ limits: ClipboardSnapshotLimits) -> ClipboardSnapshotResult {
+    private static func read(
+        _ limits: ClipboardSnapshotLimits,
+        foundRemote: (Int) -> Void
+    ) -> ClipboardSnapshotResult {
         let pasteboard = NSPasteboard.general
         var items: [NSPasteboardItem] = []
         return ClipboardSnapshotReader.read(
             limits: limits,
-            changeCount: { pasteboard.changeCount },
-            allTypes: { pasteboard.types?.map(\.rawValue) ?? [] },
+            mayReadData: mayRead(),
+            foundRemote: foundRemote,
+            changeCount: { exclusive { pasteboard.changeCount } },
+            allTypes: { exclusive { pasteboard.types?.map(\.rawValue) ?? [] } },
             itemTypes: {
-                guard let current = pasteboard.pasteboardItems else { return nil }
-                items = current
-                return current.map { $0.types.map(\.rawValue) }
+                exclusive {
+                    guard let current = pasteboard.pasteboardItems else { return nil }
+                    items = current
+                    return current.map { $0.types.map(\.rawValue) }
+                }
             },
             data: { items[$0].data(forType: NSPasteboard.PasteboardType($1)) },
             now: { ProcessInfo.processInfo.systemUptime }
@@ -805,9 +861,11 @@ private enum GeneralPasteboard {
         for marker in [ClipboardFlavors.transient, ClipboardFlavors.autoGenerated] {
             item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
         }
-        let pasteboard = NSPasteboard.general
-        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
-        return (pasteboard.writeObjects([item]), changeCount)
+        return exclusive {
+            let pasteboard = NSPasteboard.general
+            let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+            return (pasteboard.writeObjects([item]), changeCount)
+        }
     }
 
     /// Stays on this Mac too: whether the original was shared with other devices cannot be read back.
@@ -819,8 +877,10 @@ private enum GeneralPasteboard {
             }
             return item
         }
-        let pasteboard = NSPasteboard.general
-        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
-        return (items.isEmpty || pasteboard.writeObjects(items), changeCount)
+        return exclusive {
+            let pasteboard = NSPasteboard.general
+            let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+            return (items.isEmpty || pasteboard.writeObjects(items), changeCount)
+        }
     }
 }

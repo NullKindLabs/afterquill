@@ -35,6 +35,7 @@ final class FakeBoard: @unchecked Sendable {
     var failedWrites: [(clears: Bool, Void)] = []
     var failedRestores = 0
     var onCapture: (() -> Void)?
+    var onRead: (() -> ClipboardSnapshotResult)?
     private var timers: [(due: TimeInterval, work: @Sendable () -> Void)] = []
 
     init(_ items: [Item], changeCount: Int = 10) {
@@ -63,6 +64,7 @@ final class FakeBoard: @unchecked Sendable {
             captureSnapshot: { _ in
                 self.captures += 1
                 if let refusal = self.refusal { return .unavailable(refusal) }
+                if let onRead = self.onRead { return onRead() }
                 let snapshot = ClipboardSnapshot(changeCount: self.changeCount, items: self.items)
                 self.onCapture?()
                 return .available(snapshot)
@@ -334,7 +336,7 @@ do {
 
 // MARK: - Clipboards that must not be touched
 
-for reason: ClipboardSnapshotUnavailableReason in [.concealed, .filePromise, .remote, .tooLarge, .tooSlow, .incomplete, .denied] {
+for reason: ClipboardSnapshotUnavailableReason in [.concealed, .filePromise, .tooLarge, .tooSlow, .incomplete, .denied] {
     let board = FakeBoard(rich)
     board.refusal = reason
     let lease = board.makeLease()
@@ -412,12 +414,14 @@ func readSnapshot(
     extraTypes: [String] = [],
     secondsPerRead: TimeInterval = 0,
     changesDuringRead: Bool = false,
+    mayReadData: Bool = true,
     limits: ClipboardSnapshotLimits = .delivery
 ) -> (result: ClipboardSnapshotResult, reads: Int) {
     var time: TimeInterval = 0
     var reads = 0
     let result = ClipboardSnapshotReader.read(
         limits: limits,
+        mayReadData: mayReadData,
         changeCount: { changesDuringRead && reads > 0 ? 8 : 7 },
         allTypes: { items.flatMap { $0.map(\.type) } + extraTypes },
         itemTypes: { items.map { $0.map(\.type) } },
@@ -449,7 +453,6 @@ let refused: [(String, ClipboardSnapshotUnavailableReason)] = [
     ("com.apple.pasteboard.promised-file-url", .filePromise),
     ("com.apple.pasteboard.promised-file-content-type", .filePromise),
     ("com.apple.NSFilePromiseItemMetaData", .filePromise),
-    ("com.apple.is-remote-clipboard", .remote),
 ]
 for (type, reason) in refused {
     let inItem = readSnapshot([[plain], [(type, Data())]])
@@ -466,6 +469,85 @@ do {
     let half = Data(count: ClipboardSnapshotLimits.delivery.maxTotalBytes / 2)
     expect(readSnapshot([[("public.png", half)], [("public.tiff", half)]]).result != .unavailable(.tooLarge), "exactly 64 MiB can be saved")
     expect(readSnapshot([[("public.png", half)], [("public.tiff", half + Data([1]))]]).result == .unavailable(.tooLarge), "more than 64 MiB in total is refused")
+}
+
+// MARK: - Clipboards from another device
+
+let remoteType = "com.apple.is-remote-clipboard"
+do {
+    let marker = (type: remoteType, data: nil as Data?)
+    let cleared = ClipboardSnapshotResult.available(ClipboardSnapshot(changeCount: 7, items: []))
+    let kept = ClipboardSnapshotResult.available(ClipboardSnapshot(changeCount: 7, items: text("KEEP")))
+    expect(readSnapshot([[plain, marker]]).result == kept, "remote contents are saved without the marker")
+    expect(readSnapshot([[plain]], extraTypes: [remoteType], secondsPerRead: 0.25).result == kept, "remote contents get a longer limit")
+    expect(readSnapshot([[plain, marker]], secondsPerRead: 0.35).result == cleared, "slow remote contents are given up")
+    expect(readSnapshot([[("public.png", nil), marker]]).result == cleared, "missing remote contents are given up")
+    expect(readSnapshot([[plain, marker]], changesDuringRead: true).result == .unavailable(.changedDuringRead), "a newer copy during a remote read is noticed")
+    expect(readSnapshot([[("public.png", Data(count: ClipboardSnapshotLimits.delivery.maxTotalBytes + 1)), marker]]).result == cleared, "too large remote contents are given up")
+
+    let promise = readSnapshot([[plain, marker, ("com.apple.pasteboard.promised-file-url", Data())]])
+    expect(promise.result == cleared && promise.reads == 0, "a remote file promise is not read")
+    let denied = readSnapshot([[plain, marker]], mayReadData: false)
+    expect(denied.result == cleared && denied.reads == 0, "remote contents that macOS does not let us read are not read")
+    let localDenied = readSnapshot([[plain]], mayReadData: false)
+    expect(localDenied.result == .unavailable(.denied) && localDenied.reads == 0, "a denied local clipboard is still refused")
+    for mayRead in [true, false] {
+        let concealed = readSnapshot([[plain, marker], [("org.nspasteboard.ConcealedType", Data())]], mayReadData: mayRead)
+        expect(concealed.result == .unavailable(.concealed) && concealed.reads == 0, "concealed remote contents are still refused (may read: \(mayRead))")
+    }
+}
+
+do {
+    // The other device never answers.
+    let queue = DispatchQueue(label: "test.reads", attributes: .concurrent)
+    let release = DispatchSemaphore(value: 0)
+    let limits = ClipboardSnapshotLimits.delivery
+    @Sendable func read(_ types: [String], blocks: Bool) -> ClipboardSnapshotResult {
+        ClipboardSnapshotReader.readBounded(limits: limits, on: queue) { foundRemote in
+            ClipboardSnapshotReader.read(
+                limits: limits,
+                foundRemote: foundRemote,
+                changeCount: { 10 },
+                allTypes: { types },
+                itemTypes: { [types] },
+                data: { _, _ in
+                    if blocks { release.wait() }
+                    return Data("KEEP".utf8)
+                },
+                now: { ProcessInfo.processInfo.systemUptime }
+            )
+        }
+    }
+    let remote = ["public.utf8-plain-text", remoteType]
+    let startedAt = ProcessInfo.processInfo.systemUptime
+    let stuck = read(remote, blocks: true)
+    let seconds = ProcessInfo.processInfo.systemUptime - startedAt
+    expect(stuck == .available(ClipboardSnapshot(changeCount: 10, items: [])) && seconds < 1, "a stuck remote read is given up in time", "\(stuck) \(seconds)")
+    expect(read(["public.utf8-plain-text"], blocks: true) == .unavailable(.tooSlow), "a stuck local read is still refused")
+    expect(read(remote, blocks: false) == .available(ClipboardSnapshot(changeCount: 10, items: text("KEEP"))), "a stuck read does not hold up the next one")
+    release.signal()
+    release.signal()
+
+    // What the lease then does with that empty snapshot.
+    let board = FakeBoard(rich)
+    board.onRead = { stuck }
+    let lease = board.makeLease()
+    lease.prefetchSnapshot(ticket: lease.prefetchTicket())
+    let token = acquire(lease, "dictated", "stuck remote")
+    expect(board.captures == 2, "a remote read given up while recording is tried again at delivery")
+    send(token, on: lease, canReadBack: false)
+    board.advance(by: 1.1)
+    expect(board.items.isEmpty && board.restores == 1, "the clipboard is empty after the paste")
+
+    let late = FakeBoard(rich)
+    late.onRead = { stuck }
+    let lateLease = late.makeLease()
+    lateLease.prefetchSnapshot(ticket: lateLease.prefetchTicket())
+    late.onRead = nil
+    let lateToken = acquire(lateLease, "dictated", "late remote")
+    send(lateToken, on: lateLease, canReadBack: false)
+    late.advance(by: 1.1)
+    expect(late.items == rich, "content that arrives before delivery is put back")
 }
 
 print("ClipboardLeaseTests: \(passed) passed, \(failures) failed")
