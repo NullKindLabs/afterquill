@@ -1224,5 +1224,105 @@ func formatBytes(_ bytes: UInt64) -> String {
 enum StudioTheme: String, CaseIterable, Codable, Sendable {
     case seaGlass, graphite, iris, ember, tide
 
-    static func resolve(_ raw: String) -> Self { Self(rawValue: raw) ?? .seaGlass }
+    static let storageKey = "afterquill.studioTheme"
+    static let overrideStorageKey = "afterquill.useAccentOverride"
+    static let legacyDefaultTheme: Self = .seaGlass
+    static let defaultTheme: Self = .iris
+
+    static func resolve(_ raw: String) -> Self { Self(rawValue: raw) ?? defaultTheme }
+
+    static func resolvedAccentOverride(
+        storedTheme: String,
+        useOverride: Bool,
+        accent: AccentPreference
+    ) -> AccentPreference? {
+        if useOverride { return accent }
+        if storedTheme.isEmpty && accent != .graphite { return accent }
+        return nil
+    }
+}
+
+/// One-time migration moving untouched or explicitly persisted legacy defaults (`seaGlass` / `mint`)
+/// to `iris` / `lagoon`. Once `markerKey` is set, subsequent launches never rewrite theme or finish
+/// choices so users remain free to re-select Sea Glass and/or Mint.
+enum AppearanceDefaultsMigration {
+    static let markerKey = "afterquill.appearanceDefaultsMigrationV1"
+    static let logoFinishKey = "afterquill.logoFinish" // Matches LogoFinish.key
+    static let legacyDefaultLogoFinish = "mint"
+    static let defaultLogoFinish = "lagoon"
+
+    struct Plan: Equatable, Sendable {
+        var newThemeRaw: String?
+        var newLogoFinishRaw: String?
+        var enableAccentOverride: Bool
+    }
+
+    static func plan(
+        storedTheme: String?,
+        storedLogoFinish: String?,
+        storedUseAccentOverride: Bool?,
+        legacyAccent: AccentPreference,
+        settingsReadFailed: Bool
+    ) -> Plan {
+        let trimmedTheme = storedTheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let themeAbsent = trimmedTheme?.isEmpty ?? true
+        let isLegacyDefaultTheme = trimmedTheme == StudioTheme.legacyDefaultTheme.rawValue
+        let isLegacyOrAbsentTheme = themeAbsent || isLegacyDefaultTheme
+
+        let trimmedFinish = storedLogoFinish?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLegacyDefaultFinish = trimmedFinish == legacyDefaultLogoFinish
+
+        // Migrate explicitly persisted "seaGlass" -> "iris". Absent resolves to .iris naturally;
+        // alternate and unknown themes are preserved verbatim.
+        let newThemeRaw: String? = isLegacyDefaultTheme ? StudioTheme.defaultTheme.rawValue : nil
+
+        // Migrate explicitly persisted "mint" -> "lagoon" only when the user was not on an
+        // explicit alternate (or unknown non-empty) theme. Explicit "mint" paired with Graphite,
+        // Iris, Ember, or Tide is preserved as a customized pairing. Non-default finishes
+        // ("original", "lagoon", "foam") and absent values are left untouched.
+        let newLogoFinishRaw: String? = (isLegacyDefaultFinish && isLegacyOrAbsentTheme)
+            ? defaultLogoFinish
+            : nil
+
+        // Legacy pre-theme profiles stored a non-default accent (.petrol / .purple) without
+        // writing studioTheme or useAccentOverride. Persist useAccentOverride = true so those
+        // users keep their custom accent under the new Iris default.
+        let enableAccentOverride = themeAbsent
+            && storedUseAccentOverride == nil
+            && !settingsReadFailed
+            && legacyAccent != .graphite
+
+        return Plan(
+            newThemeRaw: newThemeRaw,
+            newLogoFinishRaw: newLogoFinishRaw,
+            enableAccentOverride: enableAccentOverride
+        )
+    }
+
+    @discardableResult
+    static func migrateIfNeeded(
+        in defaults: UserDefaults = .standard,
+        legacyAccent: AccentPreference = .graphite,
+        settingsReadFailed: Bool = false
+    ) -> Plan? {
+        guard !defaults.bool(forKey: markerKey) else { return nil }
+        let result = plan(
+            storedTheme: defaults.string(forKey: StudioTheme.storageKey),
+            storedLogoFinish: defaults.string(forKey: logoFinishKey),
+            storedUseAccentOverride: defaults.object(forKey: StudioTheme.overrideStorageKey) as? Bool,
+            legacyAccent: legacyAccent,
+            settingsReadFailed: settingsReadFailed
+        )
+        if let newThemeRaw = result.newThemeRaw {
+            defaults.set(newThemeRaw, forKey: StudioTheme.storageKey)
+        }
+        if let newLogoFinishRaw = result.newLogoFinishRaw {
+            defaults.set(newLogoFinishRaw, forKey: logoFinishKey)
+        }
+        if result.enableAccentOverride {
+            defaults.set(true, forKey: StudioTheme.overrideStorageKey)
+        }
+        defaults.set(true, forKey: markerKey)
+        return result
+    }
 }

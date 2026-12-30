@@ -81,8 +81,8 @@ private func runCloseAndHideTests() {
 
     // 2. Red close / Cmd-W on main window prevents close and schedules one deferred hide.
     let firstClose = lifecycle.requestClose(windowID: mainID)
-    guard case .hideAndPreventClose(let token1) = firstClose else {
-        Tally.expect(false, "main window close must return .hideAndPreventClose, got \(firstClose)")
+    guard case .deferHide(let token1) = firstClose else {
+        Tally.expect(false, "main window close must return .deferHide, got \(firstClose)")
         return
     }
     Tally.expect(true, "main window close prevents close and returns hide token")
@@ -95,24 +95,24 @@ private func runCloseAndHideTests() {
         "non-main window close forwards to original delegate"
     )
     Tally.expect(
-        !lifecycle.consumePendingHide(token: token1 &+ 99, windowID: mainID),
+        lifecycle.resolveDeferredHide(token: token1 &+ 99, windowID: mainID) == .ignore,
         "mismatched hide token is rejected"
     )
     Tally.expect(
-        !lifecycle.consumePendingHide(token: token1, windowID: otherID),
+        lifecycle.resolveDeferredHide(token: token1, windowID: otherID) == .ignore,
         "hide token for wrong window is rejected"
     )
     Tally.expect(
-        lifecycle.consumePendingHide(token: token1, windowID: mainID),
+        lifecycle.resolveDeferredHide(token: token1, windowID: mainID) == .hideNow,
         "matching pending hide token is consumed once"
     )
     Tally.expect(
-        !lifecycle.consumePendingHide(token: token1, windowID: mainID),
+        lifecycle.resolveDeferredHide(token: token1, windowID: mainID) == .ignore,
         "consumed hide token cannot hide window twice"
     )
 
     // 3. Reopen/show race cancels a queued hide so the window stays visible.
-    guard case .hideAndPreventClose(let token2) = lifecycle.requestClose(windowID: mainID) else {
+    guard case .deferHide(let token2) = lifecycle.requestClose(windowID: mainID) else {
         Tally.expect(false, "second close should schedule a new hide")
         return
     }
@@ -125,18 +125,18 @@ private func runCloseAndHideTests() {
         "requestShow with no pending hide is a no-op"
     )
     Tally.expect(
-        !lifecycle.consumePendingHide(token: token2, windowID: mainID),
+        lifecycle.resolveDeferredHide(token: token2, windowID: mainID) == .ignore,
         "stale hide queued before show/reopen is dropped"
     )
 
     // 4. Ten close/reopen cycles stay non-terminating and deterministic.
     var cycleOK = true
     for _ in 0..<10 {
-        guard case .hideAndPreventClose(let hideToken) = lifecycle.requestClose(windowID: mainID) else {
+        guard case .deferHide(let hideToken) = lifecycle.requestClose(windowID: mainID) else {
             cycleOK = false
             break
         }
-        guard lifecycle.consumePendingHide(token: hideToken, windowID: mainID) else {
+        guard lifecycle.resolveDeferredHide(token: hideToken, windowID: mainID) == .hideNow else {
             cycleOK = false
             break
         }
@@ -152,14 +152,14 @@ private func runCloseAndHideTests() {
     Tally.expect(cycleOK, "10 red-close/Cmd-W hide and reopen cycles reuse the main window without quitting")
 
     // 5. Explicit termination cancels pending hides and forwards close checks.
-    guard case .hideAndPreventClose(let token3) = lifecycle.requestClose(windowID: mainID) else {
+    guard case .deferHide(let token3) = lifecycle.requestClose(windowID: mainID) else {
         Tally.expect(false, "close before terminate should schedule hide")
         return
     }
     lifecycle.markTerminating()
     Tally.expect(lifecycle.isTerminating, "markTerminating transitions lifecycle to terminating")
     Tally.expect(
-        !lifecycle.consumePendingHide(token: token3, windowID: mainID),
+        lifecycle.resolveDeferredHide(token: token3, windowID: mainID) == .ignore,
         "pending hide is dropped once termination starts"
     )
     Tally.expect(
@@ -186,7 +186,7 @@ private func runReopenTests() {
     )
 
     // Reopen cancels pending hide immediately.
-    guard case .hideAndPreventClose(let pendingToken) = lifecycle.requestClose(windowID: mainID) else {
+    guard case .deferHide(let pendingToken) = lifecycle.requestClose(windowID: mainID) else {
         Tally.expect(false, "expected pending hide before reopen")
         return
     }
@@ -195,7 +195,7 @@ private func runReopenTests() {
         "reopen while hide is queued reuses window"
     )
     Tally.expect(
-        !lifecycle.consumePendingHide(token: pendingToken, windowID: mainID),
+        lifecycle.resolveDeferredHide(token: pendingToken, windowID: mainID) == .ignore,
         "reopen cancels queued hide"
     )
 
@@ -340,10 +340,298 @@ private func runWindowSelectionAndVisibilityTests() {
     )
 }
 
+@MainActor
+private func runFullScreenCloseAndTransitionTests() {
+    let mainAnchor = TokenAnchor()
+    let otherAnchor = TokenAnchor()
+    let mainID = ObjectIdentifier(mainAnchor)
+    let otherID = ObjectIdentifier(otherAnchor)
+
+    // 1. Closing in native full screen exits fullscreen first, waits for completion, then hides.
+    var lifecycle = MainWindowLifecycle(mainWindowID: "main")
+    _ = lifecycle.registerMainWindow(mainID, isFullScreen: false)
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    Tally.expect(lifecycle.fullScreenState == .entering, "willEnterFullScreen transitions to entering")
+    Tally.expect(
+        lifecycle.windowDidEnterFullScreen(windowID: mainID) == nil,
+        "normal fullscreen entry without pending close triggers no follow-up"
+    )
+    Tally.expect(lifecycle.fullScreenState == .fullScreen, "didEnterFullScreen transitions to fullScreen")
+
+    let fsClose = lifecycle.requestClose(windowID: mainID, isFullScreen: true)
+    guard case .deferHide(let token1) = fsClose else {
+        Tally.expect(false, "fullscreen close must defer hide, got \(fsClose)")
+        return
+    }
+    Tally.expect(
+        lifecycle.requestClose(windowID: mainID, isFullScreen: true) == .alreadyPendingHide,
+        "repeated close while fullscreen exit is pending does not enqueue duplicate hide"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token1, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "deferred close in fullScreen issues exactly one exit toggle"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token1, windowID: mainID, isFullScreen: true) == .waitForFullScreenExit,
+        "duplicate deferred resolution does not call toggleFullScreen twice"
+    )
+    lifecycle.windowWillExitFullScreen(windowID: mainID)
+    Tally.expect(lifecycle.fullScreenState == .exiting, "willExitFullScreen transitions to exiting")
+
+    // Case 1a: didExitFullScreen reports stale fullScreen mask, cleared by the next main-loop turn -> hides cleanly.
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: true) == token1,
+        "didExitFullScreen defers live styleMask check to next main-loop turn"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token1, windowID: mainID, isFullScreen: false) == .hideNow,
+        "post-exit deferred check hides once live styleMask clears"
+    )
+    Tally.expect(
+        lifecycle.fullScreenState == .windowed && lifecycle.pendingHideToken == nil,
+        "completed fullscreen close leaves lifecycle windowed with no pending hide"
+    )
+    // Reopening afterward reuses the now-windowed main window.
+    Tally.expect(
+        lifecycle.decideReopen(hasExistingMainWindow: true) == .reusedExisting,
+        "reopen after fullscreen close reuses the main window on the desktop"
+    )
+
+    // Case 1b (regression): didExitFullScreen sees fullScreen STILL true on the next main-loop turn ->
+    // cancels without hiding or looping, leaving subsequent closes immediately retryable.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    _ = lifecycle.windowDidEnterFullScreen(windowID: mainID)
+    guard case .deferHide(let stuckToken) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "expected deferHide before stuck-mask regression test")
+        return
+    }
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: stuckToken, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "stuck-mask test dispatches exit toggle"
+    )
+    lifecycle.windowWillExitFullScreen(windowID: mainID)
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: true) == stuckToken,
+        "didExitFullScreen with live fullScreen mask schedules deferred check instead of wedging"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: stuckToken, windowID: mainID, isFullScreen: true) == .ignore,
+        "post-exit check refuses to hide or re-toggle when styleMask stays fullScreen"
+    )
+    Tally.expect(
+        lifecycle.fullScreenState == .fullScreen && lifecycle.pendingHideToken == nil && !lifecycle.exitToggleDispatched,
+        "post-exit stuck mask clears pendingHideToken and exit guard so close stays retryable"
+    )
+    guard case .deferHide(let retryAfterStuckToken) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "close retry after stuck fullScreen mask must not wedge as alreadyPendingHide")
+        return
+    }
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: retryAfterStuckToken, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "retried close after stuck fullScreen mask dispatches a fresh exit toggle"
+    )
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: false) == retryAfterStuckToken,
+        "normal didExitFullScreen schedules post-exit hide"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: retryAfterStuckToken, windowID: mainID, isFullScreen: false) == .hideNow,
+        "retried fullscreen close hides once exit completes"
+    )
+
+    // 2. Normal fullscreen exit without close request never hides the window.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    _ = lifecycle.windowDidEnterFullScreen(windowID: mainID)
+    lifecycle.windowWillExitFullScreen(windowID: mainID)
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: false) == nil,
+        "manual fullscreen exit leaves window visible"
+    )
+
+    // 3. Reopen before deferred exit runs cancels both toggle and hide.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    _ = lifecycle.windowDidEnterFullScreen(windowID: mainID)
+    guard case .deferHide(let token2) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "expected deferHide for reopen cancellation test")
+        return
+    }
+    Tally.expect(lifecycle.requestShow(), "reopen before exit toggle cancels pending hide")
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token2, windowID: mainID, isFullScreen: true) == .ignore,
+        "cancelled fullscreen close does not exit fullscreen"
+    )
+    Tally.expect(lifecycle.fullScreenState == .fullScreen, "window remains in fullScreen after early reopen")
+
+    // 4. Rapid close -> reopen -> close after exit toggle was dispatched waits without double-toggling.
+    guard case .deferHide(let token3) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "expected deferHide before rapid reopen/close")
+        return
+    }
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token3, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "first close dispatches exit toggle"
+    )
+    Tally.expect(lifecycle.requestShow(), "reopen cancels hide while exit toggle is already in flight")
+    Tally.expect(lifecycle.exitToggleDispatched, "reopen preserves exitToggleDispatched guard")
+    guard case .deferHide(let token4) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "second close while exit is in flight re-arms pending hide")
+        return
+    }
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token4, windowID: mainID, isFullScreen: true) == .waitForFullScreenExit,
+        "second close waits on the in-flight exit instead of toggling fullscreen back on"
+    )
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: false) == token4,
+        "second close hides when exit finishes"
+    )
+    // Reopen arriving in the gap between didExitFullScreen and deferred hide still wins.
+    Tally.expect(lifecycle.requestShow(), "reopen after didExitFullScreen cancels deferred hide")
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token4, windowID: mainID, isFullScreen: false) == .ignore,
+        "cancelled post-exit hide leaves window visible on desktop"
+    )
+
+    // 5. Close while entering fullscreen waits for entry, then exits, then hides.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    guard case .deferHide(let token5) = lifecycle.requestClose(windowID: mainID, isFullScreen: false) else {
+        Tally.expect(false, "close while entering fullscreen must defer hide")
+        return
+    }
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token5, windowID: mainID, isFullScreen: false) == .waitForFullScreenExit,
+        "deferred close during enter animation does not hide or toggle prematurely"
+    )
+    Tally.expect(
+        lifecycle.windowDidEnterFullScreen(windowID: mainID) == token5,
+        "didEnterFullScreen triggers deferred exit when close arrived during entry"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token5, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "deferred exit after entry invokes toggleFullScreen once"
+    )
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: false) == token5,
+        "exit completion after enter-then-exit hides the window"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token5, windowID: mainID, isFullScreen: false) == .hideNow,
+        "post-exit deferred hide completes enter-then-close sequence"
+    )
+
+    // 6. Failed fullscreen entry when close is pending hides safely only if confirmed windowed.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    guard case .deferHide(let token6) = lifecycle.requestClose(windowID: mainID, isFullScreen: false) else {
+        Tally.expect(false, "expected pending close during failed fullscreen entry")
+        return
+    }
+    Tally.expect(
+        lifecycle.windowDidFailToEnterFullScreen(windowID: mainID, isFullScreen: false) == token6,
+        "failed fullscreen entry in windowed state completes pending hide"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token6, windowID: mainID, isFullScreen: false) == .hideNow,
+        "failed entry deferred hide runs once windowed"
+    )
+
+    // 6b. Failed fullscreen entry where window is still fullScreen exits fullscreen instead of hiding.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    guard case .deferHide(let token6b) = lifecycle.requestClose(windowID: mainID, isFullScreen: false) else {
+        Tally.expect(false, "expected pending close during still-fullscreen failed entry")
+        return
+    }
+    Tally.expect(
+        lifecycle.windowDidFailToEnterFullScreen(windowID: mainID, isFullScreen: true) == token6b,
+        "failed fullscreen entry still reporting fullScreen schedules deferred resolution"
+    )
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token6b, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "failed entry still in fullScreen exits fullscreen rather than hiding"
+    )
+    lifecycle.windowDidFailToExitFullScreen(windowID: mainID, isFullScreen: true)
+
+    // 7. Failed fullscreen exit aborts pending hide so a fullscreen window is never ordered out.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    _ = lifecycle.windowDidEnterFullScreen(windowID: mainID)
+    guard case .deferHide(let token7) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "expected deferHide before failed exit")
+        return
+    }
+    _ = lifecycle.resolveDeferredHide(token: token7, windowID: mainID, isFullScreen: true)
+    lifecycle.windowDidFailToExitFullScreen(windowID: mainID, isFullScreen: true)
+    Tally.expect(
+        lifecycle.fullScreenState == .fullScreen && lifecycle.pendingHideToken == nil && !lifecycle.exitToggleDispatched,
+        "failed fullscreen exit clears pending hide and exit guard while staying fullScreen"
+    )
+    // Subsequent close can retry cleanly.
+    guard case .deferHide(let token8) = lifecycle.requestClose(windowID: mainID, isFullScreen: true) else {
+        Tally.expect(false, "close retry after failed fullscreen exit must work")
+        return
+    }
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: token8, windowID: mainID, isFullScreen: true) == .exitFullScreen,
+        "retried close dispatches a fresh exit toggle"
+    )
+
+    // 8. Windowed close raced by green-button fullscreen entry does not hide mid-transition,
+    // and re-entering fullscreen cancels a stale post-exit style check without dropping the hide.
+    lifecycle = MainWindowLifecycle(mainWindowID: "main")
+    _ = lifecycle.registerMainWindow(mainID)
+    guard case .deferHide(let raceToken) = lifecycle.requestClose(windowID: mainID, isFullScreen: false) else {
+        Tally.expect(false, "expected windowed close before race")
+        return
+    }
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: raceToken, windowID: mainID, isFullScreen: false) == .waitForFullScreenExit,
+        "resolveDeferredHide waits for fullscreen transition instead of ordering out"
+    )
+    Tally.expect(
+        lifecycle.windowDidEnterFullScreen(windowID: mainID) == raceToken,
+        "raced windowed close triggers exit once fullscreen entry completes"
+    )
+
+    // 8b. Re-entry right after didExitFullScreen clears post-exit cancel flag and keeps hide waiting.
+    lifecycle.windowWillExitFullScreen(windowID: mainID)
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: false) == raceToken,
+        "didExitFullScreen queues post-exit hide"
+    )
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    Tally.expect(
+        lifecycle.resolveDeferredHide(token: raceToken, windowID: mainID, isFullScreen: false) == .waitForFullScreenExit,
+        "re-entering fullscreen before post-exit hide waits instead of hiding"
+    )
+
+    // 9. Termination during fullscreen exit drops pending hide.
+    lifecycle.markTerminating()
+    Tally.expect(
+        lifecycle.windowDidExitFullScreen(windowID: mainID, isFullScreen: false) == nil,
+        "termination drops pending fullscreen hide"
+    )
+
+    // 10. Events for non-main windows are ignored.
+    lifecycle = MainWindowLifecycle(mainWindowID: "main")
+    _ = lifecycle.registerMainWindow(mainID)
+    lifecycle.windowWillEnterFullScreen(windowID: otherID)
+    Tally.expect(lifecycle.fullScreenState == .windowed, "non-main fullscreen event is ignored")
+    _ = lifecycle.windowDidEnterFullScreen(windowID: otherID)
+    Tally.expect(lifecycle.fullScreenState == .windowed, "non-main didEnterFullScreen is ignored")
+
+    // 11. Re-registering a recreated main window resets stale fullscreen transition state.
+    lifecycle.windowWillEnterFullScreen(windowID: mainID)
+    _ = lifecycle.registerMainWindow(otherID, isFullScreen: false)
+    Tally.expect(
+        lifecycle.fullScreenState == .windowed && !lifecycle.exitToggleDispatched && lifecycle.pendingHideToken == nil,
+        "new main window registration resets fullscreen and pending hide state"
+    )
+}
+
 runTerminationPolicyTests()
 runCloseAndHideTests()
 runReopenTests()
 runWindowSelectionAndVisibilityTests()
+runFullScreenCloseAndTransitionTests()
 
 print("\nMainWindowLifecycleTests: \(Tally.passed) passed, \(Tally.failed) failed")
 if Tally.failed > 0 {

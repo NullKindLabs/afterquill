@@ -19,9 +19,19 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     }
 
     private struct PendingUpdate {
+        let attemptID: UInt64
         let update: AvailableUpdate
         let feedURL: URL
         let enclosureURL: URL
+
+        var identity: InstallAttemptIdentity {
+            InstallAttemptIdentity(
+                attemptID: attemptID,
+                version: update.version,
+                tag: update.tag,
+                enclosureURL: enclosureURL
+            )
+        }
     }
 
     let configuration: UpdateConfiguration
@@ -37,6 +47,8 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     @Published private(set) var availableUpdate: AvailableUpdate?
     @Published private(set) var progress: UpdateProgressState?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var deferredInstallWaitingForIdle = false
+    @Published private(set) var waitingForSparkleAvailability = false
     @Published var isPopoverPresented = false
 
     private var started = false
@@ -44,6 +56,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     private var scheduler = BackgroundUpdateScheduler()
     private var fallbackState = GitHubFallbackState()
     private var timer: Timer?
+    private var deferredInstallTimer: Timer?
     private var metadataTask: Task<Void, Never>?
     private var pendingManualCheck = false
     private var errorOperation: ErrorOperation?
@@ -53,6 +66,9 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     private var sparkleBridge: HewnSparkleBridge?
     @Published private var sparkleStartupFailed = false
     private var pendingApprovedUpdate: PendingUpdate?
+    private var nextInstallAttemptID: UInt64 = 0
+    private var sparkleBusyRetries = 0
+    private var autoRestartAfterPrepare = false
     private var installInterlocked = false
     private var installApproved = false
     private var postponedRelaunch = false
@@ -69,6 +85,26 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
 
     var isUpdaterAvailable: Bool {
         configuration.isSparkleConfigured && !sparkleStartupFailed
+    }
+
+    var isDeferredInstallActive: Bool {
+        deferredInstallWaitingForIdle
+    }
+
+    var willAutoRestartWhenReady: Bool {
+        autoRestartAfterPrepare
+    }
+
+    var showsUpdateAndRestartAffordance: Bool {
+        UpdateActionPolicy.showsUpdateAndRestartAffordance(
+            phase: phase,
+            update: availableUpdate,
+            updaterAvailable: isUpdaterAvailable
+        )
+    }
+
+    func primaryAvailableAction(for update: AvailableUpdate) -> UpdateAvailableAction {
+        UpdateActionPolicy.primaryAction(for: update, updaterAvailable: isUpdaterAvailable)
     }
 
     private var backgroundChecksEnabled: Bool {
@@ -123,7 +159,8 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         }
         observeEnvironment()
 
-        guard isUpdaterAvailable, backgroundChecksEnabled else {
+        // Metadata checks run in-app independently of Sparkle availability.
+        guard backgroundChecksEnabled else {
             scheduleNextTimer()
             return
         }
@@ -135,6 +172,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         started = false
         timer?.invalidate()
         timer = nil
+        cancelDeferredInstall()
         terminationWatchdog?.cancel()
         terminationWatchdog = nil
         metadataTask?.cancel()
@@ -193,7 +231,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
 
     private func handleWake() {
         isAwake = true
-        guard started, isUpdaterAvailable, backgroundChecksEnabled else { return }
+        guard started, backgroundChecksEnabled else { return }
         guard !isAppBusy(), !isUpdateInstallInProgress else {
             scheduleNextTimer()
             return
@@ -214,7 +252,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     private func backgroundPreferenceChanged() {
         guard started else { return }
         if backgroundChecksEnabled {
-            guard isUpdaterAvailable, !scheduler.isInFlight else { return }
+            guard !scheduler.isInFlight else { return }
             attemptBackgroundCheck(trigger: .launch)
         } else {
             timer?.invalidate()
@@ -255,17 +293,14 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
             currentVersion: currentVersion,
             progress: progress,
             safe: safe,
-            configured: isUpdaterAvailable
+            configured: isUpdaterAvailable,
+            deferred: deferredInstallWaitingForIdle
         )
     }
 
     func handleIconClick() {
         switch phase {
         case .idle, .upToDate:
-            guard isUpdaterAvailable else {
-                openOfficialReleasesPage()
-                return
-            }
             if isPopoverPresented {
                 isPopoverPresented = false
                 if phase == .upToDate { phase = .idle }
@@ -275,17 +310,11 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         case .checking(let manual):
             if manual {
                 isPopoverPresented.toggle()
-            } else if isUpdaterAvailable {
-                triggerManualCheck()
             } else {
-                openOfficialReleasesPage()
+                triggerManualCheck()
             }
         case .available, .downloading, .extracting, .readyToRestart, .installing, .error:
-            if isUpdaterAvailable {
-                isPopoverPresented.toggle()
-            } else {
-                openOfficialReleasesPage()
-            }
+            isPopoverPresented.toggle()
         }
     }
 
@@ -303,14 +332,6 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     }
 
     func triggerManualCheck() {
-        guard isUpdaterAvailable else {
-            openOfficialReleasesPage()
-            return
-        }
-        if sparkleBridge == nil, !setupSparkleIfNeeded() {
-            openOfficialReleasesPage()
-            return
-        }
         if scheduler.isInFlight {
             pendingManualCheck = true
             errorMessage = nil
@@ -335,63 +356,271 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         runMetadataCheck(manual: true, startedAt: now)
     }
 
-    func beginUpdate() {
-        guard let update = availableUpdate,
-              update.isInstallable,
-              let feedURL = update.appcastFeedURL,
-              let enclosureURL = update.enclosureURL else {
-            openCurrentReleasePage()
+    func triggerUpdateAndRestartAffordance() {
+        switch phase {
+        case .available:
+            beginUpdateAndRestart()
+        case .readyToRestart:
+            restartToUpdate()
+        default:
+            isPopoverPresented = true
+        }
+    }
+
+    func beginUpdateAndRestart() {
+        guard phase == .available, let update = availableUpdate else {
+            isPopoverPresented = true
             return
         }
-        guard !isAppBusy() else {
+        guard update.canInstallWithSparkle(updaterAvailable: isUpdaterAvailable),
+              let feedURL = update.appcastFeedURL,
+              let enclosureURL = update.enclosureURL else {
+            isPopoverPresented = true
+            return
+        }
+        if deferredInstallWaitingForIdle {
+            isPopoverPresented = true
+            return
+        }
+        autoRestartAfterPrepare = true
+        errorMessage = nil
+        errorOperation = nil
+        if isAppBusy() {
+            waitingForSparkleAvailability = false
+            sparkleBusyRetries = 0
+            deferredInstallWaitingForIdle = true
+            isPopoverPresented = true
+            scheduleDeferredInstallCheck()
+            return
+        }
+        startSparkleInstall(update: update, feedURL: feedURL, enclosureURL: enclosureURL)
+    }
+
+    private func startSparkleInstall(
+        update: AvailableUpdate,
+        feedURL: URL,
+        enclosureURL: URL
+    ) {
+        guard !isUpdateInstallInProgress, pendingApprovedUpdate == nil else {
             isPopoverPresented = true
             return
         }
         guard let bridge = sparkleBridge ?? (setupSparkleIfNeeded() ? sparkleBridge : nil) else {
-            openCurrentReleasePage()
+            cancelDeferredInstall()
+            isPopoverPresented = true
             return
         }
-        pendingApprovedUpdate = PendingUpdate(
+        switch UpdateSparkleStartPolicy.decision(
+            canCheckForUpdates: bridge.canCheckForUpdates,
+            isUpdateSessionActive: isUpdateInstallInProgress || pendingApprovedUpdate != nil,
+            busyRetries: sparkleBusyRetries
+        ) {
+        case .startNow:
+            break
+        case .retryLater:
+            sparkleBusyRetries += 1
+            waitingForSparkleAvailability = true
+            deferredInstallWaitingForIdle = true
+            isPopoverPresented = true
+            scheduleDeferredInstallCheck()
+            return
+        case .failBusy:
+            cancelDeferredInstall()
+            errorMessage = "The updater is still busy with a previous attempt. Try again in a moment or download the DMG manually."
+            errorOperation = .update
+            phase = .error
+            isPopoverPresented = true
+            return
+        }
+
+        let previousPhase = phase
+        let previousFeedURLString = bridge.feedURLString
+        nextInstallAttemptID &+= 1
+        let attempt = PendingUpdate(
+            attemptID: nextInstallAttemptID,
             update: update,
             feedURL: feedURL,
             enclosureURL: enclosureURL
         )
+        bridge.feedURLString = feedURL.absoluteString
+        pendingApprovedUpdate = attempt
+        phase = .downloading
+        guard bridge.checkForUpdates() else {
+            bridge.feedURLString = previousFeedURLString
+            pendingApprovedUpdate = nil
+            phase = previousPhase
+            switch UpdateSparkleStartPolicy.decision(
+                canCheckForUpdates: false,
+                isUpdateSessionActive: false,
+                busyRetries: sparkleBusyRetries
+            ) {
+            case .retryLater:
+                sparkleBusyRetries += 1
+                waitingForSparkleAvailability = true
+                deferredInstallWaitingForIdle = true
+                isPopoverPresented = true
+                scheduleDeferredInstallCheck()
+            case .failBusy, .startNow:
+                cancelDeferredInstall()
+                errorMessage = "The updater is still busy with a previous attempt. Try again in a moment or download the DMG manually."
+                errorOperation = .update
+                phase = .error
+                isPopoverPresented = true
+            }
+            return
+        }
+
+        deferredInstallTimer?.invalidate()
+        deferredInstallTimer = nil
+        deferredInstallWaitingForIdle = false
+        waitingForSparkleAvailability = false
+        sparkleBusyRetries = 0
         errorMessage = nil
         errorOperation = nil
         progress = nil
         downloadReceivedBytes = 0
         downloadExpectedBytes = nil
-        phase = .downloading
         isPopoverPresented = true
-        bridge.feedURLString = feedURL.absoluteString
-        bridge.checkForUpdates()
+    }
+
+    func cancelDeferredInstall() {
+        deferredInstallTimer?.invalidate()
+        deferredInstallTimer = nil
+        deferredInstallWaitingForIdle = false
+        waitingForSparkleAvailability = false
+        sparkleBusyRetries = 0
+        autoRestartAfterPrepare = false
+    }
+
+    private func scheduleDeferredInstallCheck() {
+        deferredInstallTimer?.invalidate()
+        deferredInstallTimer = nil
+        guard started, deferredInstallWaitingForIdle, !terminationPending else { return }
+        let next = Timer(timeInterval: 1.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.attemptDeferredInstallIfIdle()
+            }
+        }
+        RunLoop.main.add(next, forMode: .common)
+        deferredInstallTimer = next
+    }
+
+    private func attemptDeferredInstallIfIdle() {
+        deferredInstallTimer = nil
+        guard started else {
+            cancelDeferredInstall()
+            return
+        }
+        guard deferredInstallWaitingForIdle, !terminationPending else {
+            return
+        }
+        guard UpdateOneClickPolicy.shouldResumeDeferred(
+            deferredWaitingForIdle: deferredInstallWaitingForIdle,
+            terminationPending: terminationPending,
+            isSafeToRestart: !isAppBusy()
+        ) else {
+            // Do not burn Sparkle-busy retries while waiting for active app work to finish.
+            waitingForSparkleAvailability = false
+            scheduleDeferredInstallCheck()
+            return
+        }
+        if phase == .readyToRestart, let pending = pendingApprovedUpdate {
+            attemptApprovedRestartIfIdle(
+                expectedIdentity: pending.identity,
+                requireAutoRestartIntent: true
+            )
+            return
+        }
+        if phase == .available,
+           let update = availableUpdate,
+           update.canInstallWithSparkle(updaterAvailable: isUpdaterAvailable),
+           let feedURL = update.appcastFeedURL,
+           let enclosureURL = update.enclosureURL {
+            startSparkleInstall(update: update, feedURL: feedURL, enclosureURL: enclosureURL)
+            return
+        }
+        cancelDeferredInstall()
     }
 
     func cancelDownload() {
         guard phase == .downloading else { return }
-        sparkleBridge?.cancelDownload()
+        cancelDeferredInstall()
         pendingApprovedUpdate = nil
         progress = nil
         downloadReceivedBytes = 0
         downloadExpectedBytes = nil
         phase = availableUpdate == nil ? .idle : .available
+        sparkleBridge?.cancelActiveCheck()
+        sparkleBridge?.cancelDownload()
     }
 
     func restartToUpdate() {
         guard phase == .readyToRestart,
-              pendingApprovedUpdate != nil,
-              !isAppBusy(),
-              let bridge = sparkleBridge else {
+              let pending = pendingApprovedUpdate,
+              sparkleBridge != nil else {
             isPopoverPresented = true
+            return
+        }
+        autoRestartAfterPrepare = true
+        if isAppBusy() {
+            waitingForSparkleAvailability = false
+            deferredInstallWaitingForIdle = true
+            isPopoverPresented = true
+            scheduleDeferredInstallCheck()
+            return
+        }
+        attemptApprovedRestartIfIdle(
+            expectedIdentity: pending.identity,
+            requireAutoRestartIntent: true
+        )
+    }
+
+    private func attemptApprovedRestartIfIdle(
+        expectedIdentity: InstallAttemptIdentity,
+        requireAutoRestartIntent: Bool
+    ) {
+        guard started,
+              !terminationPending,
+              phase == .readyToRestart,
+              let pending = pendingApprovedUpdate,
+              let bridge = sparkleBridge else {
+            return
+        }
+        if requireAutoRestartIntent && !autoRestartAfterPrepare {
+            return
+        }
+        guard expectedIdentity == pending.identity else {
+            return
+        }
+        guard !isAppBusy() else {
+            waitingForSparkleAvailability = false
+            deferredInstallWaitingForIdle = true
+            scheduleDeferredInstallCheck()
+            return
+        }
+        guard UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: expectedIdentity,
+            current: pending.identity,
+            autoRestartRequested: requireAutoRestartIntent ? autoRestartAfterPrepare : true,
+            terminationPending: terminationPending,
+            isSafeToRestart: true
+        ) else {
             return
         }
         if !installInterlocked {
             guard engageInstallInterlock() else {
-                isPopoverPresented = true
+                waitingForSparkleAvailability = false
+                deferredInstallWaitingForIdle = true
+                scheduleDeferredInstallCheck()
                 return
             }
             installInterlocked = true
         }
+        deferredInstallTimer?.invalidate()
+        deferredInstallTimer = nil
+        deferredInstallWaitingForIdle = false
+        waitingForSparkleAvailability = false
+        sparkleBusyRetries = 0
         errorMessage = nil
         errorOperation = nil
         phase = .installing
@@ -406,6 +635,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
 
     func cancelStagedUpdate() {
         guard phase == .readyToRestart else { return }
+        cancelDeferredInstall()
         sparkleBridge?.skipReadyInstall()
         postponedRelaunch = false
         releaseInstallInterlockIfNeeded()
@@ -424,6 +654,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     /// Called from `applicationShouldTerminate`. Sparkle's prepared installer can otherwise
     /// finish on app exit, so cancel any staged update that the user did not choose to restart.
     func prepareForTermination() -> NSApplication.TerminateReply {
+        cancelDeferredInstall()
         switch phase {
         case .readyToRestart:
             if postponedRelaunch {
@@ -483,17 +714,29 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     }
 
     func retry() {
-        if errorOperation == .update,
+        if phase == .error,
+           errorOperation == .update,
+           !isUpdateInstallInProgress,
+           pendingApprovedUpdate == nil,
            let update = availableUpdate,
-           update.isInstallable {
-            guard !isAppBusy() else {
-                isPopoverPresented = true
-                return
-            }
+           update.canInstallWithSparkle(updaterAvailable: isUpdaterAvailable) {
             errorMessage = nil
-            beginUpdate()
+            errorOperation = nil
+            phase = .available
+            beginUpdateAndRestart()
         } else {
             triggerManualCheck()
+        }
+    }
+
+    func downloadCurrentDMG() {
+        guard let update = availableUpdate,
+              let dmgURL = update.validatedDMGURL else {
+            openCurrentReleasePage()
+            return
+        }
+        if !NSWorkspace.shared.open(dmgURL) {
+            openCurrentReleasePage()
         }
     }
 
@@ -513,7 +756,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     // MARK: - Background scheduling
 
     private func attemptBackgroundCheck(trigger: UpdateCheckTrigger) {
-        guard started, isUpdaterAvailable, backgroundChecksEnabled else {
+        guard started, backgroundChecksEnabled else {
             scheduleNextTimer()
             return
         }
@@ -537,7 +780,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     private func scheduleNextTimer() {
         timer?.invalidate()
         timer = nil
-        guard started, isUpdaterAvailable, backgroundChecksEnabled, isAwake else { return }
+        guard started, backgroundChecksEnabled, isAwake else { return }
         guard !scheduler.isInFlight else { return }
 
         let now = clock()
@@ -564,7 +807,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
 
     private func timerFired() {
         timer = nil
-        guard started, isUpdaterAvailable, backgroundChecksEnabled, isAwake else { return }
+        guard started, backgroundChecksEnabled, isAwake else { return }
         if isAppBusy() || isUpdateInstallInProgress {
             scheduleNextTimer()
             return
@@ -611,6 +854,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
             }
             switch outcome {
             case .upToDate:
+                cancelDeferredInstall()
                 availableUpdate = nil
                 progress = nil
                 errorMessage = nil
@@ -620,18 +864,19 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
                     isPopoverPresented = true
                 }
             case .available(let update):
+                if deferredInstallWaitingForIdle,
+                   (availableUpdate?.version != update.version
+                        || !update.canInstallWithSparkle(updaterAvailable: isUpdaterAvailable)) {
+                    cancelDeferredInstall()
+                }
                 availableUpdate = update
                 progress = nil
                 errorMessage = nil
                 errorOperation = nil
                 phase = .available
                 if treatAsManual {
-                    if update.isInstallable {
-                        isPopoverPresented = true
-                    } else {
-                        isPopoverPresented = false
-                        openReleasePage(update.releasePageURL)
-                    }
+                    // Never open a browser during a version check; present choices in-place.
+                    isPopoverPresented = true
                 }
             }
         case .failure(let failure):
@@ -649,14 +894,6 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
             // Background failures are silent and keep the existing indicator state.
         }
         scheduleNextTimer()
-    }
-
-    private func openReleasePage(_ url: URL) {
-        if TrustedUpdateSource.isTrustedReleasePage(url) {
-            _ = NSWorkspace.shared.open(url)
-        } else {
-            openOfficialReleasesPage()
-        }
     }
 
     // MARK: - Metadata fetching
@@ -779,18 +1016,20 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         }
 
         var parsed: AppcastDocument?
-        for candidate in appcastCandidates where isTrustedAppcastURL(candidate, tag: validated.tag) {
-            do {
-                let data: Data
-                if candidate == endpoints.workerAppcastURL {
-                    data = try await service.fetchWorkerAppcast()
-                } else {
-                    data = try await service.fetchAppcast(url: candidate)
+        if isUpdaterAvailable {
+            for candidate in appcastCandidates where isTrustedAppcastURL(candidate, tag: validated.tag) {
+                do {
+                    let data: Data
+                    if candidate == endpoints.workerAppcastURL {
+                        data = try await service.fetchWorkerAppcast()
+                    } else {
+                        data = try await service.fetchAppcast(url: candidate)
+                    }
+                    parsed = try AppcastParser.parse(data: data)
+                    break
+                } catch {
+                    continue
                 }
-                parsed = try AppcastParser.parse(data: data)
-                break
-            } catch {
-                continue
             }
         }
         return UpdatePlanner.evaluate(
@@ -798,7 +1037,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
             appcast: parsed,
             // Sparkle downloads the feed again when the user chooses Update. Give it the release
             // asset, so that step needs only GitHub, which also hosts the update itself.
-            appcastFeedURL: validated.trustedAssetURL(named: "appcast.xml"),
+            appcastFeedURL: isUpdaterAvailable ? validated.trustedAssetURL(named: "appcast.xml") : nil,
             currentVersion: current,
             currentMacOSVersion: configuration.currentMacOSVersion
         )
@@ -863,9 +1102,16 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         }
         guard !isAppBusy() else {
             pendingApprovedUpdate = nil
-            sparkleBridge?.dismissFoundUpdate()
             progress = nil
-            phase = availableUpdate == nil ? .idle : .available
+            if autoRestartAfterPrepare && !terminationPending {
+                deferredInstallWaitingForIdle = true
+                phase = availableUpdate == nil ? .idle : .available
+                sparkleBridge?.dismissFoundUpdate()
+                scheduleDeferredInstallCheck()
+            } else {
+                phase = availableUpdate == nil ? .idle : .available
+                sparkleBridge?.dismissFoundUpdate()
+            }
             isPopoverPresented = true
             return
         }
@@ -907,6 +1153,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
 
     func didFinishPreparingUpdateForRestart() {
         if terminationPending {
+            cancelDeferredInstall()
             sparkleBridge?.skipReadyInstall()
             pendingApprovedUpdate = nil
             progress = nil
@@ -918,7 +1165,31 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         postponedRelaunch = false
         progress = nil
         phase = .readyToRestart
-        presentUpdatePopoverIfIdle()
+
+        switch UpdateOneClickPolicy.decisionOnPrepared(
+            autoRestartRequested: autoRestartAfterPrepare,
+            terminationPending: terminationPending,
+            isSafeToRestart: !isAppBusy()
+        ) {
+        case .installNow:
+            guard let expectedIdentity = pendingApprovedUpdate?.identity else {
+                presentUpdatePopoverIfIdle()
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.attemptApprovedRestartIfIdle(
+                    expectedIdentity: expectedIdentity,
+                    requireAutoRestartIntent: true
+                )
+            }
+        case .deferUntilIdle:
+            waitingForSparkleAvailability = false
+            deferredInstallWaitingForIdle = true
+            scheduleDeferredInstallCheck()
+            presentUpdatePopoverIfIdle()
+        case .waitForUserRestart:
+            presentUpdatePopoverIfIdle()
+        }
     }
 
     private func presentUpdatePopoverIfIdle() {
@@ -934,6 +1205,10 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         releaseInstallInterlockIfNeeded()
         progress = nil
         phase = .readyToRestart
+        if autoRestartAfterPrepare && !terminationPending {
+            deferredInstallWaitingForIdle = true
+            scheduleDeferredInstallCheck()
+        }
         presentUpdatePopoverIfIdle()
     }
 
@@ -951,10 +1226,14 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
             presentUpdatePopoverIfIdle()
             return
         }
+        deferredInstallTimer?.invalidate()
+        deferredInstallTimer = nil
+        deferredInstallWaitingForIdle = false
         phase = .installing
     }
 
     func didFinishInstallation(relaunched: Bool) {
+        cancelDeferredInstall()
         releaseInstallInterlockIfNeeded()
         postponedRelaunch = false
         pendingApprovedUpdate = nil
@@ -968,6 +1247,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
 
     func didFail(error: Error) {
         let wasUpdate = pendingApprovedUpdate != nil || isUpdateInstallInProgress
+        cancelDeferredInstall()
         releaseInstallInterlockIfNeeded()
         postponedRelaunch = false
         pendingApprovedUpdate = nil
@@ -982,6 +1262,7 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
     }
 
     func didNotFindUpdate(error: Error) {
+        cancelDeferredInstall()
         releaseInstallInterlockIfNeeded()
         postponedRelaunch = false
         pendingApprovedUpdate = nil
@@ -999,6 +1280,9 @@ final class UpdateController: NSObject, ObservableObject, HewnSparkleBridgeDeleg
         releaseInstallInterlockIfNeeded()
         postponedRelaunch = false
         pendingApprovedUpdate = nil
+        if phase == .downloading || phase == .extracting || phase == .readyToRestart {
+            cancelDeferredInstall()
+        }
         if phase == .downloading || phase == .extracting {
             progress = nil
             phase = availableUpdate == nil ? .idle : .available

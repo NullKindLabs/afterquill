@@ -1,7 +1,86 @@
 import SwiftUI
 
-/// One compact dynamic update control in the sidebar footer, adjacent to offline status.
-struct UpdateStatusButton: View {
+/// Persistent sidebar footer showing local model readiness alongside the single
+/// context-appropriate update control and its anchored popover.
+struct UpdateSidebarFooter: View {
+    @ObservedObject var updates: UpdateController
+    let isAppWorkBusy: Bool
+    let modelReady: Bool
+
+    @Environment(\.hewnAccent) private var accent
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var accentColor: Color {
+        accent.palette(isDark: colorScheme == .dark).primaryFill
+    }
+
+    private var showsOneClickAction: Bool {
+        updates.showsUpdateAndRestartAffordance
+    }
+
+    var body: some View {
+        let presentation = updates.presentation(safe: !isAppWorkBusy)
+        VStack(alignment: .leading, spacing: 6) {
+            if showsOneClickAction {
+                Button {
+                    updates.triggerUpdateAndRestartAffordance()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise.circle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text(updates.isDeferredInstallActive ? "Queued · Restart" : "Update and Restart")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(accentColor.opacity(colorScheme == .dark ? 0.16 : 0.11))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(presentation.tooltip)
+                .accessibilityLabel(Text(presentation.accessibilityLabel))
+                .accessibilityHint(Text(presentation.tooltip))
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(modelReady ? Color(red: 0.30, green: 0.80, blue: 0.58) : Color(red: 0.94, green: 0.68, blue: 0.24))
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(modelReady ? "Offline ready" : "Model needed")
+                    .font(.system(size: 11.5))
+                    .quietInk()
+                    .lineLimit(1)
+                if !showsOneClickAction {
+                    UpdateStatusButton(
+                        updates: updates,
+                        isAppWorkBusy: isAppWorkBusy
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .popover(isPresented: $updates.isPopoverPresented, arrowEdge: .bottom) {
+            UpdatePopover(updates: updates, isAppWorkBusy: isAppWorkBusy)
+                .frame(width: 340)
+        }
+        .onChange(of: updates.isPopoverPresented) { presented in
+            if !presented {
+                updates.popoverDidDismiss()
+            }
+        }
+    }
+}
+
+/// Compact inline update status/refresh icon control inside the sidebar footer.
+private struct UpdateStatusButton: View {
     @ObservedObject var updates: UpdateController
     let isAppWorkBusy: Bool
 
@@ -36,18 +115,9 @@ struct UpdateStatusButton: View {
         .accessibilityLabel(Text(presentation.accessibilityLabel))
         .accessibilityValue(Text(presentation.accessibilityValue ?? ""))
         .accessibilityHint(Text(presentation.tooltip))
-        .popover(isPresented: $updates.isPopoverPresented, arrowEdge: .bottom) {
-            UpdatePopover(updates: updates, isAppWorkBusy: isAppWorkBusy)
-                .frame(width: 320)
-        }
         .onAppear { syncSpin() }
         .onChange(of: presentation.animates) { _ in syncSpin() }
         .onChange(of: reduceMotion) { _ in syncSpin() }
-        .onChange(of: updates.isPopoverPresented) { presented in
-            if !presented {
-                updates.popoverDidDismiss()
-            }
-        }
     }
 
     private func syncSpin() {
@@ -157,6 +227,7 @@ private struct UpdatePopover: View {
                     .controlSize(.small)
             case .available:
                 if let update = updates.availableUpdate {
+                    let action = updates.primaryAvailableAction(for: update)
                     Text("Afterquill \(update.version)")
                         .font(.system(size: 14, weight: .semibold))
                     Text("You have \(updates.currentVersion).")
@@ -171,40 +242,82 @@ private struct UpdatePopover: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxHeight: 180)
-                    if !update.isInstallable {
+                    switch action {
+                    case .sparkleUpdateAndRestart:
+                        if updates.isDeferredInstallActive {
+                            Text(updates.waitingForSparkleAvailability
+                                 ? "Finishing the previous update attempt. Update and Restart will start automatically in a moment."
+                                 : "Update and Restart is queued and will begin automatically once recording, transcribing, recovering or reviewing finishes.")
+                                .font(.system(size: 11.5))
+                                .quietInk()
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                Button("Cancel") { updates.cancelDeferredInstall() }
+                                    .controlSize(.small)
+                                Button("Later") { updates.later() }
+                                    .controlSize(.small)
+                                Spacer(minLength: 0)
+                            }
+                        } else {
+                            if !safe {
+                                Text("Work is in progress. Selecting Update and Restart will wait safely until recording, transcribing, recovering or reviewing finishes.")
+                                    .font(.system(size: 11.5))
+                                    .quietInk()
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack(spacing: 10) {
+                                HewnPrimaryButton("Update and Restart") {
+                                    updates.beginUpdateAndRestart()
+                                }
+                                .controlSize(.small)
+                                Button("Later") { updates.later() }
+                                    .controlSize(.small)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    case .downloadDMG:
+                        Text(updates.isUpdaterAvailable
+                             ? "This release can’t be installed automatically. Download the official macOS DMG to install manually."
+                             : "This build doesn’t support automatic updates. Download the official macOS DMG to install manually.")
+                            .font(.system(size: 11.5))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            HewnPrimaryButton("Download DMG") {
+                                updates.downloadCurrentDMG()
+                            }
+                            .controlSize(.small)
+                            Button("Release Page") {
+                                updates.openCurrentReleasePage()
+                            }
+                            .controlSize(.small)
+                            Button("Later") { updates.later() }
+                                .controlSize(.small)
+                            Spacer(minLength: 0)
+                        }
+                    case .openReleasePage:
                         Text("This release can’t be installed automatically. Open the official GitHub release page to download it manually.")
                             .font(.system(size: 11.5))
                             .quietInk()
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if !safe {
-                        Text("Finish recording, transcribing, recovering or reviewing before updating.")
-                            .font(.system(size: 11.5))
-                            .quietInk()
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    HStack(spacing: 10) {
-                        if update.isInstallable {
-                            HewnPrimaryButton("Update") {
-                                updates.beginUpdate()
-                            }
-                            .controlSize(.small)
-                            .disabled(!safe)
-                        } else {
+                        HStack(spacing: 10) {
                             HewnPrimaryButton("Open GitHub Release") {
                                 updates.openCurrentReleasePage()
                             }
                             .controlSize(.small)
+                            Button("Later") { updates.later() }
+                                .controlSize(.small)
+                            Spacer(minLength: 0)
                         }
-                        Button("Later") { updates.later() }
-                            .controlSize(.small)
-                        Spacer(minLength: 0)
                     }
                 }
             case .downloading:
                 Text("Downloading update…")
                     .font(.system(size: 14, weight: .semibold))
                 progressView
-                Text("You can keep working. Afterquill won’t install or restart until you choose.")
+                Text(updates.willAutoRestartWhenReady
+                     ? "Afterquill will verify the update and restart once ready and idle."
+                     : "You can keep working. Afterquill won’t install or restart until you choose.")
                     .font(.system(size: 11.5))
                     .quietInk()
                     .fixedSize(horizontal: false, vertical: true)
@@ -217,7 +330,9 @@ private struct UpdatePopover: View {
                 Text("Preparing update…")
                     .font(.system(size: 14, weight: .semibold))
                 progressView
-                Text("Afterquill will ask before restarting.")
+                Text(updates.willAutoRestartWhenReady
+                     ? "Afterquill will restart once verified and idle."
+                     : "Afterquill will ask before restarting.")
                     .font(.system(size: 11.5))
                     .quietInk()
             case .readyToRestart:
@@ -229,23 +344,37 @@ private struct UpdatePopover: View {
                         .quietInk()
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !safe {
-                    Text("Finish recording, transcribing, recovering or reviewing before restarting.")
+                if updates.isDeferredInstallActive {
+                    Text("Afterquill will restart automatically once recording, transcribing, recovering or reviewing finishes.")
                         .font(.system(size: 11.5))
                         .quietInk()
                         .fixedSize(horizontal: false, vertical: true)
-                }
-                HStack(spacing: 10) {
-                    HewnPrimaryButton("Restart to Update") {
-                        updates.restartToUpdate()
+                    HStack(spacing: 10) {
+                        Button("Cancel Update") { updates.cancelStagedUpdate() }
+                            .controlSize(.small)
+                        Button("Later") { updates.later() }
+                            .controlSize(.small)
+                        Spacer(minLength: 0)
                     }
-                    .controlSize(.small)
-                    .disabled(!safe || updates.availableUpdate == nil)
-                    Button("Later") { updates.later() }
+                } else {
+                    if !safe {
+                        Text("Work is in progress. Selecting Update and Restart will restart automatically once idle.")
+                            .font(.system(size: 11.5))
+                            .quietInk()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 8) {
+                        HewnPrimaryButton("Update and Restart") {
+                            updates.restartToUpdate()
+                        }
                         .controlSize(.small)
-                    Button("Cancel Update") { updates.cancelStagedUpdate() }
-                        .controlSize(.small)
-                    Spacer(minLength: 0)
+                        .disabled(updates.availableUpdate == nil)
+                        Button("Later") { updates.later() }
+                            .controlSize(.small)
+                        Button("Cancel Update") { updates.cancelStagedUpdate() }
+                            .controlSize(.small)
+                        Spacer(minLength: 0)
+                    }
                 }
             case .installing:
                 HStack(spacing: 8) {
@@ -266,10 +395,22 @@ private struct UpdatePopover: View {
                 HStack(spacing: 8) {
                     Button("Retry") { updates.retry() }
                         .controlSize(.small)
-                    Button("Open GitHub Releases") {
-                        updates.openOfficialReleasesPage()
+                    if let update = updates.availableUpdate, update.hasValidatedDMG {
+                        Button("Download DMG") {
+                            updates.downloadCurrentDMG()
+                        }
+                        .controlSize(.small)
+                    } else if updates.availableUpdate != nil {
+                        Button("Release Page") {
+                            updates.openCurrentReleasePage()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button("Open GitHub Releases") {
+                            updates.openOfficialReleasesPage()
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                     Button("Later") { updates.later() }
                         .controlSize(.small)
                 }

@@ -464,12 +464,168 @@ struct AvailableUpdate: Equatable, Sendable {
     let notes: String
     let releasePageURL: URL
     let assetName: String
+    let dmgURL: URL?
     let enclosureURL: URL?
     let appcastFeedURL: URL?
     let edSignaturePresent: Bool
 
+    init(
+        version: String,
+        tag: String,
+        notes: String,
+        releasePageURL: URL,
+        assetName: String,
+        dmgURL: URL? = nil,
+        enclosureURL: URL?,
+        appcastFeedURL: URL?,
+        edSignaturePresent: Bool
+    ) {
+        self.version = version
+        self.tag = tag
+        self.notes = notes
+        self.releasePageURL = releasePageURL
+        self.assetName = assetName
+        self.dmgURL = dmgURL
+        self.enclosureURL = enclosureURL
+        self.appcastFeedURL = appcastFeedURL
+        self.edSignaturePresent = edSignaturePresent
+    }
+
     var isInstallable: Bool {
         enclosureURL != nil && appcastFeedURL != nil && edSignaturePresent
+    }
+
+    var validatedDMGURL: URL? {
+        guard let dmgURL else { return nil }
+        let expectedName = TrustedUpdateSource.expectedMacDMGName(version: version)
+        return TrustedUpdateSource.isTrustedAssetURL(dmgURL, tag: tag, assetName: expectedName)
+            ? dmgURL
+            : nil
+    }
+
+    var hasValidatedDMG: Bool {
+        validatedDMGURL != nil
+    }
+
+    func canInstallWithSparkle(updaterAvailable: Bool) -> Bool {
+        updaterAvailable && isInstallable
+    }
+}
+
+enum UpdateAvailableAction: Equatable, Sendable {
+    case sparkleUpdateAndRestart
+    case downloadDMG(URL)
+    case openReleasePage(URL)
+}
+
+enum UpdateActionPolicy {
+    static func primaryAction(
+        for update: AvailableUpdate,
+        updaterAvailable: Bool
+    ) -> UpdateAvailableAction {
+        if update.canInstallWithSparkle(updaterAvailable: updaterAvailable) {
+            return .sparkleUpdateAndRestart
+        }
+        if let dmgURL = update.validatedDMGURL {
+            return .downloadDMG(dmgURL)
+        }
+        return .openReleasePage(update.releasePageURL)
+    }
+
+    static func showsUpdateAndRestartAffordance(
+        phase: UpdatePhase,
+        update: AvailableUpdate?,
+        updaterAvailable: Bool
+    ) -> Bool {
+        switch phase {
+        case .available:
+            guard let update else { return false }
+            return update.canInstallWithSparkle(updaterAvailable: updaterAvailable)
+        case .readyToRestart:
+            return updaterAvailable && update != nil
+        case .idle, .checking, .upToDate, .downloading, .extracting, .installing, .error:
+            return false
+        }
+    }
+}
+
+enum UpdateReadyDecision: Equatable, Sendable {
+    case installNow
+    case deferUntilIdle
+    case waitForUserRestart
+}
+
+struct InstallAttemptIdentity: Equatable, Sendable {
+    let attemptID: UInt64
+    let version: String
+    let tag: String
+    let enclosureURL: URL
+}
+
+enum UpdateSparkleStartDecision: Equatable, Sendable {
+    case startNow
+    case retryLater
+    case failBusy
+}
+
+enum UpdateSparkleStartPolicy {
+    static let maxBusyRetries = 5
+
+    static func decision(
+        canCheckForUpdates: Bool,
+        isUpdateSessionActive: Bool,
+        busyRetries: Int,
+        maxBusyRetries: Int = maxBusyRetries
+    ) -> UpdateSparkleStartDecision {
+        guard !isUpdateSessionActive else {
+            return .retryLater
+        }
+        if canCheckForUpdates {
+            return .startNow
+        }
+        return busyRetries < maxBusyRetries ? .retryLater : .failBusy
+    }
+}
+
+enum UpdateOneClickPolicy {
+    static func decisionOnPrepared(
+        autoRestartRequested: Bool,
+        terminationPending: Bool,
+        isSafeToRestart: Bool
+    ) -> UpdateReadyDecision {
+        guard autoRestartRequested, !terminationPending else {
+            return .waitForUserRestart
+        }
+        return isSafeToRestart ? .installNow : .deferUntilIdle
+    }
+
+    static func shouldResumeDeferred(
+        deferredWaitingForIdle: Bool,
+        terminationPending: Bool,
+        isSafeToRestart: Bool
+    ) -> Bool {
+        deferredWaitingForIdle && !terminationPending && isSafeToRestart
+    }
+
+    static func shouldExecuteAutoRestart(
+        expected: InstallAttemptIdentity,
+        current: InstallAttemptIdentity?,
+        autoRestartRequested: Bool,
+        terminationPending: Bool,
+        isSafeToRestart: Bool
+    ) -> Bool {
+        guard autoRestartRequested,
+              !terminationPending,
+              isSafeToRestart,
+              let current else {
+            return false
+        }
+        return expected == current
+            && TrustedUpdateSource.isTrustedAssetURL(
+                current.enclosureURL,
+                tag: current.tag,
+                assetName: TrustedUpdateSource.expectedMacZipName(version: current.version)
+            )
     }
 }
 
@@ -1051,12 +1207,15 @@ enum UpdatePlanner {
             return .upToDate
         }
         let assetName = TrustedUpdateSource.expectedMacZipName(version: release.versionString)
+        let dmgAssetName = TrustedUpdateSource.expectedMacDMGName(version: release.versionString)
+        let dmgURL = release.trustedAssetURL(named: dmgAssetName)
         let available = AvailableUpdate(
             version: release.versionString,
             tag: release.tag,
             notes: UpdateNotes.plainNotes(from: release.release.body),
             releasePageURL: release.releasePageURL,
             assetName: assetName,
+            dmgURL: dmgURL,
             enclosureURL: nil,
             appcastFeedURL: nil,
             edSignaturePresent: false
@@ -1076,6 +1235,7 @@ enum UpdatePlanner {
             notes: available.notes,
             releasePageURL: release.releasePageURL,
             assetName: assetName,
+            dmgURL: dmgURL,
             enclosureURL: selected.enclosureURL,
             appcastFeedURL: feedURL,
             edSignaturePresent: true
@@ -1393,10 +1553,11 @@ struct UpdatePresentation: Equatable, Sendable {
         currentVersion: String,
         progress: UpdateProgressState?,
         safe: Bool,
-        configured: Bool = true
+        configured: Bool = true,
+        deferred: Bool = false
     ) -> UpdatePresentation {
         let base = "Afterquill \(currentVersion)"
-        let manualHint = configured ? "Check for updates" : "Check for updates on GitHub"
+        let manualHint = "Check for updates"
         func accessibility(_ text: String) -> String {
             "\(text). Afterquill version \(currentVersion)."
         }
@@ -1408,7 +1569,7 @@ struct UpdatePresentation: Equatable, Sendable {
                 animates: false,
                 usesAccent: false,
                 tooltip: "\(base) — \(manualHint)",
-                accessibilityLabel: accessibility(configured ? "Check for updates" : "Check for updates on GitHub"),
+                accessibilityLabel: accessibility(manualHint),
                 accessibilityValue: nil
             )
         case .checking(let manual):
@@ -1427,7 +1588,7 @@ struct UpdatePresentation: Equatable, Sendable {
                 animates: false,
                 usesAccent: false,
                 tooltip: "\(base) — \(manualHint)",
-                accessibilityLabel: accessibility(configured ? "Check for updates" : "Check for updates on GitHub"),
+                accessibilityLabel: accessibility(manualHint),
                 accessibilityValue: nil
             )
         case .upToDate:
@@ -1441,19 +1602,44 @@ struct UpdatePresentation: Equatable, Sendable {
             )
         case .available:
             let version = update?.version ?? "new version"
-            let installable = update?.isInstallable == true
+            if update?.canInstallWithSparkle(updaterAvailable: configured) == true {
+                let tooltipText: String
+                let labelText: String
+                if deferred {
+                    tooltipText = "\(base) — Update and Restart to \(version) after current work finishes"
+                    labelText = "Update and Restart to Afterquill \(version) deferred until current work finishes"
+                } else if !safe {
+                    tooltipText = "\(base) — Update and Restart to \(version) after current work finishes"
+                    labelText = "Update and Restart to Afterquill \(version) after current work finishes"
+                } else {
+                    tooltipText = "\(base) — Update and Restart to \(version)"
+                    labelText = "Update and Restart to Afterquill \(version)"
+                }
+                return UpdatePresentation(
+                    icon: .readyToRestart,
+                    animates: false,
+                    usesAccent: true,
+                    tooltip: tooltipText,
+                    accessibilityLabel: accessibility(labelText),
+                    accessibilityValue: nil
+                )
+            }
+            if update?.hasValidatedDMG == true {
+                return UpdatePresentation(
+                    icon: .downloadAvailable,
+                    animates: false,
+                    usesAccent: true,
+                    tooltip: "\(base) — Afterquill \(version) available (Download DMG)",
+                    accessibilityLabel: accessibility("Afterquill \(version) available. Download macOS DMG for manual install"),
+                    accessibilityValue: nil
+                )
+            }
             return UpdatePresentation(
                 icon: .downloadAvailable,
                 animates: false,
                 usesAccent: true,
-                tooltip: installable
-                    ? "\(base) — Update \(version) available"
-                    : "\(base) — Update \(version) available on GitHub",
-                accessibilityLabel: accessibility(
-                    installable
-                        ? "Update to Afterquill \(version) available"
-                        : "Afterquill \(version) available on GitHub"
-                ),
+                tooltip: "\(base) — Update \(version) available on GitHub",
+                accessibilityLabel: accessibility("Afterquill \(version) available on GitHub"),
                 accessibilityValue: nil
             )
         case .downloading:
@@ -1480,9 +1666,14 @@ struct UpdatePresentation: Equatable, Sendable {
             )
         case .readyToRestart:
             let version = update?.version ?? "the update"
-            let ready = safe
-                ? "Restart to update to \(version)"
-                : "Restart to update to \(version) after current work finishes"
+            let ready: String
+            if deferred {
+                ready = "Update \(version) ready; will restart after current work finishes"
+            } else if safe {
+                ready = "Update and Restart to \(version)"
+            } else {
+                ready = "Restart to update to \(version) after current work finishes"
+            }
             return UpdatePresentation(
                 icon: .readyToRestart,
                 animates: false,

@@ -472,12 +472,37 @@ do {
     simulatedInterruptedSamples = []
     check(!simulatedProcessingActive && simulatedInterruptedSamples.isEmpty, "Simulation cleanup")
 
+    let dmgName = "Afterquill_\(version)_aarch64.dmg"
+    let dmgURLString = "https://github.com/NullKindLabs/afterquill/releases/download/\(tag)/\(dmgName)"
     let manualAvailable = AvailableUpdate(
         version: version,
         tag: tag,
         notes: "Notes",
         releasePageURL: URL(string: releasePageString)!,
         assetName: zipName,
+        dmgURL: URL(string: dmgURLString)!,
+        enclosureURL: nil,
+        appcastFeedURL: nil,
+        edSignaturePresent: false
+    )
+    let manualNoDMG = AvailableUpdate(
+        version: version,
+        tag: tag,
+        notes: "Notes",
+        releasePageURL: URL(string: releasePageString)!,
+        assetName: zipName,
+        dmgURL: nil,
+        enclosureURL: nil,
+        appcastFeedURL: nil,
+        edSignaturePresent: false
+    )
+    let badDMG = AvailableUpdate(
+        version: version,
+        tag: tag,
+        notes: "Notes",
+        releasePageURL: URL(string: releasePageString)!,
+        assetName: zipName,
+        dmgURL: URL(string: "https://evil.example/\(dmgName)")!,
         enclosureURL: nil,
         appcastFeedURL: nil,
         edSignaturePresent: false
@@ -488,9 +513,276 @@ do {
         notes: "Notes",
         releasePageURL: URL(string: releasePageString)!,
         assetName: zipName,
+        dmgURL: URL(string: dmgURLString)!,
         enclosureURL: URL(string: zipURLString)!,
         appcastFeedURL: URL(string: appcastURLString)!,
         edSignaturePresent: true
+    )
+
+    // Validated DMG URL & Sparkle eligibility checks
+    expectEqual(manualAvailable.validatedDMGURL?.absoluteString, dmgURLString, "Official DMG URL accepted")
+    check(manualAvailable.hasValidatedDMG, "Manual release reports validated DMG")
+    check(!manualNoDMG.hasValidatedDMG, "Release without DMG has no validated DMG")
+    expectEqual(badDMG.validatedDMGURL, nil, "Untrusted DMG URL rejected")
+    check(!badDMG.hasValidatedDMG, "Untrusted DMG fails validation")
+    check(installable.canInstallWithSparkle(updaterAvailable: true), "Signed release eligible when Sparkle is configured")
+    check(!installable.canInstallWithSparkle(updaterAvailable: false), "Signed release falls back to manual when Sparkle is unconfigured (e.g. beta.2 bootstrap)")
+    check(!manualAvailable.canInstallWithSparkle(updaterAvailable: true), "Unsigned release is not Sparkle-eligible")
+
+    // Action selection policy
+    expectEqual(
+        UpdateActionPolicy.primaryAction(for: installable, updaterAvailable: true),
+        .sparkleUpdateAndRestart,
+        "Configured build + valid signed appcast uses one-action Update and Restart"
+    )
+    expectEqual(
+        UpdateActionPolicy.primaryAction(for: installable, updaterAvailable: false),
+        .downloadDMG(URL(string: dmgURLString)!),
+        "Unconfigured build falls back to validated official DMG download"
+    )
+    expectEqual(
+        UpdateActionPolicy.primaryAction(for: manualAvailable, updaterAvailable: true),
+        .downloadDMG(URL(string: dmgURLString)!),
+        "Configured build without signed appcast falls back to validated official DMG download"
+    )
+    expectEqual(
+        UpdateActionPolicy.primaryAction(for: badDMG, updaterAvailable: false),
+        .openReleasePage(URL(string: releasePageString)!),
+        "Untrusted DMG falls back to official release page"
+    )
+    expectEqual(
+        UpdateActionPolicy.primaryAction(for: manualNoDMG, updaterAvailable: false),
+        .openReleasePage(URL(string: releasePageString)!),
+        "Missing DMG falls back to official release page"
+    )
+
+    // UpdatePlanner attaches validated DMG for both signed and manual releases
+    let releaseWithDMG = try! UpdateReleaseValidator.validate(makeRelease(version: version, assets: [
+        GitHubReleaseAsset(name: zipName, browserDownloadURL: zipURLString),
+        GitHubReleaseAsset(name: dmgName, browserDownloadURL: dmgURLString),
+        GitHubReleaseAsset(name: "appcast.xml", browserDownloadURL: appcastURLString),
+    ]))
+    if case .available(let dmgManual) = UpdatePlanner.evaluate(
+        release: releaseWithDMG,
+        appcast: nil,
+        appcastFeedURL: nil,
+        currentVersion: SemanticVersion("0.1.0-alpha.3")!,
+        currentMacOSVersion: SemanticVersion("13.0.0")!
+    ) {
+        check(!dmgManual.isInstallable, "Missing appcast stays non-installable")
+        expectEqual(dmgManual.validatedDMGURL?.absoluteString, dmgURLString, "Planner preserves validated DMG for manual fallback")
+    } else {
+        check(false, "Expected available manual release with DMG")
+    }
+    let parsedAppcast = try! AppcastParser.parse(data: makeAppcastXML())
+    if case .available(let dmgSigned) = UpdatePlanner.evaluate(
+        release: releaseWithDMG,
+        appcast: parsedAppcast,
+        appcastFeedURL: URL(string: appcastURLString)!,
+        currentVersion: SemanticVersion("0.1.0-alpha.3")!,
+        currentMacOSVersion: SemanticVersion("13.0.0")!
+    ) {
+        check(dmgSigned.isInstallable, "Signed appcast stays installable")
+        expectEqual(dmgSigned.validatedDMGURL?.absoluteString, dmgURLString, "Planner preserves validated DMG alongside signed appcast")
+    } else {
+        check(false, "Expected available signed release with DMG")
+    }
+
+    // Sidebar Update and Restart affordance policy
+    check(
+        UpdateActionPolicy.showsUpdateAndRestartAffordance(phase: .available, update: installable, updaterAvailable: true),
+        "Eligible Sparkle release shows Update and Restart affordance"
+    )
+    check(
+        !UpdateActionPolicy.showsUpdateAndRestartAffordance(phase: .available, update: installable, updaterAvailable: false),
+        "Unconfigured build does not show Update and Restart affordance"
+    )
+    check(
+        !UpdateActionPolicy.showsUpdateAndRestartAffordance(phase: .available, update: manualAvailable, updaterAvailable: true),
+        "Unsigned release does not show Update and Restart affordance"
+    )
+    check(
+        UpdateActionPolicy.showsUpdateAndRestartAffordance(phase: .readyToRestart, update: installable, updaterAvailable: true),
+        "Staged Sparkle update shows Update and Restart affordance"
+    )
+    check(
+        !UpdateActionPolicy.showsUpdateAndRestartAffordance(phase: .idle, update: nil, updaterAvailable: true),
+        "Idle phase hides Update and Restart affordance"
+    )
+
+    // One-action install & defer-when-busy policy
+    expectEqual(
+        UpdateOneClickPolicy.decisionOnPrepared(autoRestartRequested: true, terminationPending: false, isSafeToRestart: true),
+        .installNow,
+        "One-action request installs immediately when idle"
+    )
+    expectEqual(
+        UpdateOneClickPolicy.decisionOnPrepared(autoRestartRequested: true, terminationPending: false, isSafeToRestart: false),
+        .deferUntilIdle,
+        "One-action request defers when busy"
+    )
+    expectEqual(
+        UpdateOneClickPolicy.decisionOnPrepared(autoRestartRequested: false, terminationPending: false, isSafeToRestart: true),
+        .waitForUserRestart,
+        "Resumed update without explicit action waits for user restart"
+    )
+    expectEqual(
+        UpdateOneClickPolicy.decisionOnPrepared(autoRestartRequested: true, terminationPending: true, isSafeToRestart: true),
+        .waitForUserRestart,
+        "Pending termination prevents auto-restart"
+    )
+    check(
+        UpdateOneClickPolicy.shouldResumeDeferred(deferredWaitingForIdle: true, terminationPending: false, isSafeToRestart: true),
+        "Deferred install resumes once idle"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldResumeDeferred(deferredWaitingForIdle: true, terminationPending: false, isSafeToRestart: false),
+        "Deferred install stays queued while busy"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldResumeDeferred(deferredWaitingForIdle: true, terminationPending: true, isSafeToRestart: true),
+        "Deferred install does not run during termination"
+    )
+
+    // Sparkle busy/retry policy avoids stalling in .downloading or wiping live sessions
+    expectEqual(
+        UpdateSparkleStartPolicy.decision(canCheckForUpdates: true, isUpdateSessionActive: false, busyRetries: 0),
+        .startNow,
+        "Idle Sparkle starts immediately"
+    )
+    expectEqual(
+        UpdateSparkleStartPolicy.decision(canCheckForUpdates: true, isUpdateSessionActive: true, busyRetries: 0),
+        .retryLater,
+        "Active update session never restarts Sparkle check"
+    )
+    expectEqual(
+        UpdateSparkleStartPolicy.decision(canCheckForUpdates: false, isUpdateSessionActive: false, busyRetries: 0),
+        .retryLater,
+        "Temporarily busy Sparkle retries instead of stalling"
+    )
+    expectEqual(
+        UpdateSparkleStartPolicy.decision(
+            canCheckForUpdates: false,
+            isUpdateSessionActive: false,
+            busyRetries: UpdateSparkleStartPolicy.maxBusyRetries - 1
+        ),
+        .retryLater,
+        "Final retry attempt still allowed before failing"
+    )
+    expectEqual(
+        UpdateSparkleStartPolicy.decision(
+            canCheckForUpdates: false,
+            isUpdateSessionActive: false,
+            busyRetries: UpdateSparkleStartPolicy.maxBusyRetries
+        ),
+        .failBusy,
+        "Persistently busy Sparkle surfaces error after retry budget"
+    )
+
+    // Next-turn auto-restart callback identity and intent checks
+    let attempt1 = InstallAttemptIdentity(
+        attemptID: 1,
+        version: version,
+        tag: tag,
+        enclosureURL: URL(string: zipURLString)!
+    )
+    let attempt2 = InstallAttemptIdentity(
+        attemptID: 2,
+        version: version,
+        tag: tag,
+        enclosureURL: URL(string: zipURLString)!
+    )
+    let differentVersion = InstallAttemptIdentity(
+        attemptID: 1,
+        version: "0.1.0-alpha.16",
+        tag: "v0.1.0-alpha.16",
+        enclosureURL: URL(string: "https://github.com/NullKindLabs/afterquill/releases/download/v0.1.0-alpha.16/Afterquill_0.1.0-alpha.16_aarch64.app.zip")!
+    )
+    let untrustedAttempt = InstallAttemptIdentity(
+        attemptID: 1,
+        version: version,
+        tag: tag,
+        enclosureURL: URL(string: "https://evil.example/\(zipName)")!
+    )
+    check(
+        UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: attempt1,
+            autoRestartRequested: true,
+            terminationPending: false,
+            isSafeToRestart: true
+        ),
+        "Matching attempt identity with active user intent proceeds"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: attempt1,
+            autoRestartRequested: false,
+            terminationPending: false,
+            isSafeToRestart: true
+        ),
+        "Cancelled user intent blocks next-turn auto-restart"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: attempt2,
+            autoRestartRequested: true,
+            terminationPending: false,
+            isSafeToRestart: true
+        ),
+        "Stale callback from earlier attempt cannot install later attempt"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: differentVersion,
+            autoRestartRequested: true,
+            terminationPending: false,
+            isSafeToRestart: true
+        ),
+        "Version mismatch blocks next-turn auto-restart"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: nil,
+            autoRestartRequested: true,
+            terminationPending: false,
+            isSafeToRestart: true
+        ),
+        "Cleared pending update blocks next-turn auto-restart"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: attempt1,
+            autoRestartRequested: true,
+            terminationPending: false,
+            isSafeToRestart: false
+        ),
+        "Busy app blocks next-turn auto-restart"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: attempt1,
+            current: attempt1,
+            autoRestartRequested: true,
+            terminationPending: true,
+            isSafeToRestart: true
+        ),
+        "Pending termination blocks next-turn auto-restart"
+    )
+    check(
+        !UpdateOneClickPolicy.shouldExecuteAutoRestart(
+            expected: untrustedAttempt,
+            current: untrustedAttempt,
+            autoRestartRequested: true,
+            terminationPending: false,
+            isSafeToRestart: true
+        ),
+        "Untrusted enclosure URL blocks next-turn auto-restart"
     )
 
     let idle = UpdatePresentation.make(phase: .idle, update: nil, currentVersion: version, progress: nil, safe: true)
@@ -503,17 +795,28 @@ do {
     let backgroundChecking = UpdatePresentation.make(phase: .checking(manual: false), update: nil, currentVersion: version, progress: nil, safe: true)
     check(!backgroundChecking.animates && backgroundChecking.icon == .idleRefresh, "Background check never animates")
     let availableInstallable = UpdatePresentation.make(phase: .available, update: installable, currentVersion: version, progress: nil, safe: true)
-    check(availableInstallable.icon == .downloadAvailable && availableInstallable.usesAccent, "Available update shows accent download arrow")
+    check(availableInstallable.icon == .readyToRestart && availableInstallable.usesAccent, "Eligible Sparkle update shows Update and Restart icon")
+    check(availableInstallable.tooltip.contains("Update and Restart"), "Eligible Sparkle tooltip says Update and Restart")
     check(availableInstallable.tooltip.contains(version), "Available tooltip includes version")
+    let availableDeferred = UpdatePresentation.make(phase: .available, update: installable, currentVersion: version, progress: nil, safe: false, configured: true, deferred: true)
+    check(availableDeferred.tooltip.contains("after current work finishes"), "Deferred available update reflects busy deferral")
     let availableManual = UpdatePresentation.make(phase: .available, update: manualAvailable, currentVersion: version, progress: nil, safe: true)
-    check(availableManual.icon == .downloadAvailable && availableManual.usesAccent, "Manual fallback still signals available update")
-    check(availableManual.accessibilityLabel.contains("GitHub"), "Manual fallback accessibility says GitHub")
+    check(availableManual.icon == .downloadAvailable && availableManual.usesAccent, "Manual DMG fallback still signals available update")
+    check(availableManual.tooltip.contains("Download DMG"), "Manual DMG fallback tooltip mentions Download DMG")
+    check(availableManual.accessibilityLabel.contains("DMG"), "Manual DMG fallback accessibility mentions DMG")
+    let availableReleasePageOnly = UpdatePresentation.make(phase: .available, update: manualNoDMG, currentVersion: version, progress: nil, safe: true)
+    check(availableReleasePageOnly.accessibilityLabel.contains("GitHub"), "No-DMG fallback accessibility says GitHub")
+    let availableUnconfiguredSigned = UpdatePresentation.make(phase: .available, update: installable, currentVersion: version, progress: nil, safe: true, configured: false)
+    check(availableUnconfiguredSigned.icon == .downloadAvailable && availableUnconfiguredSigned.tooltip.contains("Download DMG"), "Unconfigured build presents DMG fallback even when release has appcast")
     let readyBusy = UpdatePresentation.make(phase: .readyToRestart, update: installable, currentVersion: version, progress: nil, safe: false)
     check(readyBusy.tooltip.contains("after current work finishes"), "Ready state reflects busy work")
+    let readyDeferred = UpdatePresentation.make(phase: .readyToRestart, update: installable, currentVersion: version, progress: nil, safe: false, configured: true, deferred: true)
+    check(readyDeferred.tooltip.contains("will restart after current work finishes"), "Deferred ready state explains automatic restart once idle")
     let error = UpdatePresentation.make(phase: .error, update: nil, currentVersion: version, progress: nil, safe: true)
     check(error.icon == .error, "Error state has retry/error icon")
     let unconfigured = UpdatePresentation.make(phase: .idle, update: nil, currentVersion: version, progress: nil, safe: true, configured: false)
-    check(unconfigured.tooltip.contains("GitHub"), "Unconfigured updater tooltip points to GitHub")
+    check(!unconfigured.tooltip.contains("GitHub"), "Unconfigured updater checks in-app instead of opening GitHub")
+    check(unconfigured.tooltip.contains("Check for updates"), "Unconfigured updater tooltip invites in-app check")
 
     let download = UpdateProgressState(kind: .download(received: 50, expected: 100))
     expectEqual(download.fraction, 0.5, "Download fraction")

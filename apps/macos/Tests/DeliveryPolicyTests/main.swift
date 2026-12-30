@@ -1742,8 +1742,8 @@ do {
 
     for raw in ["", "unknown", "legacy-theme"] {
         expect(
-            StudioTheme.resolve(raw) == .seaGlass,
-            "StudioTheme.resolve(\"\(raw)\") falls back to seaGlass"
+            StudioTheme.resolve(raw) == .iris,
+            "StudioTheme.resolve(\"\(raw)\") falls back to iris"
         )
     }
 } catch {

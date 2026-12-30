@@ -442,16 +442,15 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Check for updates in the background")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("Silently checks official release metadata at launch, every five minutes while awake, and after an overdue wake. Downloads happen only after you choose Update and restart only when you choose Restart. Only the app version is sent; there is no telemetry and no dictation content is included.")
+                            Text("Silently checks official release metadata at launch, every five minutes while awake, and after an overdue wake. Only the app version is sent; there is no telemetry and no dictation content is included. Nothing downloads or restarts automatically until you choose.")
                                 .font(.system(size: 12))
                                 .quietInk()
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .disabled(!updaterConfigured)
                     Text(updaterConfigured
-                         ? "Turn this off to check manually from the sidebar only. Manual fallback to the official GitHub release page always remains available."
-                         : "This build doesn’t include an update key, so checking for updates always opens the official GitHub release page manually.")
+                         ? "Turn this off to check manually from the sidebar only. Manual DMG and GitHub release-page fallback always remain available."
+                         : "This build doesn’t include an update key. Checks still run in-app, and newer releases offer the official macOS DMG for manual installation.")
                         .font(.system(size: 11.5))
                         .quietInk()
                         .fixedSize(horizontal: false, vertical: true)

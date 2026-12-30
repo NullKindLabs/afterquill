@@ -21,11 +21,12 @@ struct IconPalette: Equatable {
         self.white = white
     }
     static let seaGlass = Self(0x08191E, 0x183C3D, 0x89EFDA, 0xB4FBE3, 0x41C5B6, 0x148073, 0x043439, 0xEAFFF8)
+    static let iris = Self(0x17132B, 0x413361, 0xC6B5FF, 0xE4D9FF, 0x9D84F8, 0x7454BC, 0x302058, 0xFBF6FF)
 }
 
 enum LogoFinish: String, CaseIterable {
     case original, mint, lagoon, foam
-    static let standard: Self = .mint
+    static let standard: Self = .lagoon
     static let key = "afterquill.logoFinish"
     var title: String { rawValue.capitalized }
     func tile(_ palette: IconPalette) -> LinearGradient {
@@ -60,7 +61,7 @@ enum LogoFinish: String, CaseIterable {
         }
         let effectiveKey = self == .original ? rawValue : "\(rawValue)|\(palette.bright)"
         if Self.lastAppliedKey == effectiveKey { return true }
-        if self == .standard && palette == .seaGlass {
+        if self == .standard && palette == .iris {
             // Load the packaged icon explicitly so any leftover Icon\r from alpha.10 is not shown.
             if let url = Bundle.main.url(forResource: "icon", withExtension: "icns"),
                let packaged = NSImage(contentsOf: url) {
@@ -91,7 +92,7 @@ struct BrandMark: View {
     var size: CGFloat = 24
     var showTile: Bool = true
     var finish: LogoFinish = .standard
-    var palette: IconPalette = .seaGlass
+    var palette: IconPalette = .iris
 
     var body: some View {
         let side = max(1, size)

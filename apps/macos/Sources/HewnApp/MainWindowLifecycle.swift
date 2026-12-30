@@ -13,10 +13,24 @@ struct MainWindowDescriptor: Equatable, Sendable {
     let isMiniaturized: Bool
 }
 
+enum MainWindowFullScreenState: Equatable, Sendable {
+    case windowed
+    case entering
+    case fullScreen
+    case exiting
+}
+
 enum MainWindowCloseAction: Equatable, Sendable {
-    case hideAndPreventClose(token: UInt64)
+    case deferHide(token: UInt64)
     case alreadyPendingHide
     case forwardClose
+}
+
+enum MainWindowDeferredHideAction: Equatable, Sendable {
+    case hideNow
+    case exitFullScreen
+    case waitForFullScreenExit
+    case ignore
 }
 
 enum MainWindowReopenAction: Equatable, Sendable {
@@ -36,7 +50,10 @@ struct MainWindowLifecycle: Equatable, Sendable {
     private(set) var trackedWindowID: ObjectIdentifier?
     private(set) var hasConfiguredInitialWindow = false
     private(set) var isTerminating = false
+    private(set) var fullScreenState: MainWindowFullScreenState = .windowed
     private(set) var pendingHideToken: UInt64?
+    private(set) var exitToggleDispatched = false
+    private var awaitingPostExitStyleCheck = false
     private(set) var pendingReopenToken: UInt64?
     private var hideGeneration: UInt64 = 0
     private var reopenGeneration: UInt64 = 0
@@ -49,8 +66,16 @@ struct MainWindowLifecycle: Equatable, Sendable {
     }
 
     /// Records the configured main window and returns whether it should be centered (initial setup only).
-    mutating func registerMainWindow(_ windowID: ObjectIdentifier) -> Bool {
-        trackedWindowID = windowID
+    mutating func registerMainWindow(_ windowID: ObjectIdentifier, isFullScreen: Bool = false) -> Bool {
+        if trackedWindowID != windowID {
+            trackedWindowID = windowID
+            pendingHideToken = nil
+            exitToggleDispatched = false
+            awaitingPostExitStyleCheck = false
+            fullScreenState = isFullScreen ? .fullScreen : .windowed
+        } else {
+            syncFullScreenFlag(isFullScreen, windowID: windowID)
+        }
         pendingReopenToken = nil
         let shouldCenter = !hasConfiguredInitialWindow
         hasConfiguredInitialWindow = true
@@ -58,32 +83,121 @@ struct MainWindowLifecycle: Equatable, Sendable {
     }
 
     /// Decides how to handle a close request (red close button or Cmd-W).
-    mutating func requestClose(windowID: ObjectIdentifier) -> MainWindowCloseAction {
+    mutating func requestClose(windowID: ObjectIdentifier, isFullScreen: Bool = false) -> MainWindowCloseAction {
         guard !isTerminating, trackedWindowID == windowID else {
             return .forwardClose
         }
+        syncFullScreenFlag(isFullScreen, windowID: windowID)
         if pendingHideToken != nil {
             return .alreadyPendingHide
         }
         hideGeneration &+= 1
         pendingHideToken = hideGeneration
-        return .hideAndPreventClose(token: hideGeneration)
+        awaitingPostExitStyleCheck = false
+        return .deferHide(token: hideGeneration)
     }
 
-    /// Consumes a queued deferred hide only if no show/reopen/termination superseded it.
-    mutating func consumePendingHide(token: UInt64, windowID: ObjectIdentifier) -> Bool {
+    /// Resolves a deferred close/hide action on the next main-loop turn using live AppKit state.
+    /// Guarantees we never call `orderOut` on a window that is in or transitioning through full screen.
+    mutating func resolveDeferredHide(
+        token: UInt64,
+        windowID: ObjectIdentifier,
+        isFullScreen: Bool = false
+    ) -> MainWindowDeferredHideAction {
         guard !isTerminating, pendingHideToken == token, trackedWindowID == windowID else {
-            return false
+            return .ignore
         }
+        let wasPostExitCheck = awaitingPostExitStyleCheck
+        awaitingPostExitStyleCheck = false
+        syncFullScreenFlag(isFullScreen, windowID: windowID)
+        switch fullScreenState {
+        case .windowed:
+            pendingHideToken = nil
+            exitToggleDispatched = false
+            return .hideNow
+        case .entering, .exiting:
+            return .waitForFullScreenExit
+        case .fullScreen:
+            if wasPostExitCheck {
+                // Exit notification fired, yet live styleMask is still `.fullScreen` on the next
+                // main-loop turn. Cancel instead of looping toggles or leaving close wedged.
+                pendingHideToken = nil
+                exitToggleDispatched = false
+                return .ignore
+            }
+            if exitToggleDispatched {
+                return .waitForFullScreenExit
+            }
+            exitToggleDispatched = true
+            return .exitFullScreen
+        }
+    }
+
+    mutating func windowWillEnterFullScreen(windowID: ObjectIdentifier) {
+        guard trackedWindowID == windowID else { return }
+        fullScreenState = .entering
+        exitToggleDispatched = false
+        awaitingPostExitStyleCheck = false
+    }
+
+    mutating func windowDidEnterFullScreen(windowID: ObjectIdentifier) -> UInt64? {
+        guard trackedWindowID == windowID else { return nil }
+        fullScreenState = .fullScreen
+        exitToggleDispatched = false
+        awaitingPostExitStyleCheck = false
+        return isTerminating ? nil : pendingHideToken
+    }
+
+    mutating func windowDidFailToEnterFullScreen(
+        windowID: ObjectIdentifier,
+        isFullScreen: Bool = false
+    ) -> UInt64? {
+        guard trackedWindowID == windowID else { return nil }
+        exitToggleDispatched = false
+        awaitingPostExitStyleCheck = false
+        fullScreenState = isFullScreen ? .fullScreen : .windowed
+        return isTerminating ? nil : pendingHideToken
+    }
+
+    mutating func windowWillExitFullScreen(windowID: ObjectIdentifier) {
+        guard trackedWindowID == windowID else { return }
+        fullScreenState = .exiting
+        exitToggleDispatched = true
+        awaitingPostExitStyleCheck = false
+    }
+
+    mutating func windowDidExitFullScreen(
+        windowID: ObjectIdentifier,
+        isFullScreen: Bool = false
+    ) -> UInt64? {
+        guard trackedWindowID == windowID else { return nil }
+        exitToggleDispatched = false
+        fullScreenState = isFullScreen ? .fullScreen : .windowed
+        guard !isTerminating, let token = pendingHideToken else {
+            return nil
+        }
+        // Defer live styleMask verification to the next main-loop turn: hides if cleared, or
+        // cancels safely if still `.fullScreen` so subsequent closes can retry cleanly.
+        awaitingPostExitStyleCheck = true
+        return token
+    }
+
+    mutating func windowDidFailToExitFullScreen(windowID: ObjectIdentifier, isFullScreen: Bool = true) {
+        guard trackedWindowID == windowID else { return }
+        exitToggleDispatched = false
+        awaitingPostExitStyleCheck = false
+        fullScreenState = isFullScreen ? .fullScreen : .windowed
+        // Never hide after a failed fullscreen exit; cancel so the user isn't left with a black Space.
         pendingHideToken = nil
-        return true
     }
 
     /// Cancels any queued hide so showing or reopening the window always wins the race.
+    /// Does not clear `exitToggleDispatched` so rapid close-reopen-close cannot double-toggle AppKit.
     @discardableResult
     mutating func requestShow() -> Bool {
         let hadPendingHide = pendingHideToken != nil
         pendingHideToken = nil
+        awaitingPostExitStyleCheck = false
         hideGeneration &+= 1
         return hadPendingHide
     }
@@ -117,9 +231,20 @@ struct MainWindowLifecycle: Equatable, Sendable {
     mutating func markTerminating() {
         isTerminating = true
         pendingHideToken = nil
+        awaitingPostExitStyleCheck = false
         pendingReopenToken = nil
         hideGeneration &+= 1
         reopenGeneration &+= 1
+    }
+
+    private mutating func syncFullScreenFlag(_ isFullScreen: Bool, windowID: ObjectIdentifier) {
+        guard trackedWindowID == windowID else { return }
+        if isFullScreen && fullScreenState == .windowed {
+            fullScreenState = .fullScreen
+        } else if !isFullScreen && fullScreenState == .fullScreen {
+            fullScreenState = .windowed
+            exitToggleDispatched = false
+        }
     }
 
     static func isMainWindowCandidate(_ descriptor: MainWindowDescriptor) -> Bool {

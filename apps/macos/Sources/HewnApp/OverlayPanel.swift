@@ -83,8 +83,11 @@ struct RecordingIndicatorView: View {
 
     var body: some View {
         let theme = StudioTheme.resolve(raw)
-        let wave = custom || (raw.isEmpty && state.appSettings.accent != .graphite)
-            ? state.appSettings.accent.indicatorWave : theme.ink(true)
+        let wave = StudioTheme.resolvedAccentOverride(
+            storedTheme: raw,
+            useOverride: custom,
+            accent: state.appSettings.accent
+        )?.indicatorWave ?? theme.ink(true)
         let still = state.effectiveReduceMotion
         let phase = OverlayIndicatorPhase.resolve(
             indicatorVisible: state.indicatorVisible,

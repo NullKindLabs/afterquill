@@ -89,7 +89,7 @@ NS_SWIFT_UI_ACTOR
 - (BOOL)startUpdating
     NS_SWIFT_NAME(startUpdating());
 
-- (void)checkForUpdates
+- (BOOL)checkForUpdates
     NS_SWIFT_NAME(checkForUpdates());
 
 - (void)confirmInstallFoundUpdate
