@@ -58,18 +58,27 @@ private final class WeakWindowDelegate: @unchecked Sendable {
     }
 }
 
-/// Preserves SwiftUI's internal NSWindowDelegate while intercepting close on the main window.
+/// Preserves SwiftUI's internal NSWindowDelegate while intercepting close and fullscreen failure
+/// callbacks on the main window.
 @MainActor
 private final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
+    enum FullScreenFailure {
+        case enter
+        case exit
+    }
+
     private nonisolated let forwarded: WeakWindowDelegate
     private let shouldCloseHandler: @MainActor (NSWindow) -> Bool
+    private let fullScreenFailureHandler: @MainActor (NSWindow, FullScreenFailure) -> Void
 
     init(
         forwarding original: (any NSWindowDelegate)?,
-        shouldClose: @escaping @MainActor (NSWindow) -> Bool
+        shouldClose: @escaping @MainActor (NSWindow) -> Bool,
+        onFullScreenFailure: @escaping @MainActor (NSWindow, FullScreenFailure) -> Void
     ) {
         self.forwarded = WeakWindowDelegate(original)
         self.shouldCloseHandler = shouldClose
+        self.fullScreenFailureHandler = onFullScreenFailure
         super.init()
     }
 
@@ -82,6 +91,22 @@ private final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
             return true
         }
         return false
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        fullScreenFailureHandler(window, .enter)
+        if let original = forwarded.delegate(),
+           original.responds(to: #selector(NSWindowDelegate.windowDidFailToEnterFullScreen(_:))) {
+            original.windowDidFailToEnterFullScreen?(window)
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        fullScreenFailureHandler(window, .exit)
+        if let original = forwarded.delegate(),
+           original.responds(to: #selector(NSWindowDelegate.windowDidFailToExitFullScreen(_:))) {
+            original.windowDidFailToExitFullScreen?(window)
+        }
     }
 
     nonisolated override func responds(to aSelector: Selector!) -> Bool {
@@ -125,6 +150,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowDelegateProxy: MainWindowDelegateProxy?
     private var lifecycle = MainWindowLifecycle(mainWindowID: HewnMacApp.mainWindowID)
 
+    override init() {
+        super.init()
+        // Run before SwiftUI evaluates RootView so @AppStorage reads migrated defaults on frame 1.
+        AppearanceDefaultsMigration.migrateIfNeeded(
+            in: .standard,
+            legacyAccent: state.appSettings.accent,
+            settingsReadFailed: state.settingsReadFailed
+        )
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
@@ -146,6 +181,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self,
             selector: #selector(handleWindowDidBecomeMain(_:)),
             name: NSWindow.didBecomeMainNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowWillEnterFullScreen(_:)),
+            name: NSWindow.willEnterFullScreenNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidEnterFullScreen(_:)),
+            name: NSWindow.didEnterFullScreenNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowWillExitFullScreen(_:)),
+            name: NSWindow.willExitFullScreenNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidExitFullScreen(_:)),
+            name: NSWindow.didExitFullScreenNotification,
             object: nil
         )
 
@@ -183,11 +242,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         lifecycle.markTerminating()
-        NotificationCenter.default.removeObserver(
-            self,
-            name: NSWindow.didBecomeMainNotification,
-            object: nil
-        )
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didBecomeMainNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.willEnterFullScreenNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.didEnterFullScreenNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.willExitFullScreenNotification, object: nil)
+        center.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: nil)
         updates.stop()
         state.shutdown()
     }
@@ -205,16 +265,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureMainWindowIfNeeded(window)
     }
 
+    @objc private func handleWindowWillEnterFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, mainWindow === window else { return }
+        lifecycle.windowWillEnterFullScreen(windowID: ObjectIdentifier(window))
+    }
+
+    @objc private func handleWindowDidEnterFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, mainWindow === window else { return }
+        scheduleDeferredHide(
+            window,
+            token: lifecycle.windowDidEnterFullScreen(windowID: ObjectIdentifier(window))
+        )
+    }
+
+    @objc private func handleWindowWillExitFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, mainWindow === window else { return }
+        lifecycle.windowWillExitFullScreen(windowID: ObjectIdentifier(window))
+    }
+
+    @objc private func handleWindowDidExitFullScreen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, mainWindow === window else { return }
+        scheduleDeferredHide(
+            window,
+            token: lifecycle.windowDidExitFullScreen(
+                windowID: ObjectIdentifier(window),
+                isFullScreen: window.styleMask.contains(.fullScreen)
+            )
+        )
+    }
+
+    private func handleFullScreenFailure(_ window: NSWindow, kind: MainWindowDelegateProxy.FullScreenFailure) {
+        guard mainWindow === window else { return }
+        let isFullScreen = window.styleMask.contains(.fullScreen)
+        switch kind {
+        case .enter:
+            scheduleDeferredHide(
+                window,
+                token: lifecycle.windowDidFailToEnterFullScreen(
+                    windowID: ObjectIdentifier(window),
+                    isFullScreen: isFullScreen
+                )
+            )
+        case .exit:
+            lifecycle.windowDidFailToExitFullScreen(
+                windowID: ObjectIdentifier(window),
+                isFullScreen: isFullScreen
+            )
+        }
+    }
+
+    private func scheduleDeferredHide(_ window: NSWindow, token: UInt64?) {
+        guard let token else { return }
+        // Defer visibility/fullscreen mutations until AppKit finishes unwinding the current
+        // close or notification callback; requestShow/markTerminating cancels stale hides.
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.performDeferredHide(window, token: token)
+        }
+    }
+
     private func handleWindowShouldClose(_ sender: NSWindow) -> Bool {
         guard mainWindow === sender else { return true }
-        switch lifecycle.requestClose(windowID: ObjectIdentifier(sender)) {
-        case .hideAndPreventClose(let token):
-            // Defer orderOut until AppKit finishes unwinding the close action so window visibility
-            // is not mutated mid-close; requestShow/markTerminating cancels stale hides.
-            DispatchQueue.main.async { [weak self, weak sender] in
-                guard let self, let sender else { return }
-                self.performDeferredHide(sender, token: token)
-            }
+        switch lifecycle.requestClose(
+            windowID: ObjectIdentifier(sender),
+            isFullScreen: sender.styleMask.contains(.fullScreen)
+        ) {
+        case .deferHide(let token):
+            scheduleDeferredHide(sender, token: token)
             return false
         case .alreadyPendingHide:
             return false
@@ -225,9 +342,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func performDeferredHide(_ sender: NSWindow, token: UInt64) {
         guard mainWindow === sender else { return }
-        guard lifecycle.consumePendingHide(token: token, windowID: ObjectIdentifier(sender)) else { return }
-        sender.orderOut(nil)
-        WindowVisibilityMonitor.notifyWindowChanged(sender)
+        switch lifecycle.resolveDeferredHide(
+            token: token,
+            windowID: ObjectIdentifier(sender),
+            isFullScreen: sender.styleMask.contains(.fullScreen)
+        ) {
+        case .hideNow:
+            sender.orderOut(nil)
+            WindowVisibilityMonitor.notifyWindowChanged(sender)
+        case .exitFullScreen:
+            sender.toggleFullScreen(nil)
+        case .waitForFullScreenExit, .ignore:
+            break
+        }
     }
 
     private func finishReopenCheck(token: UInt64) {
@@ -281,10 +408,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let original = window.delegate
-        let proxy = MainWindowDelegateProxy(forwarding: original) { [weak self] sender in
-            guard let self else { return true }
-            return self.handleWindowShouldClose(sender)
-        }
+        let proxy = MainWindowDelegateProxy(
+            forwarding: original,
+            shouldClose: { [weak self] sender in
+                guard let self else { return true }
+                return self.handleWindowShouldClose(sender)
+            },
+            onFullScreenFailure: { [weak self] window, kind in
+                self?.handleFullScreenFailure(window, kind: kind)
+            }
+        )
         mainWindowDelegateProxy = proxy
         window.delegate = proxy
     }
@@ -292,7 +425,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureMainWindowIfNeeded(_ window: NSWindow) {
         guard mainWindow !== window else { return }
         mainWindow = window
-        let shouldCenter = lifecycle.registerMainWindow(ObjectIdentifier(window))
+        let shouldCenter = lifecycle.registerMainWindow(
+            ObjectIdentifier(window),
+            isFullScreen: window.styleMask.contains(.fullScreen)
+        )
         installWindowDelegateProxy(on: window)
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -483,7 +619,17 @@ struct RootView: View {
         .trackWindowVisibility()
         .background(Color.clear)
         .ignoresSafeArea(.container, edges: .top)
-        .environment(\.hewnAccent, StudioInk(theme: theme, override: custom || raw.isEmpty ? state.appSettings.accent : nil))
+        .environment(
+            \.hewnAccent,
+            StudioInk(
+                theme: theme,
+                override: StudioTheme.resolvedAccentOverride(
+                    storedTheme: raw,
+                    useOverride: custom,
+                    accent: state.appSettings.accent
+                )
+            )
+        )
         .onAppear { refreshIcon() }
         .onChange(of: logo) { _ in refreshIcon() }
         .onChange(of: theme) { _ in refreshIcon() }
@@ -549,21 +695,11 @@ struct RootView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(state.speechModelInstalled != nil ? Color(red: 0.30, green: 0.80, blue: 0.58) : Color(red: 0.94, green: 0.68, blue: 0.24))
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(state.speechModelInstalled != nil ? "Offline ready" : "Model needed")
-                    .font(.system(size: 11.5))
-                    .quietInk()
-                    .lineLimit(1)
-                UpdateStatusButton(
-                    updates: updates,
-                    isAppWorkBusy: state.hasActiveWorkForUpdate
-                )
-                Spacer(minLength: 0)
-            }
+            UpdateSidebarFooter(
+                updates: updates,
+                isAppWorkBusy: state.hasActiveWorkForUpdate,
+                modelReady: state.speechModelInstalled != nil
+            )
             .padding(.horizontal, 12)
             .padding(.top, 6)
             .padding(.bottom, 14)

@@ -82,16 +82,19 @@ extern int32_t hewn_compare_versions(const char * _Nullable lhs, const char * _N
     return _startupError;
 }
 
-- (void)checkForUpdates
+- (BOOL)checkForUpdates
 {
-    _foundReply = nil;
-    _readyReply = nil;
-    _postponedInstallHandler = nil;
+    if (_updater == nil || !_updater.canCheckForUpdates) {
+        return NO;
+    }
+    if (_foundReply != nil || _readyReply != nil || _postponedInstallHandler != nil
+        || _cancelCheck != nil || _cancelDownload != nil) {
+        return NO;
+    }
     _foundReplyInvoked = NO;
     _readyReplyInvoked = NO;
-    _cancelCheck = nil;
-    _cancelDownload = nil;
     [_updater checkForUpdates];
+    return YES;
 }
 
 - (void)confirmInstallFoundUpdate
@@ -301,6 +304,10 @@ extern int32_t hewn_compare_versions(const char * _Nullable lhs, const char * _N
 {
     _cancelCheck = nil;
     _cancelDownload = nil;
+    _foundReply = nil;
+    _readyReply = nil;
+    _foundReplyInvoked = NO;
+    _readyReplyInvoked = NO;
     _postponedInstallHandler = nil;
     [self.delegate didDismissInstallation];
 }

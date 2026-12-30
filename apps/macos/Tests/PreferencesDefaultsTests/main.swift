@@ -295,5 +295,166 @@ do {
     expect(false, "Bluetooth microphone settings tests did not throw", "\(error)")
 }
 
+// MARK: - 5. Default theme Iris, icon finish Lagoon, and one-time legacy migration
+
+do {
+    expect(StudioTheme.defaultTheme == .iris, "default StudioTheme is iris")
+    expect(StudioTheme.legacyDefaultTheme == .seaGlass, "legacy default StudioTheme is seaGlass")
+    expect(StudioTheme.resolve("") == .iris, "empty theme resolves to iris")
+    expect(StudioTheme.resolve("unknown") == .iris, "unknown theme resolves to iris")
+    expect(StudioTheme.resolve("seaGlass") == .seaGlass, "explicit seaGlass remains selectable")
+    expect(StudioTheme.resolve("iris") == .iris, "explicit iris resolves to iris")
+    expect(AppearanceDefaultsMigration.legacyDefaultLogoFinish == "mint", "legacy default finish is mint")
+    expect(AppearanceDefaultsMigration.defaultLogoFinish == "lagoon", "new default finish is lagoon")
+
+    // Accent override helper consistency.
+    expect(
+        StudioTheme.resolvedAccentOverride(storedTheme: "", useOverride: false, accent: .graphite) == nil,
+        "untouched theme with default graphite accent matches theme (iris)"
+    )
+    expect(
+        StudioTheme.resolvedAccentOverride(storedTheme: "", useOverride: false, accent: .petrol) == .petrol,
+        "untouched theme with legacy custom petrol accent preserves petrol"
+    )
+    expect(
+        StudioTheme.resolvedAccentOverride(storedTheme: "iris", useOverride: false, accent: .purple) == nil,
+        "explicit theme with override off matches theme"
+    )
+    expect(
+        StudioTheme.resolvedAccentOverride(storedTheme: "iris", useOverride: true, accent: .graphite) == .graphite,
+        "explicit graphite override is honored"
+    )
+
+    let makeDefaults: () -> (String, UserDefaults) = {
+        let suite = "dev.nullkind.hewn.tests.appearance.\(UUID().uuidString)"
+        return (suite, UserDefaults(suiteName: suite)!)
+    }
+
+    // Case 1: Fresh/untouched install (all keys absent) -> leave keys absent (resolve to iris/lagoon).
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(plan == .init(newThemeRaw: nil, newLogoFinishRaw: nil, enableAccentOverride: false), "untouched install stays absent")
+        expect(defaults.string(forKey: StudioTheme.storageKey) == nil, "untouched theme remains absent")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == nil, "untouched finish remains absent")
+        expect(defaults.bool(forKey: AppearanceDefaultsMigration.markerKey), "migration marker is recorded")
+    }
+
+    // Case 2: Explicitly persisted legacy defaults seaGlass + mint -> migrate to iris + lagoon.
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("seaGlass", forKey: StudioTheme.storageKey)
+        defaults.set("mint", forKey: AppearanceDefaultsMigration.logoFinishKey)
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(plan == .init(newThemeRaw: "iris", newLogoFinishRaw: "lagoon", enableAccentOverride: false), "explicit seaGlass/mint migrates to iris/lagoon")
+        expect(defaults.string(forKey: StudioTheme.storageKey) == "iris", "seaGlass migrated to iris")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == "lagoon", "mint migrated to lagoon")
+
+        // User can freely re-select seaGlass and mint after migration; next launch never rewrites them.
+        defaults.set("seaGlass", forKey: StudioTheme.storageKey)
+        defaults.set("mint", forKey: AppearanceDefaultsMigration.logoFinishKey)
+        let second = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(second == nil, "migration runs strictly once")
+        expect(defaults.string(forKey: StudioTheme.storageKey) == "seaGlass", "user-selected seaGlass sticks after migration")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == "mint", "user-selected mint sticks after migration")
+    }
+
+    // Case 3: Absent theme + explicit mint -> migrate finish to lagoon.
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("mint", forKey: AppearanceDefaultsMigration.logoFinishKey)
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(plan == .init(newThemeRaw: nil, newLogoFinishRaw: "lagoon", enableAccentOverride: false), "absent theme with explicit mint migrates finish to lagoon")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == "lagoon", "explicit mint with absent theme updated to lagoon")
+    }
+
+    // Case 4: Explicit seaGlass + non-default finish (original / foam / lagoon) -> migrate theme, preserve finish.
+    for finish in ["original", "foam", "lagoon"] {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("seaGlass", forKey: StudioTheme.storageKey)
+        defaults.set(finish, forKey: AppearanceDefaultsMigration.logoFinishKey)
+        _ = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(defaults.string(forKey: StudioTheme.storageKey) == "iris", "seaGlass migrated with \(finish) finish")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == finish, "\(finish) finish preserved")
+    }
+
+    // Case 5: Alternate theme (including explicit iris) + explicit saved mint -> preserve both!
+    for theme in ["graphite", "iris", "ember", "tide"] {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(theme, forKey: StudioTheme.storageKey)
+        defaults.set("mint", forKey: AppearanceDefaultsMigration.logoFinishKey)
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(plan == .init(newThemeRaw: nil, newLogoFinishRaw: nil, enableAccentOverride: false), "\(theme) + explicit mint is preserved")
+        expect(defaults.string(forKey: StudioTheme.storageKey) == theme, "\(theme) preserved")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == "mint", "explicit mint preserved with \(theme)")
+    }
+
+    // Case 6: Alternate theme + absent finish -> preserve theme, leave finish absent (resolves to lagoon).
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("ember", forKey: StudioTheme.storageKey)
+        _ = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(defaults.string(forKey: StudioTheme.storageKey) == "ember", "ember preserved")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == nil, "absent finish stays absent")
+    }
+
+    // Case 7: Pre-theme custom accent (.petrol / .purple) with absent studioTheme -> preserve override.
+    for accent in [AccentPreference.petrol, .purple] {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: accent, settingsReadFailed: false)
+        expect(plan?.enableAccentOverride == true, "legacy custom \(accent.rawValue) accent enables override")
+        expect(defaults.object(forKey: StudioTheme.overrideStorageKey) as? Bool == true, "override persisted for \(accent.rawValue)")
+    }
+
+    // Case 8: Explicit seaGlass + useAccentOverride == true -> migrate theme, preserve custom accent override.
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("seaGlass", forKey: StudioTheme.storageKey)
+        defaults.set(true, forKey: StudioTheme.overrideStorageKey)
+        _ = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .purple, settingsReadFailed: false)
+        expect(defaults.string(forKey: StudioTheme.storageKey) == "iris", "seaGlass migrated while override active")
+        expect(defaults.bool(forKey: StudioTheme.overrideStorageKey), "custom accent override preserved")
+    }
+
+    // Case 9: Explicit seaGlass + no override + legacy purple -> stays theme-matched (does not flip override on).
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("seaGlass", forKey: StudioTheme.storageKey)
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .purple, settingsReadFailed: false)
+        expect(plan?.enableAccentOverride == false, "explicit theme without override keeps matching theme")
+        expect(defaults.object(forKey: StudioTheme.overrideStorageKey) == nil, "override remains unset")
+    }
+
+    // Case 10: settingsReadFailed prevents spurious override migration from fallback settings.
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .petrol, settingsReadFailed: true)
+        expect(plan?.enableAccentOverride == false, "read failure does not persist accent override")
+        expect(defaults.object(forKey: StudioTheme.overrideStorageKey) == nil, "override not written on read failure")
+    }
+
+    // Case 11: Unknown non-empty theme + explicit mint -> preserves both untouched.
+    do {
+        let (suite, defaults) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("futureTheme", forKey: StudioTheme.storageKey)
+        defaults.set("mint", forKey: AppearanceDefaultsMigration.logoFinishKey)
+        let plan = AppearanceDefaultsMigration.migrateIfNeeded(in: defaults, legacyAccent: .graphite, settingsReadFailed: false)
+        expect(plan == .init(newThemeRaw: nil, newLogoFinishRaw: nil, enableAccentOverride: false), "unknown theme + mint left untouched")
+        expect(defaults.string(forKey: StudioTheme.storageKey) == "futureTheme", "unknown theme preserved")
+        expect(defaults.string(forKey: AppearanceDefaultsMigration.logoFinishKey) == "mint", "mint preserved with unknown theme")
+    }
+}
+
 print("PreferencesDefaultsTests: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

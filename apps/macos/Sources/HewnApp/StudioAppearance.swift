@@ -1,8 +1,8 @@
 import SwiftUI
 
 extension StudioTheme {
-    static let key = "afterquill.studioTheme"
-    static let overrideKey = "afterquill.useAccentOverride"
+    static let key = StudioTheme.storageKey
+    static let overrideKey = StudioTheme.overrideStorageKey
 
     var title: String { self == .seaGlass ? "Sea Glass" : rawValue.capitalized }
     private var colors: (night: Int, day: Int, glow: Int, ink: Int) {
@@ -19,7 +19,7 @@ extension StudioTheme {
         switch self {
         case .seaGlass: return .seaGlass
         case .graphite: return .init(0x101318, 0x39414C, 0xD8E1EA, 0xF1F4F8, 0x94A4BA, 0x59687C, 0x232A36, 0xFAFBFF)
-        case .iris: return .init(0x17132B, 0x413361, 0xC6B5FF, 0xE4D9FF, 0x9D84F8, 0x7454BC, 0x302058, 0xFBF6FF)
+        case .iris: return .iris
         case .ember: return .init(0x251211, 0x583126, 0xFFB382, 0xFFE0B4, 0xFF9057, 0xB45028, 0x541F18, 0xFFF8EB)
         case .tide: return .init(0x091931, 0x1D4269, 0x90D1FF, 0xC5EEFF, 0x52A7FF, 0x226AB4, 0x102E62, 0xEFFAFF)
         }
@@ -34,7 +34,7 @@ extension StudioTheme {
 }
 
 struct StudioInk: Sendable {
-    var theme: StudioTheme = .seaGlass
+    var theme: StudioTheme = .defaultTheme
     var override: AccentPreference?
 
     func palette(isDark: Bool) -> AccentPalette {
@@ -101,7 +101,13 @@ struct StudioPicker: View {
                 }
             }
             Picker("Accent", selection: Binding<AccentPreference?>(
-                get: { custom || raw.isEmpty ? state.appSettings.accent : nil },
+                get: {
+                    StudioTheme.resolvedAccentOverride(
+                        storedTheme: raw,
+                        useOverride: custom,
+                        accent: state.appSettings.accent
+                    )
+                },
                 set: { value in
                     if raw.isEmpty { raw = current.rawValue }
                     if let value { state.setAccent(value) }

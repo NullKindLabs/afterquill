@@ -9,7 +9,7 @@ struct RenderIcon {
             for scale in [1, 2] {
                 let suffix = scale == 2 ? "@2x" : ""
                 let name = "icon_\(points)x\(points)\(suffix).png"
-                let tile = BrandMark(size: 412, finish: .standard, palette: .seaGlass).frame(width: 512, height: 512)
+                let tile = BrandMark(size: 412, finish: .standard, palette: .iris).frame(width: 512, height: 512)
                 let renderer = ImageRenderer(content: tile)
                 renderer.scale = CGFloat(points * scale) / 512
                 guard let image = renderer.cgImage, image.width == points * scale,
