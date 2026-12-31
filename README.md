@@ -10,7 +10,7 @@
 [![Platforms](https://img.shields.io/badge/macOS%20·%20Windows%20·%20Linux-Native%20%2B%20Tauri-B4FBE3?style=flat-square&labelColor=0E171F)](#install)
 [![Privacy](https://img.shields.io/badge/offline-zero%20telemetry-41C5B6?style=flat-square&labelColor=0E171F)](#privacy-boundary)
 [![Languages](https://img.shields.io/badge/languages-22%20%2B%20Hinglish%2FKanglish-90DCD9?style=flat-square&labelColor=0E171F)](#languages--optional-models)
-[![License](https://img.shields.io/badge/license-MIT-E1E5EB?style=flat-square&labelColor=0E171F)](THIRD_PARTY_NOTICES.md)
+[![License](https://img.shields.io/badge/license-MIT-E1E5EB?style=flat-square&labelColor=0E171F)](LICENSE)
 
 <p><strong>No accounts. No API keys. No cloud fallbacks.</strong><br>
 Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, speak naturally, and place clean text directly at your cursor — with OS-enforced network denial on every local worker.</p>
@@ -306,6 +306,7 @@ All inference and user data stay local. See [`docs/PRIVACY.md`](docs/PRIVACY.md)
 
 ## License & Credits
 
-Afterquill's own source is MIT-licensed · Copyright © 2026 [NullKind Labs](https://github.com/NullKindLabs).  
-See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for bundled static workers (`whisper.cpp`, `llama.cpp`, `ggml`), fonts, and optional model licenses.  
+Afterquill's own source is MIT-licensed ([`LICENSE`](LICENSE)) · Copyright © 2026 [NullKind Labs](https://github.com/NullKindLabs).
+See [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) for release signing policy and download verification (Sigstore, GitHub build provenance, and Windows SignPath Foundation status).
+See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for bundled static workers (`whisper.cpp`, `llama.cpp`, `ggml`), fonts, and optional model licenses.
 The approved quill-A mark lives in `apps/desktop/src-tauri/icons/afterquill-mark.svg` and `afterquill-icon.svg`.

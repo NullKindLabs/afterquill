@@ -155,6 +155,40 @@ jobs:
       - name: Contrast checks
         run: node scripts/check-contrast.mjs
 
+      - name: Smoke-test Windows signing verifier failure paths
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "verify-signing-smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            $missing = Join-Path $tmp "missing.exe"
+            $empty = Join-Path $tmp "empty.exe"
+            $unsigned = Join-Path $tmp "unsigned.exe"
+            New-Item -ItemType File -Force -Path $empty | Out-Null
+            Set-Content -Path $unsigned -Value "not signed" -NoNewline
+
+            foreach ($case in @(
+              @{ name = "missing"; params = @{ Path = $missing }; expect = "Missing artifact" },
+              @{ name = "empty"; params = @{ Path = $empty }; expect = "Empty artifact" },
+              @{ name = "unsigned"; params = @{ Path = $unsigned }; expect = "Invalid Authenticode signature" },
+              @{ name = "directory"; params = @{ Path = $tmp }; expect = "found a directory" },
+              @{ name = "whitespace-subject"; params = @{ Path = $unsigned; ExpectedSubject = "   " }; expect = "whitespace-only" }
+            )) {
+              $params = $case.params
+              $output = (& ./scripts/verify-windows-signing.ps1 @params 2>&1 | Out-String)
+              if ($LASTEXITCODE -eq 0) {
+                throw "Expected verify-windows-signing.ps1 to fail for $($case.name)"
+              }
+              if ($output -notlike "*$($case.expect)*") {
+                throw "Unexpected diagnostic for $($case.name): expected '$($case.expect)', got: $output"
+              }
+            }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+          # Clear $LASTEXITCODE from the final expected verifier failure above.
+          exit 0
+
       - name: Cache static Windows worker binaries
         id: worker-cache
         uses: actions/cache@v4
