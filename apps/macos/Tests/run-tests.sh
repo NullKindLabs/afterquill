@@ -199,4 +199,11 @@ run_swift_test SettingsWaterTests -swift-version 6 \
   "$APP_DIR/Sources/HewnApp/SettingsWater.swift" \
   "$APP_DIR/Tests/SettingsWaterTests/main.swift"
 
-echo "Full macOS suites complete (18 suites)."
+run_swift_test DockIconTests -swift-version 6 \
+  "$APP_DIR/Sources/HewnApp/AfterquillMark.swift" \
+  "$APP_DIR/Sources/HewnApp/AppIcon.swift" \
+  "$APP_DIR/Sources/HewnApp/DockIcon.swift" \
+  "$APP_DIR/Sources/HewnApp/Models.swift" \
+  "$APP_DIR/Tests/DockIconTests/main.swift"
+
+echo "Full macOS suites complete (19 suites)."

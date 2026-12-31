@@ -138,6 +138,7 @@ test("macOS package, plist, DMG builder and desktop config reference Afterquill 
     "<string>Afterquill</string>",
     "<key>CFBundleIdentifier</key>\n  <string>dev.nullkind.hewn</string>",
     "<key>CFBundleIconFile</key>\n  <string>icon.icns</string>",
+    "<key>NSDockTilePlugIn</key>\n  <string>AfterquillDockTile.docktileplugin</string>",
     "Afterquill captures your voice locally",
     "double-tap for hands-free",
   ]) {
@@ -148,7 +149,7 @@ test("macOS package, plist, DMG builder and desktop config reference Afterquill 
   assert.ok(pkg.includes('.executable(name: "Afterquill", targets: ["Afterquill"])'));
   assert.ok(pkg.includes('name: "Afterquill"'));
   const build = readFileSync(join(root, "apps/macos/scripts/build-dmg.sh"), "utf8");
-  for (const token of ["Afterquill.app", "Afterquill-${VERSION}-macos-arm64-unsigned.dmg", "Contents/MacOS/Afterquill", "icon.icns"]) {
+  for (const token of ["Afterquill.app", "Afterquill-${VERSION}-macos-arm64-unsigned.dmg", "Contents/MacOS/Afterquill", "icon.icns", "Contents/PlugIns/AfterquillDockTile.docktileplugin"]) {
     assert.ok(build.includes(token), `build-dmg missing ${token}`);
   }
   assert.ok(!/\bHewn\b/.test(build), "build-dmg has no stale Hewn branding");

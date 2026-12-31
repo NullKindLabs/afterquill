@@ -22,6 +22,8 @@
   <string>0.1.0-alpha.15</string>
   <key>CFBundleIconFile</key>
   <string>icon.icns</string>
+  <key>NSDockTilePlugIn</key>
+  <string>AfterquillDockTile.docktileplugin</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

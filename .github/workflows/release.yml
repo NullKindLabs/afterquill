@@ -351,6 +351,7 @@ jobs:
           Offline, local-first desktop dictation by NullKind Labs for macOS (Apple silicon), Windows (x64), and Linux (amd64).
 
           ### Highlights
+          - **Your Dock icon stays after you quit.** On macOS, the theme and icon you choose now remain in the Dock when Afterquill is closed. Finder and Spotlight keep the standard icon.
           - **TinyASR on Apple silicon.** Fast offline dictation in 11 languages, including Hindi and Kannada. Download only the language packs you need (33–41 MB each) in **Local models → TinyASR**.
           - **Paste works after a copy from another device.** On macOS, a Universal Clipboard item no longer stops dictation from reaching Brave, Chrome and other web editors.
           - **Better Brave and Chromium detection on macOS.** A slow browser is less likely to be mistaken for a native text field.

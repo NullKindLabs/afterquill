@@ -18,5 +18,18 @@ struct RenderIcon {
                 try data.write(to: output.appendingPathComponent(name))
             }
         }
+        // One image per choice for the Dock tile plug-in, at the largest size the Dock shows.
+        let dock = URL(fileURLWithPath: CommandLine.arguments[2])
+        for theme in StudioTheme.allCases {
+            for finish in LogoFinish.allCases {
+                guard let name = DockIcon.imageName(theme: theme.rawValue, finish: finish.rawValue) else { continue }
+                let tile = BrandMark(size: 206, finish: finish, palette: theme.iconPalette).frame(width: 256, height: 256)
+                let renderer = ImageRenderer(content: tile)
+                guard let image = renderer.cgImage, image.width == 256,
+                      let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+                else { throw CocoaError(.fileWriteUnknown) }
+                try data.write(to: dock.appendingPathComponent("\(name).png"))
+            }
+        }
     }
 }

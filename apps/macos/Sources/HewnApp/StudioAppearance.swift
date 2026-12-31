@@ -15,16 +15,6 @@ extension StudioTheme {
         }
     }
 
-    var iconPalette: IconPalette {
-        switch self {
-        case .seaGlass: return .seaGlass
-        case .graphite: return .init(0x101318, 0x39414C, 0xD8E1EA, 0xF1F4F8, 0x94A4BA, 0x59687C, 0x232A36, 0xFAFBFF)
-        case .iris: return .iris
-        case .ember: return .init(0x251211, 0x583126, 0xFFB382, 0xFFE0B4, 0xFF9057, 0xB45028, 0x541F18, 0xFFF8EB)
-        case .tide: return .init(0x091931, 0x1D4269, 0x90D1FF, 0xC5EEFF, 0x52A7FF, 0x226AB4, 0x102E62, 0xEFFAFF)
-        }
-    }
-
     func base(_ dark: Bool) -> Color { Color(rgb: dark ? colors.night : colors.day) }
     func ink(_ dark: Bool) -> Color { Color(rgb: dark ? colors.glow : colors.ink) }
     func background(_ dark: Bool) -> RadialGradient {
@@ -136,7 +126,7 @@ struct StudioPicker: View {
                         .accessibilityAddTraits(finish == option ? .isSelected : [])
                 }
             }
-            Text("Mint, Lagoon and Foam follow your theme in the sidebar and Dock while running. Original stays black and white.").font(.caption).quietInk()
+            Text("Mint, Lagoon and Foam follow your theme in the sidebar and Dock. Original stays black and white. Finder and Spotlight keep the standard icon.").font(.caption).quietInk()
         }
     }
 }

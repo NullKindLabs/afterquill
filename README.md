@@ -81,7 +81,7 @@ Offline, local-first desktop dictation by NullKind Labs. Hold one shortcut, spea
 ### Themes, Icons & 22 Languages
 - **5 macOS color themes** — Sea Glass (default), Graphite, Iris, Ember, and Tide
 - **4 app icons** — **Mint** (default), Lagoon, Foam (all follow your theme), and Original (monochrome)
-- Chosen icon **persists on Dock & Finder** after quit when installed in `/Applications`
+- Chosen icon **stays in the Dock** after you quit, while Afterquill is kept in the Dock (Finder and Spotlight show the standard icon)
 - 22 spoken languages + **Auto**, **Hinglish / Kanglish**, optional **Whisper Large v3**, **Gemma 4 E2B** translation, and opt-in **SmolLM2** rewrites
 
 </td>
