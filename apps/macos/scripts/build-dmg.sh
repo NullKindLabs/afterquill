@@ -92,10 +92,18 @@ echo "==> Rendering the app icon..."
 ICON_TEMP="$(mktemp -d)"
 trap 'rm -rf "$ICON_TEMP"' EXIT
 mkdir "$ICON_TEMP/Afterquill.iconset"
-swiftc -target arm64-apple-macosx13.0 Sources/HewnApp/{AfterquillMark,AppIcon}.swift \
+swiftc -target arm64-apple-macosx13.0 Sources/HewnApp/{AfterquillMark,AppIcon,DockIcon,Models}.swift \
   scripts/RenderIcon.swift -o "$ICON_TEMP/render"
-"$ICON_TEMP/render" "$ICON_TEMP/Afterquill.iconset"
+DOCK_PLUGIN="$APP_BUNDLE/Contents/PlugIns/AfterquillDockTile.docktileplugin"
+mkdir -p "$DOCK_PLUGIN/Contents/MacOS" "$DOCK_PLUGIN/Contents/Resources"
+"$ICON_TEMP/render" "$ICON_TEMP/Afterquill.iconset" "$DOCK_PLUGIN/Contents/Resources"
 iconutil -c icns "$ICON_TEMP/Afterquill.iconset" -o "$APP_BUNDLE/Contents/Resources/icon.icns"
+
+echo "==> Building the Dock tile plug-in..."
+swiftc -O -swift-version 5 -target arm64-apple-macosx13.0 -module-name AfterquillDockTile \
+  -emit-library -Xlinker -bundle Sources/HewnApp/DockIcon.swift DockTile/AfterquillDockTile.swift \
+  -o "$DOCK_PLUGIN/Contents/MacOS/AfterquillDockTile"
+cp DockTile/Info.plist "$DOCK_PLUGIN/Contents/Info.plist"
 
 if [[ -d "$WORKER_SRC" ]]; then
   cp -R "$WORKER_SRC/"* "$APP_BUNDLE/Contents/Resources/worker/"
@@ -105,6 +113,7 @@ else
 fi
 
 echo "==> Ad-hoc signing Afterquill.app..."
+codesign --force --sign - "$DOCK_PLUGIN"
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 

@@ -24,6 +24,19 @@ struct IconPalette: Equatable {
     static let iris = Self(0x17132B, 0x413361, 0xC6B5FF, 0xE4D9FF, 0x9D84F8, 0x7454BC, 0x302058, 0xFBF6FF)
 }
 
+// Kept here so the packaging tool can render every theme.
+extension StudioTheme {
+    var iconPalette: IconPalette {
+        switch self {
+        case .seaGlass: return .seaGlass
+        case .graphite: return .init(0x101318, 0x39414C, 0xD8E1EA, 0xF1F4F8, 0x94A4BA, 0x59687C, 0x232A36, 0xFAFBFF)
+        case .iris: return .iris
+        case .ember: return .init(0x251211, 0x583126, 0xFFB382, 0xFFE0B4, 0xFF9057, 0xB45028, 0x541F18, 0xFFF8EB)
+        case .tide: return .init(0x091931, 0x1D4269, 0x90D1FF, 0xC5EEFF, 0x52A7FF, 0x226AB4, 0x102E62, 0xEFFAFF)
+        }
+    }
+}
+
 enum LogoFinish: String, CaseIterable {
     case original, mint, lagoon, foam
     static let standard: Self = .lagoon
@@ -50,8 +63,18 @@ enum LogoFinish: String, CaseIterable {
 
     // Update only the running process Dock image; never write Icon\r / Finder metadata into the
     // signed app bundle (EXC_GUARD faults inside NSWorkspace.setIcon were observed on macOS 27.0.1,
-    // and custom bundle icons break strict codesign verification).
+    // and custom bundle icons break strict codesign verification). AfterquillDockTile draws the
+    // same choice while the app is not running.
     @MainActor private static var lastAppliedKey: String?
+
+    @MainActor private static func didApply(_ key: String) {
+        lastAppliedKey = key
+        guard let appID = Bundle.main.bundleIdentifier else { return }
+        // The plug-in reads the saved choice from another process, so flush it first.
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        DistributedNotificationCenter.default().postNotificationName(
+            DockIcon.changedNotification(appID: appID), object: nil, deliverImmediately: true)
+    }
 
     @MainActor @discardableResult
     func applyToDock(_ palette: IconPalette) -> Bool {
@@ -69,7 +92,7 @@ enum LogoFinish: String, CaseIterable {
             } else {
                 NSApp.applicationIconImage = nil
             }
-            Self.lastAppliedKey = effectiveKey
+            Self.didApply(effectiveKey)
             return true
         }
         let renderer = ImageRenderer(content: BrandMark(size: 412, finish: self, palette: palette).frame(width: 512, height: 512))
@@ -80,7 +103,7 @@ enum LogoFinish: String, CaseIterable {
         let image = NSImage(size: NSSize(width: 512, height: 512))
         image.addRepresentation(rep)
         NSApp.applicationIconImage = image
-        Self.lastAppliedKey = effectiveKey
+        Self.didApply(effectiveKey)
         return true
     }
 }
